@@ -1490,9 +1490,83 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
     }
 }
 
+/* Close() and the final Release: the WebView lets go of the application's event handlers */
+static void webview_clear_events( struct webview *webview )
+{
+    event_list_clear( &webview->navigation_starting );
+    event_list_clear( &webview->content_loading );
+    event_list_clear( &webview->source_changed );
+    event_list_clear( &webview->history_changed );
+    event_list_clear( &webview->navigation_completed );
+    event_list_clear( &webview->dom_content_loaded );
+    event_list_clear( &webview->web_message_received );
+    event_list_clear( &webview->new_window_requested );
+    event_list_clear( &webview->document_title_changed );
+    event_list_clear( &webview->web_resource_requested );
+    event_list_clear( &webview->process_failed );
+    event_list_clear( &webview->frame_navigation_starting );
+    event_list_clear( &webview->frame_navigation_completed );
+    event_list_clear( &webview->script_dialog_opening );
+    event_list_clear( &webview->permission_requested );
+    event_list_clear( &webview->frame_created );
+    event_list_clear( &webview->download_starting );
+    event_list_clear( &webview->client_certificate_requested );
+    event_list_clear( &webview->contains_fullscreen_element_changed );
+    event_list_clear( &webview->window_close_requested );
+    event_list_clear( &webview->web_resource_response_received );
+    event_list_clear( &webview->is_muted_changed );
+    event_list_clear( &webview->is_document_playing_audio_changed );
+    event_list_clear( &webview->is_default_download_dialog_open_changed );
+    event_list_clear( &webview->basic_authentication_requested );
+    event_list_clear( &webview->context_menu_requested );
+    event_list_clear( &webview->status_bar_text_changed );
+    event_list_clear( &webview->server_certificate_error_detected );
+    event_list_clear( &webview->favicon_changed );
+    event_list_clear( &webview->launching_external_uri_scheme );
+    event_list_clear( &webview->notification_received );
+    event_list_clear( &webview->screen_capture_starting );
+    event_list_clear( &webview->dedicated_worker_created );
+    event_list_clear( &webview->save_as_ui_showing );
+    event_list_clear( &webview->save_file_security_check_starting );
+}
+
+/* Calls still waiting for the browser when the WebView is closed fail, rather than never complete */
+void webview_fail_pending( struct webview *webview )
+{
+    struct script_request *request, *next_request;
+    struct cdp_request *cdp, *next_cdp;
+    const HRESULT hr = HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+
+    if (!webview) return;
+    LIST_FOR_EACH_ENTRY_SAFE( request, next_request, &webview->script_requests, struct script_request, entry )
+    {
+        list_remove( &request->entry );
+        if (request->execute && request->with_result)
+            ICoreWebView2ExecuteScriptWithResultCompletedHandler_Invoke(
+                    (ICoreWebView2ExecuteScriptWithResultCompletedHandler *)request->handler, hr, NULL );
+        else if (request->execute)
+            ICoreWebView2ExecuteScriptCompletedHandler_Invoke(
+                    (ICoreWebView2ExecuteScriptCompletedHandler *)request->handler, hr, NULL );
+        else
+            ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler_Invoke(
+                    (ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler *)request->handler, hr, NULL );
+        IUnknown_Release( request->handler );
+        free( request );
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( cdp, next_cdp, &webview->cdp_requests, struct cdp_request, entry )
+    {
+        list_remove( &cdp->entry );
+        ICoreWebView2CallDevToolsProtocolMethodCompletedHandler_Invoke(
+                (ICoreWebView2CallDevToolsProtocolMethodCompletedHandler *)cdp->handler, hr, NULL );
+        IUnknown_Release( cdp->handler );
+        free( cdp );
+    }
+}
+
 void webview_close( struct webview *webview )
 {
     webview->closed = TRUE;
+    webview_clear_events( webview );
     save_as_destroy( webview->save_as );
     webview->save_as = NULL;
     notifications_destroy( webview->notifications );
@@ -1612,44 +1686,10 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
         free( filter->uri );
         free( filter );
     }
-    event_list_clear( &webview->navigation_starting );
-    event_list_clear( &webview->content_loading );
-    event_list_clear( &webview->source_changed );
-    event_list_clear( &webview->history_changed );
-    event_list_clear( &webview->navigation_completed );
-    event_list_clear( &webview->dom_content_loaded );
-    event_list_clear( &webview->web_message_received );
-    event_list_clear( &webview->new_window_requested );
-    event_list_clear( &webview->document_title_changed );
-    event_list_clear( &webview->web_resource_requested );
-    event_list_clear( &webview->process_failed );
-    event_list_clear( &webview->frame_navigation_starting );
-    event_list_clear( &webview->frame_navigation_completed );
-    event_list_clear( &webview->script_dialog_opening );
-    event_list_clear( &webview->permission_requested );
-    event_list_clear( &webview->frame_created );
-    event_list_clear( &webview->download_starting );
-    event_list_clear( &webview->client_certificate_requested );
-    event_list_clear( &webview->contains_fullscreen_element_changed );
-    event_list_clear( &webview->window_close_requested );
-    event_list_clear( &webview->web_resource_response_received );
-    event_list_clear( &webview->is_muted_changed );
-    event_list_clear( &webview->is_document_playing_audio_changed );
-    event_list_clear( &webview->is_default_download_dialog_open_changed );
-    event_list_clear( &webview->basic_authentication_requested );
-    event_list_clear( &webview->context_menu_requested );
-    event_list_clear( &webview->status_bar_text_changed );
-    event_list_clear( &webview->server_certificate_error_detected );
-    event_list_clear( &webview->favicon_changed );
-    event_list_clear( &webview->launching_external_uri_scheme );
+    webview_clear_events( webview );
     save_as_destroy( webview->save_as );
     notifications_destroy( webview->notifications );
-    event_list_clear( &webview->notification_received );
-    event_list_clear( &webview->screen_capture_starting );
-    event_list_clear( &webview->dedicated_worker_created );
     workers_clear( &webview->workers );
-    event_list_clear( &webview->save_as_ui_showing );
-    event_list_clear( &webview->save_file_security_check_starting );
     if (webview->profile) ICoreWebView2Profile_Release( webview->profile );
     if (webview->cookie_manager) ICoreWebView2CookieManager_Release( webview->cookie_manager );
     if (webview->settings) ICoreWebView2Settings_Release( webview->settings );
@@ -1792,6 +1832,7 @@ static HRESULT add_script_request_in_frame( struct webview *webview, UINT type, 
     struct msg_writer w;
     HRESULT hr;
 
+    if (webview->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
     if (!(request = malloc( sizeof(*request) ))) return E_OUTOFMEMORY;
     request->req = host_new_request( webview->host );
     request->frame_id = frame_id;
@@ -2554,6 +2595,7 @@ static HRESULT call_cdp( struct webview *webview, LPCWSTR session, LPCWSTR metho
 
     if (!method_name) return E_INVALIDARG;
     if (!handler) return E_POINTER;
+    if (webview->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
     if (!(request = calloc( 1, sizeof(*request) ))) return E_OUTOFMEMORY;
     request->req = host_new_request( webview->host );
     request->handler = (IUnknown *)handler;

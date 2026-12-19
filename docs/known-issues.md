@@ -10,7 +10,6 @@ documentation. Fixes are welcome; each item says what an application would notic
   WebView given as `NewWindow` loads the address as a new page (a form posted to a new window
   is loaded with GET), so sign-in pop-ups that report back through `window.opener` do not
   work there.
-- **After `Close()`** events can still arrive, and pending calls do not complete.
 - **`Print()`** shows the print dialog, ignores the print settings and reports success at
   once.
 - **`WebMessageReceived.Source` for local files** is the Linux path of the file instead of its
@@ -27,6 +26,9 @@ documentation. Fixes are welcome; each item says what an application would notic
   the application cancels.
 - `fetch()` requests are reported with the `XML_HTTP_REQUEST` resource context, and a
   `WebResourceRequested` filter for `FETCH` also takes `XMLHttpRequest` requests.
+- After `Close()`, pending `ExecuteScript` and DevTools Protocol calls fail with
+  `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`; other pending calls (`CapturePreview`,
+  `PrintToPdf`, cookies) do not complete.
 - `ZoomFactorChanged` is raised during `put_ZoomFactor` instead of afterwards.
 - `MoveFocusRequested` has no default action, and `MoveFocus` ignores the reason.
 - HTTP 4xx and 5xx responses are reported as successful navigations, and some network

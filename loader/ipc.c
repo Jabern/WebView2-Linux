@@ -173,7 +173,7 @@ static HWND find_view_window( struct host *host, UINT view )
 }
 
 /* The host waits for an answer to these: answer it ourselves when nobody can. */
-static void reply_default( struct host *host, const struct msg *msg )
+void host_reply_default( struct host *host, const struct msg *msg )
 {
     struct msg_writer w;
 
@@ -262,7 +262,7 @@ static DWORD CALLBACK reader_thread( void *arg )
         }
         if (!(window = find_view_window( host, msg->view )) || !PostMessageW( window, WM_WV2_MESSAGE, 0, (LPARAM)msg ))
         {
-            reply_default( host, msg );
+            host_reply_default( host, msg );
             free( msg );
         }
     }

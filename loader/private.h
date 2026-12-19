@@ -94,6 +94,9 @@ const WCHAR *host_browser_version( struct host *host );
 
 /* A message-only window calling callback( context, msg ) for each WM_WV2_MESSAGE. */
 HWND message_window_create( void (*callback)( void *, struct msg * ), void *context );
+void host_reply_default( struct host *host, const struct msg *msg );
+/* posted by the loader to a controller's message window once it is closed */
+#define WV2_LOADER_CLOSED 0x7ffe
 
 /* A posted message carrying a struct msg for a window of ours. */
 #define WM_WV2_MESSAGE (WM_APP + 0x7a2)
@@ -157,6 +160,7 @@ BOOL settings_flag( ICoreWebView2Settings *iface, enum setting_flag flag );
 BOOL settings_context_menus( ICoreWebView2Settings *iface );
 BOOL settings_accelerator_keys( ICoreWebView2Settings *iface );
 void webview_settings_changed( struct webview *webview );
+void webview_fail_pending( struct webview *webview );
 
 /* event arguments and helper objects, args.c */
 ICoreWebView2NavigationStartingEventArgs *navigation_starting_args_create( const WCHAR *uri, BOOL user, BOOL redirect,

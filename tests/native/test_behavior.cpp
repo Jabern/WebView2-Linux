@@ -694,6 +694,49 @@ static void test_script_dialogs(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// B8: Close() stops events, fails pending and later calls, and releases the handlers
+
+static void test_close(View& v)
+{
+    wprintf(L"== close ==\n");
+    check(navigate_to_string(v, L"<html><body>close</body></html>"), L"close: page loads");
+    // a handler the WebView must let go of at Close
+    auto* tracked = Handler<ICoreWebView2DocumentTitleChangedEventHandler>(
+        [](ICoreWebView2*, IUnknown*) { return S_OK; });
+    EventRegistrationToken token;
+    v.webview->add_DocumentTitleChanged(tracked, &token);
+    auto refs = [&]() { tracked->AddRef(); return (long)tracked->Release(); };
+    check(refs() > 1, L"close: the WebView holds the handler");
+
+    // a script still running at Close
+    bool done = false;
+    HRESULT done_hr = E_PENDING;
+    v.webview->ExecuteScript(L"(() => { const t = Date.now(); while (Date.now() - t < 3000) {} return 1; })()",
+        Handler<ICoreWebView2ExecuteScriptCompletedHandler>([&](HRESULT hr, LPCWSTR) {
+            done = true; done_hr = hr; return S_OK;
+        }));
+    pump_ms(200);
+    size_t completed = v.completed_count(), messages = v.messages.size();
+    v.webview->Navigate(L"about:blank#after-close");
+    bool handler_ran_in_close = false;
+    v.controller->Close();
+    handler_ran_in_close = done;
+    check(!handler_ran_in_close, L"close: pending completions do not run inside Close()");
+    check(wait_until([&]{ return done; }, 6000), L"close: a pending ExecuteScript completes");
+    check(FAILED(done_hr), L"close: ...with a failure");
+    pump_ms(1000);
+    check(v.completed_count() == completed && v.messages.size() == messages, L"close: no events after Close()");
+    check(refs() == 1, L"close: the event handlers are released", std::to_wstring(refs()));
+
+    HRESULT hr = v.webview->ExecuteScript(L"1", Handler<ICoreWebView2ExecuteScriptCompletedHandler>(
+        [](HRESULT, LPCWSTR) { return S_OK; }));
+    check(hr == HRESULT_FROM_WIN32(ERROR_INVALID_STATE), L"close: ExecuteScript after Close fails");
+    hr = v.webview->PostWebMessageAsString(L"x");
+    check(FAILED(hr), L"close: PostWebMessageAsString after Close fails");
+    tracked->Release();
+}
+
+// ---------------------------------------------------------------------------
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -721,6 +764,7 @@ int wmain(int argc, wchar_t** argv)
         {L"resource_filters", test_resource_filters},
         {L"json", test_json},
         {L"script_dialogs", test_script_dialogs},
+        {L"close", test_close},
     };
     for (auto& t : tests) {
         if (!only.empty() && only != t.name) continue;

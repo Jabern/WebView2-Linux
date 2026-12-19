@@ -236,6 +236,18 @@ static void controller_message( void *context, struct msg *msg )
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *handler;
     struct msg_writer w;
 
+    if (msg->type == WV2_LOADER_CLOSED)
+    {
+        webview_fail_pending( controller->webview );
+        return;
+    }
+    /* after Close no more events: answer what the browser waits for, drop the rest */
+    if (controller->closed && msg->type != WV2_CREATED)
+    {
+        host_reply_default( controller->host, msg );
+        return;
+    }
+
     switch (msg->type)
     {
     case WV2_CREATED:
@@ -355,6 +367,18 @@ static ULONG STDMETHODCALLTYPE controller_AddRef( ICoreWebView2Controller4 *ifac
     return ref;
 }
 
+static void controller_clear_events( struct controller *controller )
+{
+    event_list_clear( &controller->zoom_factor_changed );
+    event_list_clear( &controller->move_focus_requested );
+    event_list_clear( &controller->got_focus );
+    event_list_clear( &controller->lost_focus );
+    event_list_clear( &controller->accelerator_key_pressed );
+    event_list_clear( &controller->rasterization_scale_changed );
+    event_list_clear( &controller->cursor_changed );
+    event_list_clear( &controller->non_client_region_changed );
+}
+
 static void controller_close( struct controller *controller )
 {
     if (controller->closed) return;
@@ -367,6 +391,19 @@ static void controller_close( struct controller *controller )
         SetWindowLongPtrW( controller->window, GWLP_USERDATA, 0 );
         DestroyWindow( controller->window );
         controller->window = NULL;
+    }
+    /* the WebView lets go of the application's handlers, and its pending calls fail (later, not
+       from inside Close) */
+    controller_clear_events( controller );
+    if (controller->message_window && controller->ref)  /* not from the final Release */
+    {
+        struct msg *msg = calloc( 1, sizeof(*msg) );
+        if (msg)
+        {
+            msg->type = WV2_LOADER_CLOSED;
+            msg->view = controller->view;
+            if (!PostMessageW( controller->message_window, WM_WV2_MESSAGE, 0, (LPARAM)msg )) free( msg );
+        }
     }
 }
 
@@ -384,16 +421,10 @@ static ULONG STDMETHODCALLTYPE controller_Release( ICoreWebView2Controller4 *ifa
         if (controller->composition_created_handler)
             ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler_Release( controller->composition_created_handler );
         if (controller->root_visual) IUnknown_Release( controller->root_visual );
+        webview_fail_pending( controller->webview );
         if (controller->webview) ICoreWebView2_Release( webview_iface( controller->webview ) );
         DestroyWindow( controller->message_window );
-        event_list_clear( &controller->zoom_factor_changed );
-        event_list_clear( &controller->move_focus_requested );
-        event_list_clear( &controller->got_focus );
-        event_list_clear( &controller->lost_focus );
-        event_list_clear( &controller->accelerator_key_pressed );
-        event_list_clear( &controller->rasterization_scale_changed );
-        event_list_clear( &controller->cursor_changed );
-        event_list_clear( &controller->non_client_region_changed );
+        controller_clear_events( controller );
         host_release( controller->host );
         ICoreWebView2Environment_Release( controller->env );
         free( controller->profile_name );
