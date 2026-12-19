@@ -775,7 +775,16 @@ static void test_print(View& v)
 }
 
 // ---------------------------------------------------------------------------
-// B10: pages from local files are known by their file:///C:/ address
+// B10: pages from local files are known by their file:///C:/ address, to the app
+// and to the page itself, and load their files by relative addresses
+
+static void write_temp_file(const std::wstring& path, const char* text)
+{
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD written = 0;
+    WriteFile(f, text, (DWORD)strlen(text), &written, nullptr);
+    CloseHandle(f);
+}
 
 static void test_file_source(View& v)
 {
@@ -784,12 +793,10 @@ static void test_file_source(View& v)
     GetTempPathW(MAX_PATH, temp);
     std::wstring dir = std::wstring(temp) + L"wv2_behavior_files";
     CreateDirectoryW(dir.c_str(), nullptr);
-    std::wstring path = dir + L"\\page.html";
-    const char html[] = "<html><body>local<script>chrome.webview.postMessage('from file');</script></body></html>";
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    DWORD written = 0;
-    WriteFile(f, html, sizeof(html) - 1, &written, nullptr);
-    CloseHandle(f);
+    std::wstring path = dir + L"\\page.html", script = dir + L"\\sub.js";
+    write_temp_file(path, "<html><head><script src=\"sub.js\"></script></head><body>local<script>"
+                          "chrome.webview.postMessage('from file');</script></body></html>");
+    write_temp_file(script, "window.__sub = 'loaded';");
     std::wstring url = L"file:///" + path;
     for (auto& c : url) if (c == L'\\') c = L'/';
     size_t before = v.messages.size();
@@ -802,7 +809,21 @@ static void test_file_source(View& v)
     if (v.messages.size() > before)
         check(v.message_sources[before] == source, L"file page: WebMessageReceived Source is the page's Source",
               v.message_sources[before]);
+    std::wstring href = exec(v, L"location.href");
+    check(href == L"\"" + source + L"\"", L"file page: location.href is its file:///C:/ address", href);
+    std::wstring docurl = exec(v, L"document.URL");
+    check(docurl == href, L"file page: document.URL is its file:///C:/ address", docurl);
+    std::wstring sub = exec(v, L"window.__sub");
+    check(sub == L"\"loaded\"", L"file page: relative script loads from the same folder", sub);
+
+    std::wstring missing = url.substr(0, url.rfind(L'/')) + L"/missing.html";
+    size_t n = v.navs.size();
+    check(navigate(v, missing), L"missing file: navigation completes");
+    bool failed = v.navs.size() > n && v.navs.back().completed && !v.navs.back().success;
+    check(failed, L"missing file: navigation fails");
+
     DeleteFileW(path.c_str());
+    DeleteFileW(script.c_str());
     RemoveDirectoryW(dir.c_str());
 }
 

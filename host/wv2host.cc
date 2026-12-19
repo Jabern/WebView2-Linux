@@ -467,6 +467,8 @@ struct View;
 static void apply_profile_state(View* v);
 static void profile_note_origin(View* v, const std::string& url);
 
+static void register_drive_file_factory(CefRefPtr<CefRequestContext> ctx);
+
 static CefRefPtr<CefRequestContext> get_profile_context(const std::string& name, bool in_private,
                                                         const std::string& locale) {
   if (name == "Default" && !in_private) return nullptr;  // the process's global profile
@@ -486,6 +488,7 @@ static CefRefPtr<CefRequestContext> get_profile_context(const std::string& name,
   if (!locale.empty()) CefString(&rs.accept_language_list).FromString(locale);
   CefRefPtr<CefRequestContext> ctx = CefRequestContext::CreateContext(rs, nullptr);
   if (ctx) profile_contexts[key] = ctx;
+  register_drive_file_factory(ctx);
   return ctx;
 }
 
@@ -529,7 +532,35 @@ static std::string map_file_url(const std::string& url) {
   size_t mark = rest.find_first_of("?#");
   std::string path = mark == std::string::npos ? rest : rest.substr(0, mark);
   std::string tail = mark == std::string::npos ? "" : rest.substr(mark);
-  return "file://" + url_encode_path(g_drive_c + "/" + url_decode_path(path)) + tail;
+  // files keep their C: address and DriveFileSchemeFactory serves them; a folder is
+  // listed by Chromium, which can only list it at its Linux path
+  struct stat st;
+  std::string local = g_drive_c + "/" + url_decode_path(path);
+  if (stat(local.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return url;
+  return "file://" + url_encode_path(local) + tail;
+}
+
+// The Linux path of a file:///C:/ address, or "" for any other address
+static std::string drive_file_path(const std::string& url) {
+  static const char win_prefix[] = "file:///C:/";
+  if (g_drive_c.empty() || url.size() < sizeof(win_prefix) - 1 ||
+      strncasecmp(url.c_str(), win_prefix, sizeof(win_prefix) - 1))
+    return "";
+  std::string path = url.substr(sizeof(win_prefix) - 1);
+  size_t mark = path.find_first_of("?#");
+  if (mark != std::string::npos) path.resize(mark);
+  std::string out = g_drive_c;
+  path = url_decode_path(path);
+  size_t pos = 0;
+  while (pos <= path.size()) {
+    size_t next = path.find('/', pos);
+    if (next == std::string::npos) next = path.size();
+    std::string part = path.substr(pos, next - pos);
+    if (part == "..") return "";
+    if (!part.empty() && part != ".") out += "/" + part;
+    pos = next + 1;
+  }
+  return out;
 }
 
 static std::string unmap_file_url(const std::string& url) {
@@ -8735,6 +8766,33 @@ class VirtualHostSchemeFactory : public CefSchemeHandlerFactory {
   IMPLEMENT_REFCOUNTING(VirtualHostSchemeFactory);
 };
 
+// Pages at file:///C:/ addresses keep them, as on Windows: Chromium has no C: drive, so
+// this serves their files from the prefix's drive_c
+class DriveFileSchemeFactory : public CefSchemeHandlerFactory {
+ public:
+  CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&,
+                                       CefRefPtr<CefRequest> request) override {
+    if (!request) return nullptr;
+    std::string full = drive_file_path(request->GetURL().ToString());
+    struct stat st;
+    if (full.empty() || stat(full.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) return nullptr;
+    CefRefPtr<CefStreamReader> stream = CefStreamReader::CreateForFile(full);
+    if (!stream) return nullptr;
+    std::string ext;
+    size_t dot = full.rfind('.'), slash = full.rfind('/');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) ext = full.substr(dot + 1);
+    CefString mime = CefGetMimeType(ext);
+    if (mime.empty()) mime = "application/octet-stream";
+    return new CefStreamResourceHandler(mime, stream);
+  }
+  IMPLEMENT_REFCOUNTING(DriveFileSchemeFactory);
+};
+
+static void register_drive_file_factory(CefRefPtr<CefRequestContext> ctx) {
+  static CefRefPtr<DriveFileSchemeFactory> factory = new DriveFileSchemeFactory();
+  if (ctx && !g_drive_c.empty()) ctx->RegisterSchemeHandlerFactory("file", "", factory);
+}
+
 static void register_virtual_host_factory(View* v, const std::string& host) {
   static CefRefPtr<VirtualHostSchemeFactory> factory = new VirtualHostSchemeFactory();
   CefRefPtr<CefRequestContext> ctx = v->request_context ? v->request_context : CefRequestContext::GetGlobalContext();
@@ -14781,6 +14839,7 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
   }
   void OnContextInitialized() override {
     CefRegisterSchemeHandlerFactory("wv2-extension", "", new ExtensionSchemeHandlerFactory());
+    register_drive_file_factory(CefRequestContext::GetGlobalContext());
     send_msg(make_msg(WV2_READY, 0, 0, {std::to_string(WV2_PROTOCOL_VERSION), CEF_VERSION}));
     std::thread(read_ipc).detach();
   }
