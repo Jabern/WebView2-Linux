@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.2
+
+- `file:///C:/` folders are listed at their own address, with their `C:` path as the
+  title and links that stay on `file:///C:/`.
+- A request the application does not answer in `WebResourceRequested` goes to the network,
+  as on Windows, with the address, method and headers the handler left on it.
+  `args.Response` is null until the handler sets one; before, reading it made an empty
+  response that ended the navigation.
+- Requests through extensions that block `webRequest` reach `WebResourceRequested` too.
+- The headers of a request given to `NavigateWithWebResourceRequest` are no longer garbled.
+- `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` is read, and takes the place of the options'
+  `AdditionalBrowserArguments`.
+- Desktop-notification clicks and closes reach the extension when they happen.
+
 ## v0.1.1
 
 - Pages at `file:///C:/` addresses keep them in the page itself: `location.href` and
