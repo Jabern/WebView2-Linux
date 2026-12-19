@@ -653,6 +653,47 @@ static void test_json(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// B7: ScriptDialogOpening replaces the default dialogs only when they are turned off
+
+static void test_script_dialogs(View& v)
+{
+    wprintf(L"== script dialogs ==\n");
+    int events = 0;
+    COREWEBVIEW2_SCRIPT_DIALOG_KIND kind = COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT;
+    EventRegistrationToken token;
+    v.webview->add_ScriptDialogOpening(Handler<ICoreWebView2ScriptDialogOpeningEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ScriptDialogOpeningEventArgs* args) {
+            events++;
+            args->get_Kind(&kind);
+            args->Accept();
+            return S_OK;
+        }), &token);
+
+    // default dialogs on (the default): the handler is not asked
+    BOOL defaults = FALSE;
+    v.settings->get_AreDefaultScriptDialogsEnabled(&defaults);
+    check(defaults == TRUE, L"AreDefaultScriptDialogsEnabled is TRUE by default");
+    check(navigate_to_string(v, L"<html><body>dialogs</body></html>"), L"dialogs: page loads");
+    exec(v, L"setTimeout(() => { window.__c = confirm('default dialog'); }, 0); 'started'");
+    pump_ms(1500);
+    check(events == 0, L"default dialogs on: ScriptDialogOpening is not raised");
+
+    // default dialogs off: the handler decides
+    v.settings->put_AreDefaultScriptDialogsEnabled(FALSE);
+    check(navigate_to_string(v, L"<html><body>custom dialogs</body></html>"), L"dialogs off: page loads");
+    std::wstring r = exec_async(v, L"setTimeout(() => { window.__r = confirm('custom dialog') ? 'accepted' : 'declined'; }, 0);");
+    check(events == 1 && kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM,
+          L"default dialogs off: ScriptDialogOpening is raised for confirm()");
+    check(r == L"\"accepted\"", L"default dialogs off: Accept() answers the dialog", r);
+
+    // default dialogs off and no handler: no dialog at all
+    v.webview->remove_ScriptDialogOpening(token);
+    r = exec(v, L"confirm('nobody') ? 'accepted' : 'declined'", 5000);
+    check(r == L"\"declined\"", L"default dialogs off, no handler: confirm() returns false at once", r);
+    v.settings->put_AreDefaultScriptDialogsEnabled(TRUE);
+}
+
+// ---------------------------------------------------------------------------
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -679,6 +720,7 @@ int wmain(int argc, wchar_t** argv)
         {L"new_window", test_new_window},
         {L"resource_filters", test_resource_filters},
         {L"json", test_json},
+        {L"script_dialogs", test_script_dialogs},
     };
     for (auto& t : tests) {
         if (!only.empty() && only != t.name) continue;

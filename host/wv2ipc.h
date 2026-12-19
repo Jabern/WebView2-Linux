@@ -56,7 +56,7 @@ enum wv2_msg
     WV2_PRINT_TO_PDF,       /* req; path, settings fields */
     WV2_PRINT_UI,           /* kind */
     WV2_GET_FAVICON,        /* req; format 0 png 1 ico */
-    WV2_SET_EVENT_FLAGS,    /* bitmask: 1 script dialogs, 2 permissions, 4 downloads, 8 context menus, ... 2048 new windows */
+    WV2_SET_EVENT_FLAGS,    /* bitmask: 1 script dialogs, 2 permissions, 4 downloads, 8 context menus, ... 2048 new windows, 4096 no default script dialogs */
     WV2_DOWNLOAD_ACTION,    /* download id, action 0 cancel 1 pause 2 resume */
     WV2_COOKIE_GET,         /* req; uri */
     WV2_COOKIE_SET,         /* url, name, value, domain, path, secure, httponly, same site, has expires, expires */

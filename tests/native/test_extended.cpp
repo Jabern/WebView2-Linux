@@ -1967,6 +1967,9 @@ int wmain(int argc, wchar_t** argv)
     {
         ScriptDialogHandler* sdh = new ScriptDialogHandler();
         EventRegistrationToken dtok = {};
+        // the event replaces the default dialogs only when they are turned off
+        ICoreWebView2Settings* dst = nullptr;
+        if (SUCCEEDED(wv->get_Settings(&dst)) && dst) dst->put_AreDefaultScriptDialogsEnabled(FALSE);
         check(wv22 && SUCCEEDED(wv22->add_ScriptDialogOpening(sdh, &dtok)), L"add_ScriptDialogOpening");
         ScriptResultDone* sd = new ScriptResultDone();
         wv22->ExecuteScriptWithResult(L"confirm('sure?')", sd);
@@ -1983,6 +1986,7 @@ int wmain(int argc, wchar_t** argv)
               sd->json == L"\"dialog-result\"", L"ScriptDialogOpening prompt result", sd->json);
         sd->Release();
         wv22->remove_ScriptDialogOpening(dtok);
+        if (dst) { dst->put_AreDefaultScriptDialogsEnabled(TRUE); dst->Release(); }
         sdh->Release();
     }
 

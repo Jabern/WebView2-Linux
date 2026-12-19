@@ -11559,9 +11559,14 @@ class Client : public CefClient,
   // CefJSDialogHandler
   bool OnJSDialog(CefRefPtr<CefBrowser>, const CefString& origin_url, JSDialogType dialog_type,
                   const CefString& message_text, const CefString& default_prompt_text,
-                  CefRefPtr<CefJSDialogCallback> callback, bool&) override {
+                  CefRefPtr<CefJSDialogCallback> callback, bool& suppress_message) override {
     View* v = view();
-    if (!v || !v->browser || !(v->event_flags & 1)) return false;
+    if (!v || !v->browser) return false;
+    if (!(v->event_flags & 1)) {
+      // AreDefaultScriptDialogsEnabled FALSE and no ScriptDialogOpening handler: no dialog
+      if (v->event_flags & 4096) suppress_message = true;
+      return false;
+    }
     int kind = dialog_type == JSDIALOGTYPE_ALERT ? 0 : dialog_type == JSDIALOGTYPE_CONFIRM ? 1 : 2;
     std::string uri = origin_url.ToString();
     if (uri.empty()) uri = v->browser->GetMainFrame()->GetURL().ToString();
@@ -11576,7 +11581,12 @@ class Client : public CefClient,
   bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser>, const CefString& message_text, bool,
                             CefRefPtr<CefJSDialogCallback> callback) override {
     View* v = view();
-    if (!v || !v->browser || !(v->event_flags & 1)) return false;
+    if (!v || !v->browser) return false;
+    if (!(v->event_flags & 1)) {
+      if (!(v->event_flags & 4096)) return false;
+      callback->Continue(true, "");  // no dialog: the page may be left
+      return true;
+    }
     std::string uri = v->browser->GetMainFrame()->GetURL().ToString();
     request_async_ui(make_msg(WV2_SCRIPT_DIALOG, view_, 0, {"3", uri, message_text.ToString(), ""}),
                      [callback](const Msg& reply) { callback->Continue(reply.num(0) != 0, ""); });

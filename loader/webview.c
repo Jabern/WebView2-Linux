@@ -245,10 +245,13 @@ IDispatch *webview_find_host_object( struct webview *webview, const WCHAR *name 
     return V_DISPATCH( &found->object );
 }
 
+static void webview_send_event_flags( struct webview *webview );
+
 void webview_settings_changed( struct webview *webview )
 {
     struct msg_writer w;
 
+    webview_send_event_flags( webview );
     msg_start( &w, WV2_SET_SETTINGS, webview->view, 0 );
     msg_add_int( &w, settings_context_menus( webview->settings ) );
     msg_add_int( &w, settings_accelerator_keys( webview->settings ) );
@@ -1224,7 +1227,9 @@ static void webview_send_event_flags( struct webview *webview )
 {
     struct msg_writer w;
     UINT flags = 0;
-    if (event_has_handlers( &webview->script_dialog_opening )) flags |= 1;
+    /* ScriptDialogOpening replaces the default dialogs only when they are turned off */
+    if (!settings_flag( webview->settings, SETTING_DEFAULT_SCRIPT_DIALOGS ))
+        flags |= event_has_handlers( &webview->script_dialog_opening ) ? 1 : 4096;
     if (event_has_handlers( &webview->permission_requested ) ||
         frames_have_permission_handlers( &webview->frames )) flags |= 2;
     if (event_has_handlers( &webview->download_starting )) flags |= 4;
@@ -2999,7 +3004,7 @@ static HRESULT STDMETHODCALLTYPE settings_put_##name( ICoreWebView2Settings9 *if
 
 BOOL_SETTING( IsScriptEnabled, script, TRUE )
 BOOL_SETTING( IsWebMessageEnabled, web_message, TRUE )
-BOOL_SETTING( AreDefaultScriptDialogsEnabled, default_script_dialogs, FALSE )
+BOOL_SETTING( AreDefaultScriptDialogsEnabled, default_script_dialogs, TRUE )
 BOOL_SETTING( IsStatusBarEnabled, status_bar, FALSE )
 BOOL_SETTING( AreDevToolsEnabled, dev_tools, FALSE )
 BOOL_SETTING( AreDefaultContextMenusEnabled, default_context_menus, TRUE )

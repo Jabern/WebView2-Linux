@@ -10,8 +10,6 @@ documentation. Fixes are welcome; each item says what an application would notic
   WebView given as `NewWindow` loads the address as a new page (a form posted to a new window
   is loaded with GET), so sign-in pop-ups that report back through `window.opener` do not
   work there.
-- **Registering a `ScriptDialogOpening` handler** turns the default script dialogs off, even
-  with `AreDefaultScriptDialogsEnabled` left on.
 - **After `Close()`** events can still arrive, and pending calls do not complete.
 - **`Print()`** shows the print dialog, ignores the print settings and reports success at
   once.
