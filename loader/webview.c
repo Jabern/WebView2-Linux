@@ -570,8 +570,11 @@ static void print_result( struct webview *webview, const struct msg *msg )
         }
         else
         {
+            COREWEBVIEW2_PRINT_STATUS status = ok ? COREWEBVIEW2_PRINT_STATUS_SUCCEEDED
+                                                  : COREWEBVIEW2_PRINT_STATUS_OTHER_ERROR;
+            if (msg->count > 1 && !ok) status = (COREWEBVIEW2_PRINT_STATUS)msg_int( msg, 1 );
             ICoreWebView2PrintCompletedHandler_Invoke( (ICoreWebView2PrintCompletedHandler *)request->handler,
-                    S_OK, ok ? COREWEBVIEW2_PRINT_STATUS_SUCCEEDED : COREWEBVIEW2_PRINT_STATUS_OTHER_ERROR );
+                    S_OK, status );
         }
         IUnknown_Release( request->handler );
         free( request );
@@ -2506,14 +2509,15 @@ static HRESULT STDMETHODCALLTYPE webview_OpenTaskManagerWindow( ICoreWebView2_29
 }
 
 static HRESULT send_print_request( struct webview *webview, UINT req, const char *unix_path,
-                                   ICoreWebView2PrintSettings *settings )
+                                   ICoreWebView2PrintSettings *settings, BOOL to_printer )
 {
     struct msg_writer w;
     COREWEBVIEW2_PRINT_ORIENTATION orientation = COREWEBVIEW2_PRINT_ORIENTATION_PORTRAIT;
     double scale = 1.0, pw = 8.5, ph = 11.0;
     double mt = 0.0, mb = 0.0, ml = 0.0, mr = 0.0;
     BOOL backgrounds = FALSE, header_footer = FALSE;
-    WCHAR *page_ranges = NULL;
+    WCHAR *page_ranges = NULL, *printer = NULL;
+    INT32 copies = 1;
     char buf[64];
 
     if (settings)
@@ -2533,6 +2537,8 @@ static HRESULT send_print_request( struct webview *webview, UINT req, const char
                                                                  (void **)&settings2 )))
         {
             ICoreWebView2PrintSettings2_get_PageRanges( settings2, &page_ranges );
+            ICoreWebView2PrintSettings2_get_PrinterName( settings2, &printer );
+            ICoreWebView2PrintSettings2_get_Copies( settings2, &copies );
             ICoreWebView2PrintSettings2_Release( settings2 );
         }
     }
@@ -2551,6 +2557,13 @@ static HRESULT send_print_request( struct webview *webview, UINT req, const char
     msg_add_int( &w, header_footer );
     msg_add_wstr( &w, page_ranges ? page_ranges : L"" );
     if (page_ranges) CoTaskMemFree( page_ranges );
+    if (to_printer)
+    {
+        msg_add_int( &w, 1 );
+        msg_add_wstr( &w, printer ? printer : L"" );
+        msg_add_int( &w, copies > 0 ? copies : 1 );
+    }
+    if (printer) CoTaskMemFree( printer );
     return host_send( webview->host, &w );
 }
 
@@ -2750,7 +2763,7 @@ static HRESULT STDMETHODCALLTYPE webview_PrintToPdf( ICoreWebView2_29 *iface, LP
     request->handler = (IUnknown *)handler;
     IUnknown_AddRef( request->handler );
     list_add_tail( &webview->print_requests, &request->entry );
-    hr = send_print_request( webview, request->req, unix_path, print_settings );
+    hr = send_print_request( webview, request->req, unix_path, print_settings, FALSE );
     HeapFree( GetProcessHeap(), 0, unix_path );
     if (FAILED(hr))
     {
@@ -2775,7 +2788,7 @@ static HRESULT STDMETHODCALLTYPE webview_PrintToPdfStream( ICoreWebView2_29 *ifa
     request->handler = (IUnknown *)handler;
     IUnknown_AddRef( request->handler );
     list_add_tail( &webview->print_requests, &request->entry );
-    hr = send_print_request( webview, request->req, "", print_settings );
+    hr = send_print_request( webview, request->req, "", print_settings, FALSE );
     if (FAILED(hr))
     {
         list_remove( &request->entry );
@@ -2789,18 +2802,26 @@ static HRESULT STDMETHODCALLTYPE webview_Print( ICoreWebView2_29 *iface,
         ICoreWebView2PrintSettings *print_settings, ICoreWebView2PrintCompletedHandler *handler )
 {
     struct webview *webview = impl_from_ICoreWebView2_19( iface );
-    struct msg_writer w;
+    struct print_request *request;
     HRESULT hr;
 
-    (void)print_settings;
+    /* no dialog: the page goes to the printer of the settings, or the default one, and the
+       handler gets the outcome */
     if (!handler) return E_POINTER;
-    msg_start( &w, WV2_PRINT_UI, webview->view, 0 );
-    msg_add_int( &w, 0 );
-    hr = host_send( webview->host, &w );
-    ICoreWebView2PrintCompletedHandler_AddRef( handler );
-    ICoreWebView2PrintCompletedHandler_Invoke( handler, S_OK,
-            SUCCEEDED(hr) ? COREWEBVIEW2_PRINT_STATUS_SUCCEEDED : COREWEBVIEW2_PRINT_STATUS_OTHER_ERROR );
-    ICoreWebView2PrintCompletedHandler_Release( handler );
+    if (webview->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+    if (!(request = calloc( 1, sizeof(*request) ))) return E_OUTOFMEMORY;
+    request->req = host_new_request( webview->host );
+    request->kind = 2;
+    request->handler = (IUnknown *)handler;
+    IUnknown_AddRef( request->handler );
+    list_add_tail( &webview->print_requests, &request->entry );
+    hr = send_print_request( webview, request->req, "", print_settings, TRUE );
+    if (FAILED(hr))
+    {
+        list_remove( &request->entry );
+        IUnknown_Release( request->handler );
+        free( request );
+    }
     return hr;
 }
 

@@ -737,6 +737,44 @@ static void test_close(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// B9: Print() goes to the printer of the settings, without a dialog, and reports the outcome
+
+static void test_print(View& v)
+{
+    wprintf(L"== print ==\n");
+    check(navigate_to_string(v, L"<html><body><h1>print</h1></body></html>"), L"print: page loads");
+    ICoreWebView2Environment6* env6 = nullptr;
+    ICoreWebView2_16* wv16 = nullptr;
+    g_env->QueryInterface(IID_ICoreWebView2Environment6, (void**)&env6);
+    v.webview->QueryInterface(IID_ICoreWebView2_16, (void**)&wv16);
+    check(env6 && wv16, L"print: ICoreWebView2Environment6 and ICoreWebView2_16");
+    if (!env6 || !wv16) { if (env6) env6->Release(); if (wv16) wv16->Release(); return; }
+    ICoreWebView2PrintSettings* settings = nullptr;
+    env6->CreatePrintSettings(&settings);
+    ICoreWebView2PrintSettings2* settings2 = nullptr;
+    if (settings) settings->QueryInterface(IID_ICoreWebView2PrintSettings2, (void**)&settings2);
+    if (settings2) settings2->put_PrinterName(L"wv2-test-no-such-printer");
+    bool in_call = true, done = false;
+    bool ran_in_call = false;
+    HRESULT done_hr = E_PENDING;
+    COREWEBVIEW2_PRINT_STATUS status = COREWEBVIEW2_PRINT_STATUS_SUCCEEDED;
+    HRESULT hr = wv16->Print(settings, Handler<ICoreWebView2PrintCompletedHandler>(
+        [&](HRESULT h, COREWEBVIEW2_PRINT_STATUS st) {
+            ran_in_call = in_call; done = true; done_hr = h; status = st; return S_OK;
+        }));
+    in_call = false;
+    check(SUCCEEDED(hr), L"print: Print()");
+    check(wait_until([&]{ return done; }, 20000), L"print: the handler runs");
+    check(!ran_in_call, L"print: the handler runs after Print() returns");
+    check(done_hr == S_OK && status == COREWEBVIEW2_PRINT_STATUS_PRINTER_UNAVAILABLE,
+          L"print: an unknown printer gives PRINTER_UNAVAILABLE", std::to_wstring((int)status));
+    if (settings2) settings2->Release();
+    if (settings) settings->Release();
+    env6->Release();
+    wv16->Release();
+}
+
+// ---------------------------------------------------------------------------
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -765,6 +803,7 @@ int wmain(int argc, wchar_t** argv)
         {L"json", test_json},
         {L"script_dialogs", test_script_dialogs},
         {L"close", test_close},
+        {L"print", test_print},
     };
     for (auto& t : tests) {
         if (!only.empty() && only != t.name) continue;

@@ -13164,13 +13164,58 @@ static void apply_user_agent(View* v, const std::string& ua) {
 
 static std::string user_agent_suffix;
 
+// Run a program and wait for it: its exit status, or -1 if it could not be started
+static int run_program(const std::vector<std::string>& argv) {
+  std::vector<char*> args;  // prepared before fork: the child of a threaded process must not allocate
+  for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+  args.push_back(nullptr);
+  pid_t pid = fork();
+  if (pid < 0) return -1;
+  if (!pid) {
+    int null = open("/dev/null", O_RDWR);
+    if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); }
+    execvp(args[0], args.data());
+    _exit(127);
+  }
+  int status = 0;
+  pid_t r;
+  while ((r = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+  if (r != pid) return -1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Print(): the page as PDF, handed to the printing system (CUPS) for the printer the application
+// named, or the default one. Replies ok and a COREWEBVIEW2_PRINT_STATUS.
+static void print_pdf_file(uint32_t view, uint32_t req, std::string path, std::string printer, int copies) {
+  std::vector<std::string> lp = {"lp", "-s"};
+  if (!printer.empty()) { lp.push_back("-d"); lp.push_back(printer); }
+  if (copies > 1) { lp.push_back("-n"); lp.push_back(std::to_string(copies)); }
+  lp.push_back(path);
+  int rc = run_program(lp);
+  int status = 0;  // SUCCEEDED
+  if (rc != 0) {
+    // no printing system, or no such printer (no default printer): PRINTER_UNAVAILABLE
+    int known = printer.empty() ? run_program({"lpstat", "-d"}) : run_program({"lpstat", "-p", printer});
+    status = (rc == 127 || rc < 0 || known != 0) ? 1 : 2;
+  }
+  hlog("print view=%u printer=%s copies=%d lp=%d status=%d", view, printer.c_str(), copies, rc, status);
+  unlink(path.c_str());
+  send_msg(make_msg(WV2_PRINT_RESULT, view, req, {status == 0 ? "1" : "0", std::to_string(status)}));
+}
+
 class PdfPrintCallback : public CefPdfPrintCallback {
  public:
   PdfPrintCallback(uint32_t view, uint32_t req, bool stream)
       : view_(view), req_(req), stream_(stream) {}
+  PdfPrintCallback(uint32_t view, uint32_t req, std::string printer, int copies)
+      : view_(view), req_(req), stream_(true), print_(true), printer_(std::move(printer)), copies_(copies) {}
   void OnPdfPrintFinished(const CefString& path, bool ok) override {
+    if (ok && print_) {
+      std::thread(print_pdf_file, view_, req_, path.ToString(), printer_, copies_).detach();
+      return;
+    }
     if (!ok) {
-      send_msg(make_msg(WV2_PRINT_RESULT, view_, req_, {"0", "print failed"}));
+      send_msg(make_msg(WV2_PRINT_RESULT, view_, req_, {"0", print_ ? "2" : "print failed"}));
       if (stream_) unlink(path.ToString().c_str());
       return;
     }
@@ -13192,7 +13237,9 @@ class PdfPrintCallback : public CefPdfPrintCallback {
   }
  private:
   uint32_t view_, req_;
-  bool stream_;
+  bool stream_, print_ = false;
+  std::string printer_;
+  int copies_ = 1;
   IMPLEMENT_REFCOUNTING(PdfPrintCallback);
 };
 
@@ -14080,7 +14127,12 @@ static void handle_msg(Msg m) {
         CefString(&settings.header_template).FromString("<span class=\"title\"></span>");
         CefString(&settings.footer_template).FromString("<span class=\"pageNumber\"></span>/<span class=\"totalPages\"></span>");
       }
-      v->browser->GetHost()->PrintToPDF(path, settings, new PdfPrintCallback(v->id, m.req, stream));
+      if (m.fields.size() > 12 && m.num(12) != 0)  // Print(): to a printer
+        v->browser->GetHost()->PrintToPDF(path, settings,
+            new PdfPrintCallback(v->id, m.req, m.fields.size() > 13 ? m.str(13) : "",
+                                 m.fields.size() > 14 ? static_cast<int>(m.num(14)) : 1));
+      else
+        v->browser->GetHost()->PrintToPDF(path, settings, new PdfPrintCallback(v->id, m.req, stream));
       break;
     }
     case WV2_PRINT_UI:

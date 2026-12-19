@@ -10,8 +10,6 @@ documentation. Fixes are welcome; each item says what an application would notic
   WebView given as `NewWindow` loads the address as a new page (a form posted to a new window
   is loaded with GET), so sign-in pop-ups that report back through `window.opener` do not
   work there.
-- **`Print()`** shows the print dialog, ignores the print settings and reports success at
-  once.
 - **`WebMessageReceived.Source` for local files** is the Linux path of the file instead of its
   `file:///C:/...` address.
 
@@ -29,6 +27,9 @@ documentation. Fixes are welcome; each item says what an application would notic
 - After `Close()`, pending `ExecuteScript` and DevTools Protocol calls fail with
   `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`; other pending calls (`CapturePreview`,
   `PrintToPdf`, cookies) do not complete.
+- `Print()` prints through the CUPS `lp` command; without CUPS it reports
+  `PRINTER_UNAVAILABLE`. Of the print settings it applies the printer, copies, orientation,
+  page size and ranges, margins, scale, backgrounds and headers and footers.
 - `ZoomFactorChanged` is raised during `put_ZoomFactor` instead of afterwards.
 - `MoveFocusRequested` has no default action, and `MoveFocus` ignores the reason.
 - HTTP 4xx and 5xx responses are reported as successful navigations, and some network
