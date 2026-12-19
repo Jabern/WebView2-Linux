@@ -49,8 +49,14 @@ jobs:
             libgnutls28-dev libpulse-dev libasound2-dev libudev-dev \
             libwayland-dev wayland-protocols libxkbcommon-dev libcups2-dev
 
+      - name: Build the tests
+        run: |
+          scripts/fetch-sdk.sh 1.0.2478.35
+          scripts/fetch-sdk.sh 1.0.4402.50
+          sh tests/native/build.sh
+
       - name: Restore the compiler cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
           key: ccache-${{ env.WINE_TAG }}-${{ hashFiles('wine-patches/*.patch', 'loader/**') }}-${{ github.sha }}
@@ -80,10 +86,18 @@ jobs:
           grep -q '^#define SONAME_LIBX11 ' include/config.h || { echo "::error::X11 is missing"; exit 1; }
 
       - name: Build Wine
+        id: wine-build
         run: |
           cd build-wine
           make -j"$(nproc)"
           ccache -s
+
+      - name: Save the compiler cache
+        if: always() && steps.wine-build.outcome != 'skipped'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ env.WINE_TAG }}-${{ hashFiles('wine-patches/*.patch', 'loader/**') }}-${{ github.sha }}
 
       - name: Build the WebView2 loader
         run: sh loader/build.sh wine-src build-wine out/loader
@@ -100,12 +114,6 @@ jobs:
 
       - name: Build the browser host
         run: sh host/build.sh "$GITHUB_WORKSPACE/cef" "$GITHUB_WORKSPACE/out/wv2host"
-
-      - name: Build the tests
-        run: |
-          scripts/fetch-sdk.sh 1.0.2478.35
-          scripts/fetch-sdk.sh 1.0.4402.50
-          sh tests/native/build.sh
 
       - name: Package
         run: |

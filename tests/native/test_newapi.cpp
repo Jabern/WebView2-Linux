@@ -10,6 +10,10 @@
 #include <vector>
 #include "WebView2.h"
 
+#ifndef E_BOUNDS  /* missing from older MinGW headers */
+#define E_BOUNDS ((HRESULT)0x8000000BL)
+#endif
+
 extern "C" __declspec(dllimport) HRESULT WINAPI CreateCoreWebView2EnvironmentWithOptions(
     PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*,
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
