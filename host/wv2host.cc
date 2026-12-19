@@ -113,8 +113,12 @@ static std::mutex ipc_write_lock;
 static Display* watch_display = nullptr;
 static std::mutex hidden_extension_views_lock;
 static std::set<uint32_t> hidden_extension_view_ids;
+// Browser windows the page opened that belong to no WebView (popups the application left to
+// the default handling): nothing about them goes to Wine
+static const uint32_t kPopupView = 0xfffffffe;
 static bool is_hidden_extension_view_id(uint32_t view_id) {
   if (!view_id) return false;
+  if (view_id == kPopupView) return true;
   std::lock_guard<std::mutex> lock(hidden_extension_views_lock);
   return hidden_extension_view_ids.count(view_id) != 0;
 }
@@ -11289,6 +11293,8 @@ static std::string build_client_cert_blob(const CefRequestHandler::X509Certifica
 // client hints a Windows Edge reports either way
 static void apply_user_agent(struct View* v, const std::string& ua);
 
+static void open_default_popup(uint32_t opener, std::string url, int width, int height);
+
 class Client : public CefClient,
                public CefLifeSpanHandler,
                public CefDisplayHandler,
@@ -11417,9 +11423,15 @@ class Client : public CefClient,
                      const CefString& target_frame_name,
                      CefLifeSpanHandler::WindowOpenDisposition, bool user_gesture,
                      const CefPopupFeatures& popup_features, CefWindowInfo&,
-                     CefRefPtr<CefClient>&, CefBrowserSettings&, CefRefPtr<CefDictionaryValue>&, bool*) override {
+                     CefRefPtr<CefClient>& client, CefBrowserSettings&, CefRefPtr<CefDictionaryValue>&,
+                     bool*) override {
     View* pv = view();
     if (pv && pv->hidden_extension_tab) return true;
+    if (!pv || !(pv->event_flags & 2048)) {
+      // no NewWindowRequested handler: a window of its own, as WebView2 opens one
+      client = new Client(kPopupView);
+      return false;
+    }
     bool has_position = popup_features.xSet || popup_features.ySet;
     bool has_size = popup_features.widthSet || popup_features.heightSet;
     std::string visible = popup_features.isPopup ? "0" : "1";
@@ -11433,10 +11445,17 @@ class Client : public CefClient,
         std::to_string(popup_features.width), std::to_string(popup_features.height),
         visible, visible, visible, visible
     };
-    Msg reply;
-    if (request_sync(make_msg(WV2_NEW_WINDOW, view_, 0, fields), &reply, 10000))
-      return reply.num(0) != 0;  // handled: no window of ours
-    return false;
+    // The application may hold a deferral while it creates the WebView for the window (which
+    // needs this thread), so the page does not wait: the window opens once it has answered.
+    uint32_t view_id = view_;
+    std::string target = url.ToString();
+    int width = has_size && popup_features.widthSet ? popup_features.width : 0;
+    int height = has_size && popup_features.heightSet ? popup_features.height : 0;
+    request_async(make_msg(WV2_NEW_WINDOW, view_, 0, fields), [view_id, target, width, height](const Msg& reply) {
+      if (reply.num(0) != 0) return;  // handled: the application's WebView, if any, loads it
+      CefPostTask(TID_UI, base::BindOnce(&open_default_popup, view_id, target, width, height));
+    });
+    return true;
   }
 
   // CefJSDialogHandler
@@ -13369,6 +13388,20 @@ static void clear_browsing_data(View* v, uint32_t req, uint32_t kinds, int64_t s
   hlog("clear_browsing_data view=%u kinds=%u types=%s origins=%zu", v->id, kinds, types.c_str(), st.origins.size());
   op->step();  // everything is started
   CefPostDelayedTask(TID_UI, base::BindOnce([](std::shared_ptr<ClearOp> o) { o->finish(); }, op), 15000);
+}
+
+// A window opened by the page that the application did not take: a top-level browser window
+// in the opener's profile
+static void open_default_popup(uint32_t opener, std::string url, int width, int height) {
+  auto it = views.find(opener);
+  if (it == views.end() || !it->second) return;
+  View* v = it->second;
+  CefWindowInfo info;
+  info.bounds = CefRect(0, 0, width > 0 ? width : 800, height > 0 ? height : 600);
+  CefBrowserSettings settings;
+  hlog("default_popup opener=%u url=%s", opener, url.c_str());
+  CefBrowserHost::CreateBrowser(info, new Client(kPopupView), url, settings, nullptr,
+                                v->request_context ? v->request_context : CefRequestContext::GetGlobalContext());
 }
 
 static void handle_msg(Msg m) {

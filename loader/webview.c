@@ -1238,6 +1238,7 @@ static void webview_send_event_flags( struct webview *webview )
         frames_have_screen_capture_handlers( &webview->frames )) flags |= 512;
     if (event_has_handlers( &webview->dedicated_worker_created ) ||
         frames_have_worker_handlers( &webview->frames )) flags |= 1024;
+    if (event_has_handlers( &webview->new_window_requested )) flags |= 2048;
     msg_start( &w, WV2_SET_EVENT_FLAGS, webview->view, 0 );
     msg_add_int( &w, flags );
     host_send( webview->host, &w );
@@ -1721,7 +1722,6 @@ EVENT( SourceChanged, source_changed, ICoreWebView2SourceChangedEventHandler )
 EVENT( HistoryChanged, history_changed, ICoreWebView2HistoryChangedEventHandler )
 EVENT( NavigationCompleted, navigation_completed, ICoreWebView2NavigationCompletedEventHandler )
 EVENT( WebMessageReceived, web_message_received, ICoreWebView2WebMessageReceivedEventHandler )
-EVENT( NewWindowRequested, new_window_requested, ICoreWebView2NewWindowRequestedEventHandler )
 EVENT( DocumentTitleChanged, document_title_changed, ICoreWebView2DocumentTitleChangedEventHandler )
 EVENT( WebResourceRequested, web_resource_requested, ICoreWebView2WebResourceRequestedEventHandler )
 EVENT( DOMContentLoaded, dom_content_loaded, ICoreWebView2DOMContentLoadedEventHandler )
@@ -1768,6 +1768,7 @@ static HRESULT STDMETHODCALLTYPE webview_remove_##name( ICoreWebView2_29 *iface,
 }
 
 FLAG_EVENT( ScriptDialogOpening, script_dialog_opening, ICoreWebView2ScriptDialogOpeningEventHandler )
+FLAG_EVENT( NewWindowRequested, new_window_requested, ICoreWebView2NewWindowRequestedEventHandler )
 FLAG_EVENT( PermissionRequested, permission_requested, ICoreWebView2PermissionRequestedEventHandler )
 FLAG_EVENT( DownloadStarting, download_starting, ICoreWebView2DownloadStartingEventHandler )
 FLAG_EVENT( ContextMenuRequested, context_menu_requested, ICoreWebView2ContextMenuRequestedEventHandler )

@@ -461,6 +461,76 @@ static void test_navigation(View& v)
     v.webview->remove_WebResourceRequested(token);
 }
 
+// Serve a small HTML page for every https://nav.test/ address
+static EventRegistrationToken serve_pages(View& v)
+{
+    EventRegistrationToken token;
+    v.webview->AddWebResourceRequestedFilter(L"https://nav.test/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    v.webview->add_WebResourceRequested(Handler<ICoreWebView2WebResourceRequestedEventHandler>(
+        [](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) {
+            ICoreWebView2WebResourceResponse* response = make_response(200, L"OK", L"Content-Type: text/html\r\n",
+                "<html><head><title>served</title></head><body>served page</body></html>");
+            args->put_Response(response);
+            response->Release();
+            return S_OK;
+        }), &token);
+    return token;
+}
+
+// ---------------------------------------------------------------------------
+// B3: NewWindowRequested with a deferral, the documented way to give the page a new WebView
+
+static void test_new_window(View& v)
+{
+    wprintf(L"== new window ==\n");
+    serve_pages(v);
+    check(navigate(v, L"https://nav.test/opener"), L"opener page loads");
+    ICoreWebView2NewWindowRequestedEventArgs* pending = nullptr;
+    ICoreWebView2Deferral* deferral = nullptr;
+    EventRegistrationToken token;
+    v.webview->add_NewWindowRequested(Handler<ICoreWebView2NewWindowRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) {
+            LPWSTR uri = nullptr; args->get_Uri(&uri);
+            wprintf(L"  NewWindowRequested %ls\n", take_str(uri).c_str());
+            if (SUCCEEDED(args->GetDeferral(&deferral))) { pending = args; args->AddRef(); }
+            return S_OK;
+        }), &token);
+    // with a user gesture, as a click would give it
+    v.webview->CallDevToolsProtocolMethod(L"Runtime.evaluate",
+        L"{\"expression\":\"window.__opened = window.open('https://nav.test/popup', '_blank'); 'opened'\","
+        L"\"userGesture\":true}", Handler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [](HRESULT, LPCWSTR) { return S_OK; }));
+    check(wait_until([&]{ return pending != nullptr; }, 5000), L"NewWindowRequested raised, deferral taken");
+    if (!pending) return;
+
+    // while the application holds the deferral, the browser keeps working
+    ULONGLONG t0 = GetTickCount64();
+    std::wstring r = exec(v, L"6 * 7", 4000);
+    check(r == L"42" && GetTickCount64() - t0 < 3000, L"deferral held: the opener page still answers", r);
+
+    // create the new WebView meanwhile, then give it to the page
+    View w;
+    t0 = GetTickCount64();
+    bool created = create_view(w, L"new window");
+    check(created && GetTickCount64() - t0 < 8000, L"deferral held: a new WebView can be created");
+    if (created) {
+        serve_pages(w);
+        check(SUCCEEDED(pending->put_NewWindow(w.webview)), L"put_NewWindow");
+        pending->put_Handled(TRUE);
+    }
+    deferral->Complete();
+    deferral->Release();
+    pending->Release();
+    if (created) {
+        check(wait_until([&]{ return w.completed_count() > 0; }, 8000), L"the new WebView loads the page");
+        LPWSTR src = nullptr; w.webview->get_Source(&src);
+        std::wstring source = take_str(src);
+        check(source == L"https://nav.test/popup", L"the new WebView shows the requested address", source);
+    }
+    v.webview->remove_NewWindowRequested(token);
+    close_view(w);
+}
+
 // ---------------------------------------------------------------------------
 
 int wmain(int argc, wchar_t** argv)
@@ -485,6 +555,7 @@ int wmain(int argc, wchar_t** argv)
     struct { const wchar_t* name; void (*fn)(View&); } tests[] = {
         {L"settings", test_settings},
         {L"navigation", test_navigation},
+        {L"new_window", test_new_window},
     };
     for (auto& t : tests) {
         if (!only.empty() && only != t.name) continue;

@@ -5,8 +5,11 @@ documentation. Fixes are welcome; each item says what an application would notic
 
 ## Can break applications
 
-- **`NewWindowRequested` with a deferral** stalls the page for 10 seconds, and a window opened
-  through `NewWindow` loses its link to the page that opened it.
+- **A window opened through `NewWindowRequested` has no link to the page that opened it.**
+  With a `NewWindowRequested` handler, `window.open` returns `null` in the page, and the
+  WebView given as `NewWindow` loads the address as a new page (a form posted to a new window
+  is loaded with GET), so sign-in pop-ups that report back through `window.opener` do not
+  work there.
 - **`WebResourceRequested` filters** ignore the resource context and only understand the
   `*` wildcard.
 - **`ExecuteScript` results and `WebMessageAsJson`** are re-encoded: whole numbers can come
