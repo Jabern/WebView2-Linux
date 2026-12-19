@@ -7156,8 +7156,15 @@ static void os_notify_monitor_thread() {
       if (pos != std::string::npos) member = trim(line.substr(pos + 7));
       continue;
     }
-    if ((member == "ActionInvoked" || member == "NotificationClosed") && !line.empty())
+    if ((member == "ActionInvoked" || member == "NotificationClosed") && !line.empty()) {
       args.push_back(line);
+      // both carry two values: handled now, not when the next message happens to come
+      if (args.size() == 2) {
+        os_notify_handle_signal(member, args);
+        member.clear();
+        args.clear();
+      }
+    }
   }
   if (!member.empty()) os_notify_handle_signal(member, args);
   fclose(f);
