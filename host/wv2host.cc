@@ -2154,7 +2154,10 @@ static std::string bootstrap_script(const View* view) {
   // Host objects added in quick succession can leave several versions of this script
   // registered; they run oldest first, so a later one only updates the names.
   if (window.chrome && window.chrome.webview) {
-    if (window.__wv2) window.__wv2.names()JS" + names + R"JS();
+    if (window.__wv2) {
+      window.__wv2.names()JS" + names + R"JS();
+      window.__wv2.settings()JS" + (view->web_messages ? "true" : "false") + R"JS();
+    }
     return;
   }
   const binding = window.__wv2_binding;
@@ -2171,8 +2174,7 @@ static std::string bootstrap_script(const View* view) {
   )JS" + R"JS(
   const names = new Set()JS" + names + R"JS();
   const viewId = )JS" + std::to_string(view->id) + R"JS(;
-  const webMessagesEnabled = )JS" + (view->web_messages ? "true" : "false") + R"JS(;
-  const hostObjectsAllowed = )JS" + (view->host_objects_allowed ? "true" : "false") + R"JS(;
+  let webMessagesEnabled = )JS" + (view->web_messages ? "true" : "false") + R"JS(;
   const pending = new Map();
   let next = 1;
   const call = (o, m, a) => new Promise((resolve, reject) => {
@@ -2468,6 +2470,7 @@ static std::string bootstrap_script(const View* view) {
       else p.reject(new Error(value));
     },
     names: (list) => { names.clear(); list.forEach((n) => names.add(n)); },
+    settings: (messages) => { webMessagesEnabled = messages; },
     dispatch: (data) => listeners.forEach((f) => f({data, source: webview})),
     domReady: (fid) => binding(JSON.stringify({t: 'frameDom', fid})),
     evalFrame: (token, code) => {
@@ -13455,9 +13458,9 @@ static void handle_msg(Msg m) {
       if (m.fields.size() >= 5) {
         bool web_messages = m.num(3) != 0, host_objects = m.num(4) != 0;
         v->script_enabled = m.num(2) != 0;
-        if (web_messages != v->web_messages || host_objects != v->host_objects_allowed) {
+        v->host_objects_allowed = host_objects;
+        if (web_messages != v->web_messages) {
           v->web_messages = web_messages;
-          v->host_objects_allowed = host_objects;
           register_bootstrap(v);  // takes effect in new documents
         }
       }
