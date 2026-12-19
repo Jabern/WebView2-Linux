@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.1
+
+- Pages at `file:///C:/` addresses keep them in the page itself: `location.href` and
+  `document.URL` give the `C:` address, as on Windows, instead of the Linux path, and the
+  page loads its files by relative addresses. Folders still open at their Linux path.
+
 ## v0.1.0
 
 First release.
