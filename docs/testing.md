@@ -35,6 +35,7 @@ It builds the tests, creates a test prefix (in `$WV2_TEST_TMP`, by default
 | newer SDK interfaces test | Interfaces up to SDK 1.0.4402.50 |
 | 32-bit tests | The API, options and permission tests as 32-bit programs |
 | extended API test | Frames, downloads, printing, DevTools, resources, workers and more |
+| behaviour test | Documented behaviour applications rely on: settings that take effect, navigation events, deferrals, resource filters, script results, dialogs, `Close()`, printing, local files |
 | TLS certificate test | Certificate errors and certificate details |
 
 Logs and screenshots go to `tests/native/artifacts/`.

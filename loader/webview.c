@@ -252,6 +252,9 @@ void webview_settings_changed( struct webview *webview )
     msg_start( &w, WV2_SET_SETTINGS, webview->view, 0 );
     msg_add_int( &w, settings_context_menus( webview->settings ) );
     msg_add_int( &w, settings_accelerator_keys( webview->settings ) );
+    msg_add_int( &w, settings_flag( webview->settings, SETTING_SCRIPT ) );
+    msg_add_int( &w, settings_web_messages( webview->settings ) );
+    msg_add_int( &w, settings_flag( webview->settings, SETTING_HOST_OBJECTS ) );
     host_send( webview->host, &w );
 }
 
@@ -411,7 +414,9 @@ static void host_object_called( struct webview *webview, const struct msg *msg )
             if (!wcscmp( object->name, wname )) found = object;
         free( wname );
     }
-    if (found && V_VT( &found->object ) == VT_DISPATCH && V_DISPATCH( &found->object ))
+    if (!settings_flag( webview->settings, SETTING_HOST_OBJECTS ))
+        error = strdup( "host objects are not allowed" );
+    else if (found && V_VT( &found->object ) == VT_DISPATCH && V_DISPATCH( &found->object ))
         hr = host_object_call( V_DISPATCH( &found->object ), member, args, webview, &result, &error );
     else error = strdup( "no such host object" );
 
@@ -845,8 +850,9 @@ static void download_starting_requested( struct webview *webview, const struct m
     WCHAR *mime = msg_wstr( msg, 5 ), *disposition = msg_wstr( msg, 6 );
     struct pending_reply *pending = NULL;
     WCHAR *dos_path = host_unix_path_to_dos( full_path );
-    if (dos_path) { free( full_path ); full_path = dos_path; }
     ICoreWebView2DownloadStartingEventArgs *args = NULL;
+
+    if (dos_path) { free( full_path ); full_path = dos_path; }
 
     if (event_has_handlers( &webview->download_starting ) && (pending = malloc( sizeof(*pending) )))
     {
@@ -1286,7 +1292,7 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
     {
         WCHAR *source = msg_wstr( msg, 0 ), *json = msg_wstr( msg, 1 );
         UINT32 frame_id = msg->count > 2 ? (UINT32)msg_int( msg, 2 ) : 0;
-        if (source && json && (args = (IUnknown *)web_message_args_create( source, json )))
+        if (source && json && settings_web_messages( webview->settings ) && (args = (IUnknown *)web_message_args_create( source, json )))
         {
             if (frame_id) frame_obj_web_message( &webview->frames, frame_id, args );
             else event_invoke( &webview->web_message_received, webview_sender( webview ), args );
@@ -1802,6 +1808,7 @@ static HRESULT send_frame_message( struct webview *webview, UINT type, UINT32 fr
 {
     struct msg_writer w;
     if (webview->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+    if (!settings_web_messages( webview->settings )) return E_ACCESSDENIED;
     msg_start( &w, type, webview->view, 0 );
     msg_add_wstr( &w, str );
     msg_add_int( &w, frame_id );
@@ -1864,6 +1871,7 @@ static HRESULT STDMETHODCALLTYPE webview_PostWebMessageAsJsonWithAdditionalObjec
     TRACE( "iface %p, json %s, objects %p\n", iface, debugstr_w( json ), objects );
     if (!json) return E_INVALIDARG;
     if (webview->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+    if (!settings_web_messages( webview->settings )) return E_ACCESSDENIED;
     msg_start( &w, WV2_POST_MESSAGE_OBJECTS, webview->view, 0 );
     msg_add_wstr( &w, json );
     msg_add_int( &w, 0 );   /* main frame */
@@ -2894,6 +2902,21 @@ BOOL settings_web_messages( ICoreWebView2Settings *iface )
     return iface && impl_from_ICoreWebView2Settings8( (ICoreWebView2Settings9 *)iface )->web_message;
 }
 
+BOOL settings_flag( ICoreWebView2Settings *iface, enum setting_flag flag )
+{
+    struct settings *settings;
+
+    if (!iface) return TRUE;
+    settings = impl_from_ICoreWebView2Settings8( (ICoreWebView2Settings9 *)iface );
+    switch (flag)
+    {
+    case SETTING_SCRIPT: return settings->script;
+    case SETTING_HOST_OBJECTS: return settings->host_objects;
+    case SETTING_DEFAULT_SCRIPT_DIALOGS: return settings->default_script_dialogs;
+    }
+    return TRUE;
+}
+
 BOOL settings_context_menus( ICoreWebView2Settings *iface )
 {
     return impl_from_ICoreWebView2Settings8( (ICoreWebView2Settings9 *)iface )->default_context_menus;
@@ -2956,13 +2979,13 @@ static HRESULT STDMETHODCALLTYPE settings_put_##name( ICoreWebView2Settings9 *if
     return S_OK; \
 }
 
-BOOL_SETTING( IsScriptEnabled, script, FALSE )
-BOOL_SETTING( IsWebMessageEnabled, web_message, FALSE )
+BOOL_SETTING( IsScriptEnabled, script, TRUE )
+BOOL_SETTING( IsWebMessageEnabled, web_message, TRUE )
 BOOL_SETTING( AreDefaultScriptDialogsEnabled, default_script_dialogs, FALSE )
 BOOL_SETTING( IsStatusBarEnabled, status_bar, FALSE )
 BOOL_SETTING( AreDevToolsEnabled, dev_tools, FALSE )
 BOOL_SETTING( AreDefaultContextMenusEnabled, default_context_menus, TRUE )
-BOOL_SETTING( AreHostObjectsAllowed, host_objects, FALSE )
+BOOL_SETTING( AreHostObjectsAllowed, host_objects, TRUE )
 BOOL_SETTING( IsZoomControlEnabled, zoom_control, FALSE )
 BOOL_SETTING( IsBuiltInErrorPageEnabled, built_in_error_page, FALSE )
 BOOL_SETTING( AreBrowserAcceleratorKeysEnabled, browser_accelerator_keys, TRUE )

@@ -646,6 +646,7 @@ HRESULT shared_buffer_post_to_script( struct host *host, UINT view, UINT32 frame
     const BYTE *data;
     const WCHAR *buffer_path;
     UINT64 size = 0;
+    char *unix_path = NULL;
     struct msg_writer w;
 
     if (!buffer) return E_INVALIDARG;
@@ -655,7 +656,6 @@ HRESULT shared_buffer_post_to_script( struct host *host, UINT view, UINT32 frame
     if (!data) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
     if (size > 256 * 1024 * 1024) return E_OUTOFMEMORY;
     buffer_path = impl_from_ICoreWebView2SharedBuffer( buffer )->path;
-    char *unix_path = NULL;
     if (buffer_path) unix_path = wine_get_unix_file_name( buffer_path );
     msg_start( &w, WV2_POST_SHARED_BUFFER, view, 0 );
     msg_add_int( &w, frame_id );

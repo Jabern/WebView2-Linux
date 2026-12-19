@@ -5,11 +5,6 @@ documentation. Fixes are welcome; each item says what an application would notic
 
 ## Can break applications
 
-- **Some settings are stored but not applied.** `IsScriptEnabled`, `IsWebMessageEnabled` and
-  `AreHostObjectsAllowed` can be set and read back, but scripts, web messages and host
-  objects stay available. Do not rely on them to isolate untrusted content.
-  `IsZoomControlEnabled`, `IsStatusBarEnabled`, `IsBuiltInErrorPageEnabled`,
-  `IsSwipeNavigationEnabled` and `IsPinchZoomEnabled` are not applied either.
 - **`NavigationCompleted` is missing for cancelled, stopped and replaced navigations**, and the
   `NavigationId` can be wrong for redirects and overlapping navigations.
 - **`NewWindowRequested` with a deferral** stalls the page for 10 seconds, and a window opened
@@ -29,6 +24,10 @@ documentation. Fixes are welcome; each item says what an application would notic
   `file:///C:/...` address.
 
 ## Change behaviour
+
+- `IsZoomControlEnabled`, `IsStatusBarEnabled`, `IsBuiltInErrorPageEnabled`,
+  `IsSwipeNavigationEnabled` and `IsPinchZoomEnabled` can be set and read back but are not
+  applied. (`IsScriptEnabled`, `IsWebMessageEnabled` and `AreHostObjectsAllowed` are.)
 
 - `ZoomFactorChanged` is raised during `put_ZoomFactor` instead of afterwards.
 - `MoveFocusRequested` has no default action, and `MoveFocus` ignores the reason.

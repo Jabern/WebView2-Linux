@@ -152,6 +152,8 @@ HRESULT webview_frame_post_shared_buffer( struct webview *webview, UINT32 frame_
 void webview_update_event_flags( struct webview *webview );
 
 HRESULT settings_create( struct webview *webview, ICoreWebView2Settings **out );
+enum setting_flag { SETTING_SCRIPT, SETTING_HOST_OBJECTS, SETTING_DEFAULT_SCRIPT_DIALOGS };
+BOOL settings_flag( ICoreWebView2Settings *iface, enum setting_flag flag );
 BOOL settings_context_menus( ICoreWebView2Settings *iface );
 BOOL settings_accelerator_keys( ICoreWebView2Settings *iface );
 void webview_settings_changed( struct webview *webview );

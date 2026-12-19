@@ -499,6 +499,9 @@ struct View {
   CefRefPtr<Client> client;
   CefRefPtr<CefRegistration> devtools_registration;
   bool context_menus = true, accelerator_keys = true;
+  // IsScriptEnabled (applied from the next navigation on), IsWebMessageEnabled (new documents),
+  // AreHostObjectsAllowed
+  bool script_enabled = true, script_applied = true, web_messages = true, host_objects_allowed = true;
   std::vector<std::string> filters;              // filters_lock
   std::vector<std::string> host_objects;
   std::string bootstrap_id;                      // the chrome.webview script on new documents
@@ -2168,6 +2171,8 @@ static std::string bootstrap_script(const View* view) {
   )JS" + R"JS(
   const names = new Set()JS" + names + R"JS();
   const viewId = )JS" + std::to_string(view->id) + R"JS(;
+  const webMessagesEnabled = )JS" + (view->web_messages ? "true" : "false") + R"JS(;
+  const hostObjectsAllowed = )JS" + (view->host_objects_allowed ? "true" : "false") + R"JS(;
   const pending = new Map();
   let next = 1;
   const call = (o, m, a) => new Promise((resolve, reject) => {
@@ -2303,7 +2308,10 @@ static std::string bootstrap_script(const View* view) {
   const sharedListeners = new Set();
   const webview = {
     hostObjects,
-    postMessage: (d) => binding(JSON.stringify({t: 'msg', d, fid: window.__wv2_frame_id || 0})),
+    postMessage: (d) => {
+      if (!webMessagesEnabled) throw new Error('chrome.webview.postMessage is disabled (IsWebMessageEnabled is false)');
+      binding(JSON.stringify({t: 'msg', d, fid: window.__wv2_frame_id || 0}));
+    },
     addEventListener: (type, f) => {
       if (type === 'message') listeners.add(f);
       else if (type === 'sharedbufferreceived') sharedListeners.add(f);
@@ -8351,6 +8359,16 @@ static void send_created(View* view) {
   send_msg(make_msg(WV2_CREATED, view->id, 0));
 }
 
+// IsScriptEnabled: scripts of the page are turned off or on for the navigation starting now;
+// ExecuteScript and the document-created scripts still run (they come through DevTools)
+static void apply_script_enabled(View* view) {
+  if (view->script_applied == view->script_enabled) return;
+  view->script_applied = view->script_enabled;
+  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+  p->SetBool("value", !view->script_enabled);
+  devtools_call(view, "Emulation.setScriptExecutionDisabled", p, nullptr);
+}
+
 static void register_bootstrap(View* view) {
   if (!view->bootstrap_id.empty()) {
     CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
@@ -11926,11 +11944,13 @@ class Client : public CefClient,
     else if ((transition & TT_SOURCE_MASK) == TT_RELOAD) nav_kind = 0;  // RELOAD
     Msg reply;
     hlog("before_browse view=%u url=%s transition=%u kind=%d", view_, url.c_str(), transition, nav_kind);
+    bool cancel = false;
     if (request_sync(make_msg(WV2_NAVIGATION_STARTING, view_, 0,
                               {url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
                                std::to_string(nav_kind)}), &reply, 10000))
-      return reply.num(0) != 0;
-    return false;
+      cancel = reply.num(0) != 0;
+    if (!cancel) apply_script_enabled(v);
+    return cancel;
   }
 
   bool OnCertificateError(CefRefPtr<CefBrowser>, cef_errorcode_t cert_error, const CefString& request_url,
@@ -13432,6 +13452,15 @@ static void handle_msg(Msg m) {
     case WV2_SET_SETTINGS:
       v->context_menus = m.num(0) != 0;
       v->accelerator_keys = m.num(1) != 0;
+      if (m.fields.size() >= 5) {
+        bool web_messages = m.num(3) != 0, host_objects = m.num(4) != 0;
+        v->script_enabled = m.num(2) != 0;
+        if (web_messages != v->web_messages || host_objects != v->host_objects_allowed) {
+          v->web_messages = web_messages;
+          v->host_objects_allowed = host_objects;
+          register_bootstrap(v);  // takes effect in new documents
+        }
+      }
       break;
     case WV2_SET_EVENT_FLAGS:
       v->event_flags = static_cast<uint32_t>(m.num(0));
