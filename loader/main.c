@@ -516,36 +516,61 @@ static void host_args_add( char **buf, size_t *len, const WCHAR *arg )
     (*buf)[*len] = 0;
 }
 
+/* Browser arguments from a command line, for the host: those it allows */
+static void host_args_add_line( char **buf, size_t *len, const WCHAR *value )
+{
+    WCHAR *line, **argv;
+    int argc = 0, i;
+
+    /* CommandLineToArgvW takes the first argument as the program */
+    if (!(line = malloc( (wcslen( value ) + 3) * sizeof(WCHAR) ))) return;
+    wcscpy( line, L"x " );
+    wcscat( line, value );
+    if ((argv = CommandLineToArgvW( line, &argc )))
+    {
+        for (i = 1; i < argc; i++)
+        {
+            if (host_arg_allowed( argv[i] )) host_args_add( buf, len, argv[i] );
+            else TRACE( "leaving out browser argument %s\n", debugstr_w( argv[i] ) );
+        }
+        LocalFree( argv );
+    }
+    free( line );
+}
+
+/* WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, which takes the place of the options' arguments */
+static WCHAR *env_browser_args(void)
+{
+    DWORD size = GetEnvironmentVariableW( L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", NULL, 0 );
+    WCHAR *value;
+
+    if (!size || !(value = malloc( size * sizeof(WCHAR) ))) return NULL;
+    if (!GetEnvironmentVariableW( L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", value, size ))
+    {
+        free( value );
+        return NULL;
+    }
+    return value;
+}
+
 static char *options_host_args( ICoreWebView2EnvironmentOptions *options )
 {
     ICoreWebView2EnvironmentOptions4 *options4;
     char *buf = NULL;
     size_t len = 0;
-    WCHAR *value = NULL, arg[512];
+    WCHAR *value = NULL, arg[512], *env_args = env_browser_args();
+    BOOL from_env = env_args != NULL;
 
-    if (!options) return NULL;
-    if (SUCCEEDED(ICoreWebView2EnvironmentOptions_get_AdditionalBrowserArguments( options, &value )) && value)
+    if (env_args)
     {
-        WCHAR *line;
-        int argc = 0, i;
-        WCHAR **argv;
-
-        /* CommandLineToArgvW takes the first argument as the program */
-        if ((line = malloc( (wcslen( value ) + 3) * sizeof(WCHAR) )))
-        {
-            wcscpy( line, L"x " );
-            wcscat( line, value );
-            if ((argv = CommandLineToArgvW( line, &argc )))
-            {
-                for (i = 1; i < argc; i++)
-                {
-                    if (host_arg_allowed( argv[i] )) host_args_add( &buf, &len, argv[i] );
-                    else TRACE( "leaving out browser argument %s\n", debugstr_w( argv[i] ) );
-                }
-                LocalFree( argv );
-            }
-            free( line );
-        }
+        host_args_add_line( &buf, &len, env_args );
+        free( env_args );
+    }
+    if (!options) return buf;
+    if (!from_env && SUCCEEDED(ICoreWebView2EnvironmentOptions_get_AdditionalBrowserArguments( options, &value )) &&
+        value)
+    {
+        host_args_add_line( &buf, &len, value );
         CoTaskMemFree( value );
     }
     value = NULL;

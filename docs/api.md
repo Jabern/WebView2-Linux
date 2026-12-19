@@ -48,7 +48,8 @@ still differs from Microsoft's WebView2.
   `accept_language_list`). `Settings2::UserAgent` is propagated to CEF through
   a DevTools user-agent override (and reset when set empty).
 - Environment options: `AdditionalBrowserArguments` reach Chromium (switches
-  only; the host's own, like `--user-data-dir` or `--type`, are left out),
+  only; the host's own, like `--user-data-dir` or `--type`, are left out), and
+  the `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` environment variable takes their place,
   `Language` sets the UI language and `Accept-Language`, and
   `CustomSchemeRegistrations` register their schemes in every Chromium
   process (secure context and authority honoured; served through

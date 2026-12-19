@@ -260,9 +260,15 @@ int wmain(int argc, wchar_t** argv)
                                 nullptr, nullptr, wc.hInstance, nullptr);
     ShowWindow(hwnd, SW_SHOWNA);
 
+    // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS replaces the options' arguments: off for these checks
+    WCHAR saved_env[1024] = L"";
+    bool had_env = GetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", saved_env, 1024) > 0;
+    SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", nullptr);
+
     Options* opts = new Options();
     opts->args = L"--autoplay-policy=no-user-gesture-required \"--wv2-test-quoted=a b\" "
                  L"--user-data-dir=C:\\elsewhere --enable-features=WV2OptionsTest";
+    if (had_env) opts->args += std::wstring(L" ") + saved_env;  // e.g. --password-store=basic for a test screen
     opts->lang = L"fr-FR";
     EnvDone* ed = new EnvDone();
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, udf.c_str(), opts, ed);
@@ -279,6 +285,22 @@ int wmain(int argc, wchar_t** argv)
           L"Reserved browser arguments are left out");
     check(cmd.find("--lang=fr-FR") != std::string::npos, L"Language reaches the engine");
     check(cmd.find("--wv2-scheme=app,1,1") != std::string::npos, L"Custom scheme reaches the engine");
+
+    // the environment variable takes the place of AdditionalBrowserArguments
+    {
+        std::wstring env_value = std::wstring(L"--enable-features=WV2EnvArgsTest ") + (had_env ? saved_env : L"");
+        SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", env_value.c_str());
+        EnvDone* ed2 = new EnvDone();
+        std::wstring udf2 = udf + L"_env";
+        CreateCoreWebView2EnvironmentWithOptions(nullptr, udf2.c_str(), opts, ed2);
+        bool ok = wait_for([&] { return ed2->done; }, 30000) && ed2->env;
+        std::string cmd2 = ok ? host_command_line(ed2->env) : "";
+        check(cmd2.find("WV2EnvArgsTest") != std::string::npos &&
+              cmd2.find("--autoplay-policy") == std::string::npos,
+              L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS replaces AdditionalBrowserArguments");
+        if (ed2->env) ed2->env->Release();
+        SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", had_env ? saved_env : nullptr);
+    }
 
     ControllerDone* cd = new ControllerDone();
     env->CreateCoreWebView2Controller(hwnd, cd);
