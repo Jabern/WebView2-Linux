@@ -8528,49 +8528,35 @@ static int web_resource_context_for_type(CefRequest::ResourceType type) {
   }
 }
 
+// The application's answer to WebResourceRequested
+struct ResourceAnswer {
+  std::mutex lock;
+  bool handled = false;
+  int status = 0;
+  std::string reason, headers, body;
+};
+
+// Serves the response the application set in WebResourceRequested
 class WineResourceHandler : public CefResourceHandler {
  public:
-  explicit WineResourceHandler(uint32_t view) : view_(view) {}
+  explicit WineResourceHandler(std::shared_ptr<ResourceAnswer> answer) : answer_(std::move(answer)) {}
 
-  bool Open(CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback> callback) override {
-    handle_request = false;
-    CefRequest::HeaderMap headers;
-    request->GetHeaderMap(headers);
-    std::string header_text;
-    for (const auto& h : headers) header_text += h.first.ToString() + ": " + h.second.ToString() + "\r\n";
-    CefRefPtr<WineResourceHandler> self(this);
-    request_async(make_msg(WV2_RESOURCE_REQUEST, view_, 0,
-                           {request->GetURL().ToString(), request->GetMethod().ToString(), header_text,
-                            std::to_string(web_resource_context_for_type(request->GetResourceType()))}),
-                  [self, callback](const Msg& reply) {
-                    {
-                      std::lock_guard<std::mutex> lock(self->lock_);
-                      self->handled_ = reply.num(0) != 0;
-                      self->status_ = static_cast<int>(reply.num(1));
-                      self->reason_ = reply.str(2);
-                      self->headers_ = reply.str(3);
-                      self->body_ = reply.str(4);
-                    }
-                    callback->Continue();
-                  });
+  bool Open(CefRefPtr<CefRequest>, bool& handle_request, CefRefPtr<CefCallback>) override {
+    handle_request = true;
     return true;
   }
 
-  void GetResponseHeaders(CefRefPtr<CefResponse> response, int64_t& length, CefString& redirect) override {
-    std::lock_guard<std::mutex> lock(lock_);
-    if (!handled_) {
-      response->SetStatus(404);
-      length = 0;
-      return;
-    }
-    response->SetStatus(status_ ? status_ : 200);
-    response->SetStatusText(reason_);
+  void GetResponseHeaders(CefRefPtr<CefResponse> response, int64_t& length, CefString&) override {
+    std::lock_guard<std::mutex> lock(answer_->lock);
+    const std::string& headers = answer_->headers;
+    response->SetStatus(answer_->status ? answer_->status : 200);
+    response->SetStatusText(answer_->reason);
     CefResponse::HeaderMap map;
     size_t pos = 0;
-    while (pos < headers_.size()) {
-      size_t end = headers_.find("\r\n", pos);
-      if (end == std::string::npos) end = headers_.size();
-      std::string line = headers_.substr(pos, end - pos);
+    while (pos < headers.size()) {
+      size_t end = headers.find("\r\n", pos);
+      if (end == std::string::npos) end = headers.size();
+      std::string line = headers.substr(pos, end - pos);
       size_t colon = line.find(':');
       if (colon != std::string::npos) {
         std::string name = line.substr(0, colon), value = line.substr(colon + 1);
@@ -8584,17 +8570,18 @@ class WineResourceHandler : public CefResourceHandler {
       pos = end + 2;
     }
     response->SetHeaderMap(map);
-    length = static_cast<int64_t>(body_.size());
+    length = static_cast<int64_t>(answer_->body.size());
   }
 
   bool Read(void* out, int size, int& read, CefRefPtr<CefResourceReadCallback>) override {
-    std::lock_guard<std::mutex> lock(lock_);
-    read = static_cast<int>(std::min<size_t>(size, body_.size() - offset_));
+    std::lock_guard<std::mutex> lock(answer_->lock);
+    const std::string& body = answer_->body;
+    read = static_cast<int>(std::min<size_t>(size, body.size() - offset_));
     if (read <= 0) {
       read = 0;
       return false;
     }
-    memcpy(out, body_.data() + offset_, read);
+    memcpy(out, body.data() + offset_, read);
     offset_ += read;
     return true;
   }
@@ -8602,11 +8589,7 @@ class WineResourceHandler : public CefResourceHandler {
   void Cancel() override {}
 
  private:
-  uint32_t view_;
-  std::mutex lock_;
-  bool handled_ = false;
-  int status_ = 0;
-  std::string reason_, headers_, body_;
+  std::shared_ptr<ResourceAnswer> answer_;
   size_t offset_ = 0;
   IMPLEMENT_REFCOUNTING(WineResourceHandler);
 };
@@ -8620,10 +8603,57 @@ static std::string header_map_text(const CefRequest::HeaderMap& map) {
 class ResourceRequestHandler : public CefResourceRequestHandler {
  public:
   ResourceRequestHandler(uint32_t view, bool intercept) : view_(view), intercept_(intercept) {}
+  // WebResourceRequested is raised before the request starts: a response the application
+  // sets is served, and without one the request goes to the network as the application
+  // left it (address, method, headers), as with WebView2
+  ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
+                                   CefRefPtr<CefCallback> callback) override {
+    answer_.reset();
+    if (!intercept_ || !request) return RV_CONTINUE;
+    CefRequest::HeaderMap headers;
+    request->GetHeaderMap(headers);
+    std::string url = request->GetURL().ToString(), method = request->GetMethod().ToString();
+    {
+      // the request restarts at the address the application gave it: not asked again
+      std::lock_guard<std::mutex> lock(rewritten_lock());
+      auto it = rewritten().find(std::make_pair(view_, url));
+      if (it != rewritten().end()) {
+        rewritten().erase(it);
+        return RV_CONTINUE;
+      }
+    }
+    auto answer = std::make_shared<ResourceAnswer>();
+    answer_ = answer;
+    hlog("resource_ask view=%u url=%s", view_, url.c_str());
+    request_async(make_msg(WV2_RESOURCE_REQUEST, view_, 0,
+                           {url, method, header_map_text(headers),
+                            std::to_string(web_resource_context_for_type(request->GetResourceType()))}),
+                  [answer, request, callback, url, method, view = view_](const Msg& reply) {
+                    {
+                      std::lock_guard<std::mutex> lock(answer->lock);
+                      answer->handled = reply.num(0) != 0;
+                      if (answer->handled) {
+                        answer->status = static_cast<int>(reply.num(1));
+                        answer->reason = reply.str(2);
+                        answer->headers = reply.str(3);
+                        answer->body = reply.str(4);
+                      }
+                    }
+                    hlog("resource_answer view=%u handled=%d fields=%zu", view, answer->handled ? 1 : 0,
+                         reply.fields.size());
+                    if (!answer->handled && reply.fields.size() > 3) apply_request_changes(view, request, url, method, reply);
+                    callback->Continue();
+                  });
+    return RV_CONTINUE_ASYNC;
+  }
   CefRefPtr<CefResourceHandler> GetResourceHandler(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                                                    CefRefPtr<CefRequest>) override {
-    if (!intercept_) return nullptr;
-    return new WineResourceHandler(view_);
+    if (!answer_) return nullptr;
+    {
+      std::lock_guard<std::mutex> lock(answer_->lock);
+      if (!answer_->handled) return nullptr;
+    }
+    return new WineResourceHandler(answer_);
   }
   void OnResourceLoadComplete(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                               CefRefPtr<CefRequest> request, CefRefPtr<CefResponse> response,
@@ -8648,8 +8678,44 @@ class ResourceRequestHandler : public CefResourceRequestHandler {
   }
 
  private:
+  // the address, method and headers the application left on a request it did not answer
+  static std::mutex& rewritten_lock() { static std::mutex m; return m; }
+  static std::multiset<std::pair<uint32_t, std::string>>& rewritten() {
+    static std::multiset<std::pair<uint32_t, std::string>> s;
+    return s;
+  }
+  static void apply_request_changes(uint32_t view, CefRefPtr<CefRequest> request, const std::string& url,
+                                    const std::string& method, const Msg& reply) {
+    std::string new_url = reply.str(1), new_method = reply.str(2), text = reply.str(3);
+    if (!new_url.empty() && new_url != url) {
+      {
+        std::lock_guard<std::mutex> lock(rewritten_lock());
+        rewritten().insert(std::make_pair(view, new_url));
+      }
+      request->SetURL(new_url);
+    }
+    if (!new_method.empty() && new_method != method) request->SetMethod(new_method);
+    CefRequest::HeaderMap map;
+    size_t pos = 0;
+    while (pos < text.size()) {
+      size_t end = text.find("\r\n", pos);
+      if (end == std::string::npos) end = text.size();
+      std::string line = text.substr(pos, end - pos);
+      size_t colon = line.find(':');
+      if (colon != std::string::npos) {
+        std::string value = line.substr(colon + 1);
+        while (!value.empty() && value[0] == ' ') value.erase(0, 1);
+        map.insert({line.substr(0, colon), value});
+      }
+      pos = end + 2;
+    }
+    CefRequest::HeaderMap old_map;
+    request->GetHeaderMap(old_map);
+    if (map != old_map) request->SetHeaderMap(map);
+  }
   uint32_t view_;
   bool intercept_;
+  std::shared_ptr<ResourceAnswer> answer_;
   View* view() { return views.count(view_) ? views[view_] : nullptr; }
   IMPLEMENT_REFCOUNTING(ResourceRequestHandler);
 };
@@ -9163,6 +9229,10 @@ struct PendingWebRequestBlock {
   bool cancel = false, headers_replace = false, completed = false;
   std::string redirect_url;
   std::vector<WebRequestHeaderMod> header_mods;
+  // the handler after the extensions' (WebResourceRequested), run once they are done
+  CefRefPtr<CefResourceRequestHandler> next;
+  CefRefPtr<CefBrowser> browser;
+  CefRefPtr<CefFrame> frame;
 };
 
 static std::mutex webrequest_block_lock;
@@ -9560,6 +9630,7 @@ static void extension_webrequest_block_io(std::shared_ptr<PendingWebRequestBlock
   if (!pending->redirect_url.empty()) {
     pending->request->SetURL(pending->redirect_url);
     pending->url = pending->redirect_url;
+    pending->next = nullptr;  // the request restarts at the new address, and is asked about there
   }
   if (pending->stage == 0) {
     CefRequest::HeaderMap headers;
@@ -9610,6 +9681,14 @@ static void extension_webrequest_block_io(std::shared_ptr<PendingWebRequestBlock
     std::string details = base.substr(0, base.size() - 1) +
         ",\"requestHeaders\":" + webrequest_headers_json(final_headers) + "}";
     extension_webrequest_dispatch(pending->view_id, "onSendHeaders", details);
+  }
+  if (pending->next) {
+    switch (pending->next->OnBeforeResourceLoad(pending->browser, pending->frame, pending->request,
+                                                 pending->callback)) {
+      case RV_CANCEL: pending->callback->Cancel(); return;
+      case RV_CONTINUE_ASYNC: return;  // it continues the request itself
+      default: break;
+    }
   }
   pending->callback->Continue();
 }
@@ -10924,6 +11003,9 @@ class DnrResourceRequestHandler : public CefResourceRequestHandler {
       pending->frame_id = frame_id;
       pending->stage = 0;
       pending->remaining = 0;
+      pending->next = delegate(request);
+      pending->browser = browser;
+      pending->frame = frame;
       {
         std::lock_guard<std::mutex> lock(webrequest_block_lock);
         webrequest_blocks[pending->block_id] = pending;
@@ -11024,10 +11106,20 @@ class DnrResourceRequestHandler : public CefResourceRequestHandler {
     return del ? del->OnResourceResponse(browser, frame, request, response) : false;
   }
  private:
+  // one handler for the request's address: it keeps the application's answer between its calls
   CefRefPtr<CefResourceRequestHandler> delegate(CefRefPtr<CefRequest> request) {
-    return create_view_resource_request_handler(view_, request ? request->GetURL().ToString() : "",
-                                                request ? web_resource_context_for_type(request->GetResourceType()) : 0);
+    std::string url = request ? request->GetURL().ToString() : "";
+    if (!del_created_ || url != del_url_) {
+      del_ = create_view_resource_request_handler(view_, url,
+                                                  request ? web_resource_context_for_type(request->GetResourceType()) : 0);
+      del_url_ = url;
+      del_created_ = true;
+    }
+    return del_;
   }
+  CefRefPtr<CefResourceRequestHandler> del_;
+  std::string del_url_;
+  bool del_created_ = false;
   uint32_t view_;
   std::vector<DnrRule> rules_;
   std::string initiator_;

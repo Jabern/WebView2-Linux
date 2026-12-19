@@ -3,6 +3,7 @@
 // Close, printing, local file sources). Written linearly: each step pumps messages until
 // what it waits for has happened.
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 #include <objbase.h>
 #include <stdio.h>
@@ -841,6 +842,129 @@ static void test_file_source(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// A request the application does not answer in WebResourceRequested goes to the network as
+// the application left it: Response is null until set, header and address changes reach
+// the server
+
+struct TinyServer {
+    SOCKET listener = INVALID_SOCKET;
+    int port = 0;
+    CRITICAL_SECTION cs;
+    std::vector<std::string> requests;  // request line and headers of each request
+    // the last request whose request line starts with the given text
+    std::string find(const std::string& start) {
+        EnterCriticalSection(&cs);
+        std::string r;
+        for (auto& q : requests) if (q.rfind(start, 0) == 0) r = q;
+        LeaveCriticalSection(&cs);
+        return r;
+    }
+    size_t count() { EnterCriticalSection(&cs); size_t n = requests.size(); LeaveCriticalSection(&cs); return n; }
+};
+
+static DWORD WINAPI tiny_server_thread(void* param)
+{
+    TinyServer* server = (TinyServer*)param;
+    for (;;) {
+        SOCKET c = accept(server->listener, nullptr, nullptr);
+        if (c == INVALID_SOCKET) return 0;
+        std::string req;
+        char buf[4096];
+        while (req.find("\r\n\r\n") == std::string::npos) {
+            int got = recv(c, buf, sizeof(buf), 0);
+            if (got <= 0) break;
+            req.append(buf, got);
+        }
+        if (req.empty()) { closesocket(c); continue; }
+        EnterCriticalSection(&server->cs);
+        server->requests.push_back(req.substr(0, req.find("\r\n\r\n")));
+        LeaveCriticalSection(&server->cs);
+        size_t sp = req.find(' '), sp2 = req.find(' ', sp + 1);
+        std::string path = sp2 != std::string::npos ? req.substr(sp + 1, sp2 - sp - 1) : "/";
+        std::string body = "<html><head><title>NET:" + path + "</title></head><body>network</body></html>";
+        std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        send(c, resp.data(), (int)resp.size(), 0);
+        shutdown(c, SD_SEND);
+        while (recv(c, buf, sizeof(buf), 0) > 0) {}
+        closesocket(c);
+    }
+}
+
+static bool tiny_server_start(TinyServer& server)
+{
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) return false;
+    InitializeCriticalSection(&server.cs);
+    server.listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(server.listener, (sockaddr*)&addr, sizeof(addr)) || listen(server.listener, 16)) return false;
+    int len = sizeof(addr);
+    getsockname(server.listener, (sockaddr*)&addr, &len);
+    server.port = ntohs(addr.sin_port);
+    CloseHandle(CreateThread(nullptr, 0, tiny_server_thread, &server, 0, nullptr));
+    return true;
+}
+
+static void test_resource_network(View& v)
+{
+    wprintf(L"== resource network ==\n");
+    static TinyServer server;  // its thread may still use it after the section ends
+    if (!tiny_server_start(server)) { check(false, L"network: local server starts"); return; }
+    std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    int asked = 0, response_null = 0, rewrite_asked = 0;
+    EventRegistrationToken token;
+    v.webview->add_WebResourceRequested(Handler<ICoreWebView2WebResourceRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) {
+            asked++;
+            ICoreWebView2WebResourceResponse* response = nullptr;
+            if (SUCCEEDED(args->get_Response(&response)) && !response) response_null++;
+            if (response) response->Release();
+            ICoreWebView2WebResourceRequest* request = nullptr;
+            args->get_Request(&request);
+            if (!request) return S_OK;
+            ICoreWebView2HttpRequestHeaders* headers = nullptr;
+            if (SUCCEEDED(request->get_Headers(&headers)) && headers) {
+                headers->SetHeader(L"X-From-App", L"added");
+                headers->Release();
+            }
+            LPWSTR uri = nullptr;
+            request->get_Uri(&uri);
+            std::wstring u = take_str(uri);
+            if (u.find(L"/rewrite-me") != std::wstring::npos) {
+                rewrite_asked++;
+                request->put_Uri((u.substr(0, u.find(L"/rewrite-me")) + L"/rewritten").c_str());
+            }
+            request->Release();
+            return S_OK;
+        }), &token);
+    v.webview->AddWebResourceRequestedFilter((base + L"/*").c_str(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+
+    size_t n = v.navs.size();
+    check(navigate(v, base + L"/plain"), L"network: unanswered request completes");
+    check(v.navs.size() > n && v.navs.back().success, L"network: unanswered request succeeds");
+    check(exec(v, L"document.title") == L"\"NET:/plain\"", L"network: the page comes from the server",
+          exec(v, L"document.title"));
+    check(asked >= 1 && response_null == asked, L"network: Response is null until the application sets one");
+    std::string got = server.find("GET /plain ");
+    check(!got.empty() && got.find("X-From-App: added") != std::string::npos,
+          L"network: a header the application adds reaches the server",
+          std::wstring(got.begin(), got.end()));
+
+    check(navigate(v, base + L"/rewrite-me"), L"network: rewritten request completes");
+    check(exec(v, L"document.title") == L"\"NET:/rewritten\"", L"network: a new address the application gives is loaded",
+          exec(v, L"document.title"));
+    check(!server.find("GET /rewritten ").empty() && server.find("GET /rewrite-me").empty(),
+          L"network: the server gets only the new address");
+    check(rewrite_asked == 1, L"network: the application is asked once for a request it rewrites",
+          std::to_wstring(rewrite_asked));
+    v.webview->remove_WebResourceRequested(token);
+    closesocket(server.listener);  // ends the server's thread
+}
+
+// ---------------------------------------------------------------------------
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -866,6 +990,7 @@ int wmain(int argc, wchar_t** argv)
         {L"navigation", test_navigation},
         {L"new_window", test_new_window},
         {L"resource_filters", test_resource_filters},
+        {L"resource_network", test_resource_network},
         {L"json", test_json},
         {L"script_dialogs", test_script_dialogs},
         {L"close", test_close},

@@ -452,11 +452,11 @@ HRESULT web_resource_request_get_details( ICoreWebView2WebResourceRequest *iface
             add = strlen( name ) + strlen( value ) + 4;
             text = realloc( text, (text_len + strlen( name ) + strlen( value ) + 5) * sizeof(WCHAR) );
             if (!text) { free( name ); free( value ); return E_OUTOFMEMORY; }
-            count = MultiByteToWideChar( CP_UTF8, 0, name, -1, text + text_len, 0 ) - 1;
+            count = MultiByteToWideChar( CP_UTF8, 0, name, -1, text + text_len, strlen( name ) + 1 ) - 1;
             text_len += count;
             text[text_len++] = ':';
             text[text_len++] = ' ';
-            count = MultiByteToWideChar( CP_UTF8, 0, value, -1, text + text_len, 0 ) - 1;
+            count = MultiByteToWideChar( CP_UTF8, 0, value, -1, text + text_len, strlen( value ) + 1 ) - 1;
             text_len += count;
             text[text_len++] = '\r';
             text[text_len++] = '\n';
@@ -714,7 +714,7 @@ struct resource_args
     ICoreWebView2WebResourceResponse *response;
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT context_kind;
     struct completion completion;
-    void (*done)( void *, ICoreWebView2WebResourceResponse * );
+    void (*done)( void *, ICoreWebView2WebResourceResponse *, ICoreWebView2WebResourceRequest * );
     void *context;
 };
 
@@ -745,14 +745,8 @@ static HRESULT STDMETHODCALLTYPE resource_args_get_Response( ICoreWebView2WebRes
 {
     struct resource_args *args = impl_from_ICoreWebView2WebResourceRequestedEventArgs2( iface );
     if (!value) return E_POINTER;
-    if (!args->response)
-    {
-        /* asking for it creates an empty one, as with WebView2 */
-        HRESULT hr = web_resource_response_create( NULL, 200, L"OK", NULL, &args->response );
-        if (FAILED(hr)) return hr;
-    }
-    *value = args->response;
-    ICoreWebView2WebResourceResponse_AddRef( *value );
+    /* null until the application sets one: then the request goes to the network */
+    if ((*value = args->response)) ICoreWebView2WebResourceResponse_AddRef( *value );
     return S_OK;
 }
 
@@ -796,13 +790,14 @@ static HRESULT STDMETHODCALLTYPE resource_args_get_RequestedSourceKind(
 static void resource_args_complete( struct completion *completion )
 {
     struct resource_args *args = CONTAINING_RECORD( completion, struct resource_args, completion );
-    args->done( args->context, args->response );
+    args->done( args->context, args->response, &args->request->ICoreWebView2WebResourceRequest_iface );
     ICoreWebView2WebResourceRequestedEventArgs2_Release( &args->ICoreWebView2WebResourceRequestedEventArgs2_iface );
 }
 
 ICoreWebView2WebResourceRequestedEventArgs *web_resource_args_create( const WCHAR *uri, const WCHAR *method,
         const WCHAR *headers, int resource_context,
-        void (*done)( void *, ICoreWebView2WebResourceResponse * ), void *context )
+        void (*done)( void *, ICoreWebView2WebResourceResponse *, ICoreWebView2WebResourceRequest * ),
+        void *context )
 {
     struct resource_args *args;
     struct request *request;

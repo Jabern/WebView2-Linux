@@ -91,7 +91,7 @@ enum wv2_msg
     WV2_TITLE_CHANGED,      /* title */
     WV2_SCRIPT_RESULT,      /* req; ok, JSON result or error message */
     WV2_HOST_OBJECT_CALL,   /* req; object, member, JSON array of arguments -> WV2_HOST_OBJECT_RESULT */
-    WV2_RESOURCE_REQUEST,   /* req; url, method, headers -> WV2_REPLY: handled, status, reason, headers, body */
+    WV2_RESOURCE_REQUEST,   /* req; url, method, headers -> WV2_REPLY: 1, status, reason, headers, body or 0[, url, method, headers] */
     WV2_NEW_WINDOW,         /* req; url, user initiated -> WV2_REPLY: handled */
     WV2_ACCELERATOR_KEY,    /* req; key down (0/1), Windows virtual key, modifiers, repeat -> WV2_REPLY: handled */
     WV2_GOT_FOCUS,

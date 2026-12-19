@@ -372,7 +372,8 @@ HRESULT web_resource_response_create( IStream *content, int status, const WCHAR 
                                       ICoreWebView2WebResourceResponse **out );
 ICoreWebView2WebResourceRequestedEventArgs *web_resource_args_create( const WCHAR *uri, const WCHAR *method,
         const WCHAR *headers, int resource_context,
-        void (*done)( void *, ICoreWebView2WebResourceResponse * ), void *context );
+        void (*done)( void *, ICoreWebView2WebResourceResponse *, ICoreWebView2WebResourceRequest * ),
+        void *context );
 void web_resource_args_complete( ICoreWebView2WebResourceRequestedEventArgs *iface );
 /* status, reason, headers and body of a response, for the host */
 void web_resource_response_write( ICoreWebView2WebResourceResponse *response, struct msg_writer *w );

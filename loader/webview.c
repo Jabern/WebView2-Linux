@@ -364,9 +364,13 @@ static void new_window_requested( struct webview *webview, const struct msg *msg
     ICoreWebView2NewWindowRequestedEventArgs_Release( args );
 }
 
-static void web_resource_done( void *context, ICoreWebView2WebResourceResponse *response )
+/* With a response, the host serves it; without one, the request goes to the network as the
+ * application left it: its address, method and headers. */
+static void web_resource_done( void *context, ICoreWebView2WebResourceResponse *response,
+                               ICoreWebView2WebResourceRequest *request )
 {
     struct pending_reply *pending = context;
+    WCHAR *uri = NULL, *method = NULL, *headers = NULL;
     struct msg_writer w;
 
     msg_start( &w, WV2_REPLY, pending->view, pending->req );
@@ -375,7 +379,20 @@ static void web_resource_done( void *context, ICoreWebView2WebResourceResponse *
         msg_add_int( &w, 1 );
         web_resource_response_write( response, &w );
     }
-    else msg_add_int( &w, 0 );
+    else
+    {
+        msg_add_int( &w, 0 );
+        if (request && SUCCEEDED(web_resource_request_get_details( request, &uri, &method, &headers, NULL )) &&
+            uri && method && headers)
+        {
+            msg_add_wstr( &w, uri );
+            msg_add_wstr( &w, method );
+            msg_add_wstr( &w, headers );
+        }
+        free( uri );
+        free( method );
+        free( headers );
+    }
     host_send( pending->webview->host, &w );
     ICoreWebView2_29_Release( &pending->webview->ICoreWebView2_19_iface );
     free( pending );
@@ -403,7 +420,7 @@ static void web_resource_requested( struct webview *webview, const struct msg *m
             web_resource_args_complete( args );
             ICoreWebView2WebResourceRequestedEventArgs_Release( args );
         }
-        else web_resource_done( pending, NULL );
+        else web_resource_done( pending, NULL, NULL );
     }
     else reply_int( webview, msg, 0 );
     free( uri );
