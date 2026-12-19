@@ -1,0 +1,28 @@
+MODULE    = webview2loader.dll
+UNIXLIB   = webview2loader.so
+IMPORTS   = oleaut32 ole32 shell32 user32 comdlg32 uuid
+
+SOURCES = \
+	args.c \
+	controller.c \
+	extra.c \
+	extra2.c \
+	find.c \
+	fshandle.c \
+	saveas.c \
+	notification.c \
+	capture.c \
+	worker.c \
+	swork.c \
+	frame.c \
+	hostobj.c \
+	ipc.c \
+	main.c \
+	objects.c \
+	objects2.c \
+	provider.c \
+	resource.c \
+	unixlib.c \
+	webview.c \
+	webview2_i.c \
+	webview2.idl

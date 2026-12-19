@@ -1,0 +1,46 @@
+# Testing
+
+The tests in `tests/native/` are Windows programs written against the public WebView2 SDK.
+They run under a Wine with WebView2-Linux installed and check its behaviour.
+
+## What you need
+
+- A Wine build with WebView2-Linux installed (a release runtime, or your own build).
+- The MinGW C++ compiler (`x86_64-w64-mingw32-g++`, `i686-w64-mingw32-g++`) and
+  `x86_64-w64-mingw32-dlltool`.
+- An X display (`DISPLAY`), `xdotool`, Python 3 and Pillow (`python3-pil`).
+- The WebView2 SDK, which the tests compile against:
+
+```bash
+scripts/fetch-sdk.sh 1.0.2478.35
+scripts/fetch-sdk.sh 1.0.4402.50   # for the newer-interfaces test
+```
+
+## Running
+
+```bash
+WINE=/path/to/wine/bin/wine tests/native/run_all.sh
+```
+
+It builds the tests, creates a test prefix (in `$WV2_TEST_TMP`, by default
+`/tmp/wv2-tests`, or `WINEPREFIX` if set), and runs:
+
+| Test | What it checks |
+| --- | --- |
+| rendering smoke test | A page renders into the application's window |
+| input and resize test | Mouse, keyboard and resizing reach the page |
+| API test | The core API: environment, controller, WebView, settings, navigation, scripts, messages, host objects, cookies |
+| environment options and profile test | Environment options and profiles |
+| permission request test | Permission requests from pages and frames |
+| newer SDK interfaces test | Interfaces up to SDK 1.0.4402.50 |
+| 32-bit tests | The API, options and permission tests as 32-bit programs |
+| extended API test | Frames, downloads, printing, DevTools, resources, workers and more |
+| TLS certificate test | Certificate errors and certificate details |
+
+Logs and screenshots go to `tests/native/artifacts/`.
+
+## Comparing with Microsoft's WebView2
+
+`tests/parity/` runs the same page scripts against WebView2-Linux and against a Microsoft
+WebView2 runtime installed in a prefix, and compares the answers. See
+[tests/parity/README.md](../tests/parity/README.md).

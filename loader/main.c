@@ -1,0 +1,680 @@
+/*
+ * WebView2Loader: the WebView2 environment, on a native Chromium (CEF)
+ *
+ * Copyright 2026 Jabern
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include "private.h"
+#include "shlobj.h"
+#include "shellapi.h"
+#include "unixlib.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(webview2);
+
+/* Message windows: WM_WV2_MESSAGE carries a struct msg for an object of ours. */
+
+struct message_target
+{
+    void (*callback)( void *context, struct msg *msg );
+    void *context;
+};
+
+static LRESULT CALLBACK message_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    struct message_target *target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
+
+    if (msg == WM_WV2_MESSAGE)
+    {
+        struct msg *m = (struct msg *)lparam;
+        if (target) target->callback( target->context, m );
+        free( m );
+        return 0;
+    }
+    if (msg == WM_NCDESTROY) free( target );
+    return DefWindowProcW( hwnd, msg, wparam, lparam );
+}
+
+HWND message_window_create( void (*callback)( void *, struct msg * ), void *context )
+{
+    static const WCHAR class_name[] = L"WineWebView2MessageWindow";
+    static BOOL registered;
+    struct message_target *target;
+    WNDCLASSW wc = {0};
+    HWND hwnd;
+
+    if (!registered)
+    {
+        wc.lpfnWndProc = message_wndproc;
+        wc.hInstance = GetModuleHandleW( L"webview2loader.dll" );
+        wc.lpszClassName = class_name;
+        RegisterClassW( &wc );
+        registered = TRUE;
+    }
+    if (!(target = malloc( sizeof(*target) ))) return NULL;
+    target->callback = callback;
+    target->context = context;
+    if (!(hwnd = CreateWindowW( class_name, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL,
+                                GetModuleHandleW( L"webview2loader.dll" ), NULL )))
+    {
+        free( target );
+        return NULL;
+    }
+    SetWindowLongPtrW( hwnd, GWLP_USERDATA, (LONG_PTR)target );
+    return hwnd;
+}
+
+/* Environment */
+
+struct environment
+{
+    ICoreWebView2Environment15 ICoreWebView2Environment12_iface;
+    LONG ref;
+    struct host *host;
+    HWND window;
+    WCHAR *user_data_folder;
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *created_handler;
+    struct event_list new_version_available;
+    struct event_list process_infos_changed;
+    struct event_list browser_process_exited;
+};
+
+static inline struct environment *impl_from_ICoreWebView2Environment12( ICoreWebView2Environment15 *iface )
+{
+    return CONTAINING_RECORD( iface, struct environment, ICoreWebView2Environment12_iface );
+}
+
+ICoreWebView2Environment *environment_iface( struct environment *env )
+{
+    return (ICoreWebView2Environment *)&env->ICoreWebView2Environment12_iface;
+}
+
+static HRESULT STDMETHODCALLTYPE env_QueryInterface( ICoreWebView2Environment15 *iface, REFIID iid, void **out )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+
+    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_ICoreWebView2Environment ) ||
+        IsEqualIID( iid, &IID_ICoreWebView2Environment2 ) || IsEqualIID( iid, &IID_ICoreWebView2Environment3 ) ||
+        IsEqualIID( iid, &IID_ICoreWebView2Environment4 ) || IsEqualIID( iid, &IID_ICoreWebView2Environment5 ) ||
+        IsEqualIID( iid, &IID_ICoreWebView2Environment6 ) || IsEqualIID( iid, &IID_ICoreWebView2Environment7 ) ||
+        IsEqualIID( iid, &IID_ICoreWebView2Environment8 ) || IsEqualIID( iid, &IID_ICoreWebView2Environment9 ) ||
+        IsEqualIID( iid, &IID_ICoreWebView2Environment10 ) || IsEqualIID( iid, &IID_ICoreWebView2Environment11 ) ||
+        IsEqualIID( iid, &IID_ICoreWebView2Environment12 ) || IsEqualIID( iid, &IID_ICoreWebView2Environment13 ) ||
+        IsEqualIID( iid, &IID_ICoreWebView2Environment14 ) || IsEqualIID( iid, &IID_ICoreWebView2Environment15 ))
+    {
+        *out = &env->ICoreWebView2Environment12_iface;
+        IUnknown_AddRef( (IUnknown *)*out );
+        return S_OK;
+    }
+    WARN( "%s not implemented\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE env_AddRef( ICoreWebView2Environment15 *iface )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    ULONG ref = InterlockedIncrement( &env->ref );
+    TRACE( "%p increasing refcount to %lu\n", env, ref );
+    return ref;
+}
+
+static ULONG STDMETHODCALLTYPE env_Release( ICoreWebView2Environment15 *iface )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    ULONG ref = InterlockedDecrement( &env->ref );
+
+    TRACE( "%p decreasing refcount to %lu\n", env, ref );
+    if (!ref)
+    {
+        if (env->created_handler) ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( env->created_handler );
+        event_list_clear( &env->new_version_available );
+        event_list_clear( &env->process_infos_changed );
+        event_list_clear( &env->browser_process_exited );
+        if (env->host) host_detach( env->host, env->window );
+        DestroyWindow( env->window );
+        free( env->user_data_folder );
+        free( env );
+    }
+    return ref;
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateCoreWebView2Controller( ICoreWebView2Environment15 *iface, HWND parent,
+        ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *handler )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+
+    TRACE( "iface %p, parent %p, handler %p\n", iface, parent, handler );
+    if (!handler) return E_POINTER;
+    if (!IsWindow( parent )) return E_INVALIDARG;
+    return controller_create( env, parent, NULL, handler );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateWebResourceResponse( ICoreWebView2Environment15 *iface, IStream *content,
+        int status, LPCWSTR reason, LPCWSTR headers, ICoreWebView2WebResourceResponse **response )
+{
+    TRACE( "iface %p, content %p, status %d, reason %s\n", iface, content, status, debugstr_w( reason ) );
+    if (!response) return E_POINTER;
+    return web_resource_response_create( content, status, reason, headers, response );
+}
+
+static HRESULT STDMETHODCALLTYPE env_get_BrowserVersionString( ICoreWebView2Environment15 *iface, LPWSTR *version )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+
+    if (!version) return E_POINTER;
+    *version = wcsdup_co( host_browser_version( env->host ) );
+    return *version ? S_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT STDMETHODCALLTYPE env_add_NewBrowserVersionAvailable( ICoreWebView2Environment15 *iface,
+        ICoreWebView2NewBrowserVersionAvailableEventHandler *handler, EventRegistrationToken *token )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    return event_add( &env->new_version_available, (IUnknown *)handler, token );
+}
+
+static HRESULT STDMETHODCALLTYPE env_remove_NewBrowserVersionAvailable( ICoreWebView2Environment15 *iface,
+        EventRegistrationToken token )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    return event_remove( &env->new_version_available, token );
+}
+
+static HRESULT STDMETHODCALLTYPE env_get_UserDataFolder( ICoreWebView2Environment15 *iface, LPWSTR *value )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+
+    if (!value) return E_POINTER;
+    *value = wcsdup_co( env->user_data_folder );
+    return *value ? S_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateWebResourceRequest( ICoreWebView2Environment15 *iface, LPCWSTR uri,
+        LPCWSTR method, IStream *post_data, LPCWSTR headers, ICoreWebView2WebResourceRequest **request )
+{
+    TRACE( "iface %p, uri %s, method %s\n", iface, debugstr_w( uri ), debugstr_w( method ) );
+    if (!uri || !method || !request) return !request ? E_POINTER : E_INVALIDARG;
+    return web_resource_request_create( uri, method, post_data, headers, request );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateCoreWebView2CompositionController( ICoreWebView2Environment15 *iface,
+        HWND parent, ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler *handler )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+
+    TRACE( "iface %p, parent %p, handler %p\n", iface, parent, handler );
+    if (!handler) return E_POINTER;
+    if (!IsWindow( parent )) return E_INVALIDARG;
+    return controller_create_composition( env, parent, NULL, handler );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateCoreWebView2PointerInfo( ICoreWebView2Environment15 *iface,
+        ICoreWebView2PointerInfo **pointer_info )
+{
+    (void)iface;
+    return pointer_info_create( pointer_info );
+}
+
+static HRESULT STDMETHODCALLTYPE env_add_BrowserProcessExited( ICoreWebView2Environment15 *iface,
+        ICoreWebView2BrowserProcessExitedEventHandler *handler, EventRegistrationToken *token )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    return event_add( &env->browser_process_exited, (IUnknown *)handler, token );
+}
+
+static HRESULT STDMETHODCALLTYPE env_remove_BrowserProcessExited( ICoreWebView2Environment15 *iface,
+        EventRegistrationToken token )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    return event_remove( &env->browser_process_exited, token );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreatePrintSettings( ICoreWebView2Environment15 *iface,
+        ICoreWebView2PrintSettings **print_settings )
+{
+    (void)iface;
+    return print_settings_create( print_settings );
+}
+
+static HRESULT STDMETHODCALLTYPE env_add_ProcessInfosChanged( ICoreWebView2Environment15 *iface,
+        ICoreWebView2ProcessInfosChangedEventHandler *handler, EventRegistrationToken *token )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    return event_add( &env->process_infos_changed, (IUnknown *)handler, token );
+}
+
+static HRESULT STDMETHODCALLTYPE env_remove_ProcessInfosChanged( ICoreWebView2Environment15 *iface,
+        EventRegistrationToken token )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    return event_remove( &env->process_infos_changed, token );
+}
+
+static HRESULT STDMETHODCALLTYPE env_GetProcessInfos( ICoreWebView2Environment15 *iface,
+        ICoreWebView2ProcessInfoCollection **value )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    if (!value) return E_POINTER;
+    return process_infos_create( host_pid( env->host ), (void **)value );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateContextMenuItem( ICoreWebView2Environment15 *iface, LPCWSTR label,
+        IStream *icon_stream, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND kind, ICoreWebView2ContextMenuItem **item )
+{
+    (void)iface;
+    return context_menu_item_create( label, icon_stream, kind, -1, item );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateCoreWebView2ControllerOptions( ICoreWebView2Environment15 *iface,
+        ICoreWebView2ControllerOptions **options )
+{
+    (void)iface;
+    return controller_options_create( options );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateCoreWebView2ControllerWithOptions( ICoreWebView2Environment15 *iface,
+        HWND parent, ICoreWebView2ControllerOptions *options,
+        ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *handler )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+
+    TRACE( "iface %p, parent %p, options %p, handler %p\n", iface, parent, options, handler );
+    if (!handler) return E_POINTER;
+    if (!IsWindow( parent )) return E_INVALIDARG;
+    return controller_create( env, parent, options, handler );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateCoreWebView2CompositionControllerWithOptions(
+        ICoreWebView2Environment15 *iface, HWND parent, ICoreWebView2ControllerOptions *options,
+        ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler *handler )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+
+    TRACE( "iface %p, parent %p, options %p, handler %p\n", iface, parent, options, handler );
+    if (!handler) return E_POINTER;
+    if (!IsWindow( parent )) return E_INVALIDARG;
+    return controller_create_composition( env, parent, options, handler );
+}
+
+static HRESULT STDMETHODCALLTYPE env_get_FailureReportFolderPath( ICoreWebView2Environment15 *iface, LPWSTR *value )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    size_t len;
+    WCHAR *path;
+
+    if (!value) return E_POINTER;
+    len = wcslen( env->user_data_folder ) + wcslen( L"\\Crashpad" ) + 1;
+    if (!(path = CoTaskMemAlloc( len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+    swprintf( path, len, L"%ls\\Crashpad", env->user_data_folder );
+    SHCreateDirectoryExW( NULL, path, NULL );
+    *value = path;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateSharedBuffer( ICoreWebView2Environment15 *iface, UINT64 size,
+        ICoreWebView2SharedBuffer **shared_buffer )
+{
+    (void)iface;
+    return shared_buffer_create( size, shared_buffer );
+}
+
+static HRESULT STDMETHODCALLTYPE env_GetProcessExtendedInfos( ICoreWebView2Environment15 *iface,
+        ICoreWebView2GetProcessExtendedInfosCompletedHandler *handler )
+{
+    struct environment *env = impl_from_ICoreWebView2Environment12( iface );
+    ICoreWebView2ProcessExtendedInfoCollection *collection = NULL;
+    HRESULT hr;
+
+    if (!handler) return E_POINTER;
+    hr = process_extended_infos_create( host_pid( env->host ), (void **)&collection );
+    ICoreWebView2GetProcessExtendedInfosCompletedHandler_AddRef( handler );
+    ICoreWebView2GetProcessExtendedInfosCompletedHandler_Invoke( handler, SUCCEEDED(hr) ? S_OK : hr,
+                                                                  SUCCEEDED(hr) ? collection : NULL );
+    ICoreWebView2GetProcessExtendedInfosCompletedHandler_Release( handler );
+    if (collection) ICoreWebView2ProcessExtendedInfoCollection_Release( collection );
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE env_GetAutomationProviderForWindow( ICoreWebView2Environment15 *iface,
+        HWND hwnd, IUnknown **provider )
+{
+    (void)iface;
+    if (!provider) return E_POINTER;
+    if (!IsWindow( hwnd )) return E_INVALIDARG;
+    return automation_provider_create( hwnd, provider );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateWebFileSystemFileHandle( ICoreWebView2Environment15 *iface,
+        LPCWSTR path, COREWEBVIEW2_FILE_SYSTEM_HANDLE_PERMISSION permission, ICoreWebView2FileSystemHandle **value )
+{
+    return fs_handle_create( path, COREWEBVIEW2_FILE_SYSTEM_HANDLE_KIND_FILE, permission, value );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateWebFileSystemDirectoryHandle( ICoreWebView2Environment15 *iface,
+        LPCWSTR path, COREWEBVIEW2_FILE_SYSTEM_HANDLE_PERMISSION permission, ICoreWebView2FileSystemHandle **value )
+{
+    return fs_handle_create( path, COREWEBVIEW2_FILE_SYSTEM_HANDLE_KIND_DIRECTORY, permission, value );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateObjectCollection( ICoreWebView2Environment15 *iface,
+        UINT32 length, IUnknown **items, ICoreWebView2ObjectCollection **value )
+{
+    return object_collection_create( length, items, value );
+}
+
+static HRESULT STDMETHODCALLTYPE env_CreateFindOptions( ICoreWebView2Environment15 *iface,
+        ICoreWebView2FindOptions **value )
+{
+    return find_options_create( value );
+}
+
+#include "main_vtbl.h"
+
+struct host *environment_host( ICoreWebView2Environment *iface )
+{
+    return impl_from_ICoreWebView2Environment12( (ICoreWebView2Environment15 *)iface )->host;
+}
+
+static void environment_message( void *context, struct msg *msg )
+{
+    struct environment *env = context;
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler = env->created_handler;
+
+    if (msg->type != WV2_READY && msg->type != WV2_PROCESS_FAILED) return;
+    if (msg->type == WV2_READY)
+    {
+        if (!handler) return;
+        env->created_handler = NULL;
+        TRACE( "environment %p ready\n", env );
+        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Invoke( handler, S_OK, environment_iface( env ) );
+        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( handler );
+        ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );  /* held while starting */
+        return;
+    }
+    if (handler)
+    {
+        env->created_handler = NULL;
+        TRACE( "environment %p failed\n", env );
+        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Invoke( handler, HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), NULL );
+        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( handler );
+        ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );
+        return;
+    }
+    {
+        ICoreWebView2BrowserProcessExitedEventArgs *args = NULL;
+        TRACE( "environment %p browser process exited\n", env );
+        if (SUCCEEDED(browser_process_exited_args_create( COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_FAILED,
+                                                           host_pid( env->host ), &args )))
+        {
+            event_invoke( &env->browser_process_exited, (IUnknown *)environment_iface( env ), (IUnknown *)args );
+            ICoreWebView2BrowserProcessExitedEventArgs_Release( args );
+        }
+        event_invoke( &env->process_infos_changed, (IUnknown *)environment_iface( env ), NULL );
+    }
+}
+
+/* The folder of a user data folder left out: next to the executable, as WebView2 has
+ * it, unless that can't be written, then in the local application data. */
+static WCHAR *default_user_data_folder(void)
+{
+    WCHAR exe[MAX_PATH], path[MAX_PATH], *name, *ext;
+
+    GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) );
+    name = wcsrchr( exe, '\\' ) ? wcsrchr( exe, '\\' ) + 1 : exe;
+    if ((ext = wcsrchr( name, '.' ))) *ext = 0;
+    if (FAILED(SHGetFolderPathW( NULL, CSIDL_LOCAL_APPDATA, NULL, 0, path ))) return NULL;
+    wcscat( path, L"\\" );
+    wcscat( path, name );
+    wcscat( path, L".WebView2" );
+    return wcsdup( path );
+}
+
+HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args,
+                            ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler )
+{
+    struct environment *env;
+    HRESULT hr;
+
+    if (!(env = calloc( 1, sizeof(*env) ))) return E_OUTOFMEMORY;
+    env->ICoreWebView2Environment12_iface.lpVtbl = &env_vtbl;
+    env->ref = 1;
+    event_list_init( &env->new_version_available );
+    event_list_init( &env->process_infos_changed );
+    event_list_init( &env->browser_process_exited );
+    env->user_data_folder = user_data_folder && *user_data_folder ? wcsdup( user_data_folder ) : default_user_data_folder();
+    if (!env->user_data_folder)
+    {
+        free( env );
+        return E_OUTOFMEMORY;
+    }
+    SHCreateDirectoryExW( NULL, env->user_data_folder, NULL );
+    if (!(env->window = message_window_create( environment_message, env )))
+    {
+        free( env->user_data_folder );
+        free( env );
+        return E_FAIL;
+    }
+    if (FAILED(hr = host_start( env->user_data_folder, host_args, env->window, &env->host )))
+    {
+        DestroyWindow( env->window );
+        free( env->user_data_folder );
+        free( env );
+        return hr;
+    }
+    env->created_handler = handler;
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_AddRef( handler );
+    TRACE( "environment %p, user data %s\n", env, debugstr_w( env->user_data_folder ) );
+    return S_OK;   /* our reference is given to the handler when the host is ready */
+}
+
+/* Host arguments for the environment options, one per line: the application's browser
+ * switches that the engine knows, its language and its custom schemes. */
+static BOOL host_arg_allowed( const WCHAR *arg )
+{
+    static const WCHAR *const reserved[] =
+    {
+        /* the host's own, and the profile folder, which the user data folder sets */
+        L"--ipc-fd", L"--cache-path", L"--drive-c", L"--wv2-", L"--user-data-dir",
+        L"--type", L"--ozone-platform", L"--remote-debugging-pipe",
+    };
+    unsigned int i;
+
+    if (wcsncmp( arg, L"--", 2 ) || !arg[2]) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(reserved); i++)
+    {
+        size_t len = wcslen( reserved[i] );
+        if (!wcsncmp( arg, reserved[i], len ) && (reserved[i][len - 1] == '-' || !arg[len] || arg[len] == '='))
+            return FALSE;
+    }
+    return !wcschr( arg, '\n' );
+}
+
+static void host_args_add( char **buf, size_t *len, const WCHAR *arg )
+{
+    int size = WideCharToMultiByte( CP_UTF8, 0, arg, -1, NULL, 0, NULL, NULL );
+    char *grown;
+
+    if (size <= 1 || !(grown = realloc( *buf, *len + size + 1 ))) return;
+    *buf = grown;
+    WideCharToMultiByte( CP_UTF8, 0, arg, -1, *buf + *len, size, NULL, NULL );
+    *len += size - 1;
+    (*buf)[(*len)++] = '\n';
+    (*buf)[*len] = 0;
+}
+
+static char *options_host_args( ICoreWebView2EnvironmentOptions *options )
+{
+    ICoreWebView2EnvironmentOptions4 *options4;
+    char *buf = NULL;
+    size_t len = 0;
+    WCHAR *value = NULL, arg[512];
+
+    if (!options) return NULL;
+    if (SUCCEEDED(ICoreWebView2EnvironmentOptions_get_AdditionalBrowserArguments( options, &value )) && value)
+    {
+        WCHAR *line;
+        int argc = 0, i;
+        WCHAR **argv;
+
+        /* CommandLineToArgvW takes the first argument as the program */
+        if ((line = malloc( (wcslen( value ) + 3) * sizeof(WCHAR) )))
+        {
+            wcscpy( line, L"x " );
+            wcscat( line, value );
+            if ((argv = CommandLineToArgvW( line, &argc )))
+            {
+                for (i = 1; i < argc; i++)
+                {
+                    if (host_arg_allowed( argv[i] )) host_args_add( &buf, &len, argv[i] );
+                    else TRACE( "leaving out browser argument %s\n", debugstr_w( argv[i] ) );
+                }
+                LocalFree( argv );
+            }
+            free( line );
+        }
+        CoTaskMemFree( value );
+    }
+    value = NULL;
+    if (SUCCEEDED(ICoreWebView2EnvironmentOptions_get_Language( options, &value )) && value && *value &&
+        wcslen( value ) < 64 && !wcschr( value, '\n' ))
+    {
+        swprintf( arg, ARRAY_SIZE(arg), L"--lang=%s", value );
+        host_args_add( &buf, &len, arg );
+    }
+    CoTaskMemFree( value );
+    if (SUCCEEDED(ICoreWebView2EnvironmentOptions_QueryInterface( options, &IID_ICoreWebView2EnvironmentOptions4,
+                                                                    (void **)&options4 )))
+    {
+        ICoreWebView2CustomSchemeRegistration **schemes = NULL;
+        UINT32 count = 0, i;
+
+        if (SUCCEEDED(ICoreWebView2EnvironmentOptions4_GetCustomSchemeRegistrations( options4, &count, &schemes )) && schemes)
+        {
+            for (i = 0; i < count; i++)
+            {
+                WCHAR *name = NULL;
+                BOOL secure = FALSE, authority = FALSE;
+
+                if (!schemes[i]) continue;
+                if (SUCCEEDED(ICoreWebView2CustomSchemeRegistration_get_SchemeName( schemes[i], &name )) && name &&
+                    *name && wcslen( name ) < 64 && !wcspbrk( name, L",\n" ))
+                {
+                    ICoreWebView2CustomSchemeRegistration_get_TreatAsSecure( schemes[i], &secure );
+                    ICoreWebView2CustomSchemeRegistration_get_HasAuthorityComponent( schemes[i], &authority );
+                    swprintf( arg, ARRAY_SIZE(arg), L"--wv2-scheme=%s,%d,%d", name, !!secure, !!authority );
+                    host_args_add( &buf, &len, arg );
+                }
+                CoTaskMemFree( name );
+                ICoreWebView2CustomSchemeRegistration_Release( schemes[i] );
+            }
+            CoTaskMemFree( schemes );
+        }
+        ICoreWebView2EnvironmentOptions4_Release( options4 );
+    }
+    {
+        ICoreWebView2EnvironmentOptions8 *options8;
+        COREWEBVIEW2_SCROLLBAR_STYLE style = COREWEBVIEW2_SCROLLBAR_STYLE_DEFAULT;
+        if (SUCCEEDED(ICoreWebView2EnvironmentOptions_QueryInterface( options, &IID_ICoreWebView2EnvironmentOptions8,
+                                                                        (void **)&options8 )))
+        {
+            ICoreWebView2EnvironmentOptions8_get_ScrollBarStyle( options8, &style );
+            ICoreWebView2EnvironmentOptions8_Release( options8 );
+        }
+        if (style == COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY) host_args_add( &buf, &len, L"--wv2-overlay-scrollbars" );
+    }
+    if (buf) TRACE( "host arguments %s\n", debugstr_a( buf ) );
+    return buf;
+}
+
+/* Exports */
+
+HRESULT WINAPI CreateCoreWebView2EnvironmentWithOptions( const WCHAR *browser_folder, const WCHAR *user_data_folder,
+        ICoreWebView2EnvironmentOptions *options, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler )
+{
+    char *args;
+    HRESULT hr;
+
+    TRACE( "browser folder %s, user data %s, options %p, handler %p\n", debugstr_w( browser_folder ),
+           debugstr_w( user_data_folder ), options, handler );
+
+    if (!handler) return E_POINTER;
+    args = options_host_args( options );
+    hr = environment_create( user_data_folder, args, handler );
+    free( args );
+    return hr;
+}
+
+HRESULT WINAPI CreateCoreWebView2Environment( ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler )
+{
+    return CreateCoreWebView2EnvironmentWithOptions( NULL, NULL, NULL, handler );
+}
+
+HRESULT WINAPI GetAvailableCoreWebView2BrowserVersionString( const WCHAR *browser_folder, WCHAR **version )
+{
+    struct host_version_params params;
+    char buf[64];
+
+    TRACE( "browser folder %s, version %p\n", debugstr_w( browser_folder ), version );
+    if (!version) return E_POINTER;
+    *version = NULL;
+    params.version = buf;
+    params.size = sizeof(buf);
+    if (WINE_UNIX_CALL( unix_host_version, &params )) return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
+    if (!(*version = CoTaskMemAlloc( sizeof(buf) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+    MultiByteToWideChar( CP_UTF8, 0, buf, -1, *version, sizeof(buf) );
+    return S_OK;
+}
+
+HRESULT WINAPI GetAvailableCoreWebView2BrowserVersionStringWithOptions( const WCHAR *browser_folder,
+        ICoreWebView2EnvironmentOptions *options, WCHAR **version )
+{
+    TRACE( "browser folder %s, options %p, version %p\n", debugstr_w( browser_folder ), options, version );
+    return GetAvailableCoreWebView2BrowserVersionString( browser_folder, version );
+}
+
+HRESULT WINAPI CompareBrowserVersions( const WCHAR *version1, const WCHAR *version2, int *result )
+{
+    const WCHAR *a = version1, *b = version2;
+
+    TRACE( "%s, %s\n", debugstr_w( version1 ), debugstr_w( version2 ) );
+    if (!a || !b || !result) return E_INVALIDARG;
+    for (;;)
+    {
+        WCHAR *end_a, *end_b;
+        unsigned long va = wcstoul( a, &end_a, 10 ), vb = wcstoul( b, &end_b, 10 );
+        if (va != vb)
+        {
+            *result = va < vb ? -1 : 1;
+            return S_OK;
+        }
+        if (*end_a != '.' && *end_b != '.') break;
+        a = *end_a == '.' ? end_a + 1 : end_a;
+        b = *end_b == '.' ? end_b + 1 : end_b;
+    }
+    *result = 0;
+    return S_OK;
+}
+
+BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
+{
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        DisableThreadLibraryCalls( instance );
+        return !__wine_init_unix_call();
+    }
+    return TRUE;
+}

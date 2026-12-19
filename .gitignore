@@ -1,0 +1,28 @@
+# The WebView2 SDK: downloaded by scripts/fetch-sdk.sh
+/sdk
+
+# Build outputs
+/out/
+/dist/
+/build*/
+/tests/native/build/
+*.o
+*.so
+*.dll
+*.exe
+*.a
+*.lib
+*.pdb
+__pycache__/
+*.pyc
+
+# Test runs: logs and screenshots
+/tests/native/artifacts/
+/tests/parity/*.out
+/tests/parity/*.log
+
+# Local files
+*.swp
+*~
+.vscode/
+.idea/

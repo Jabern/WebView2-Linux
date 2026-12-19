@@ -1,0 +1,193 @@
+name: Build
+
+# Builds Wine with the patches in wine-patches/, the WebView2 loader against it, the
+# browser host against CEF, and the tests; packages a complete Wine runtime and an add-on
+# archive. A tag v* publishes both as a GitHub release.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WINE_TAG: wine-12.0-rc1
+  CEF_ARCHIVE: cef_binary_156.0.14+g4fa4ab5+chromium-156.0.8078.48_linux64_minimal
+  CEF_SHA1: d091c82a8655113a34616c08cb340bf92310298d
+  RUNTIME_PREFIX: /opt/wine-webview2
+
+jobs:
+  build:
+    name: Build and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set the version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME}"; else v="dev-${GITHUB_SHA::8}"; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "Version: $v"
+
+      - name: Install build dependencies
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ccache cmake flex bison unzip xz-utils bzip2 \
+            gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 g++-mingw-w64-x86-64 g++-mingw-w64-i686 \
+            libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcomposite-dev \
+            libxdamage-dev libxcursor-dev libxi-dev libxfixes-dev libxrender-dev \
+            libgl-dev libegl-dev libvulkan-dev libfreetype-dev libfontconfig-dev \
+            libgnutls28-dev libpulse-dev libasound2-dev libudev-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libcups2-dev
+
+      - name: Restore the compiler cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ env.WINE_TAG }}-${{ hashFiles('wine-patches/*.patch', 'loader/**') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ env.WINE_TAG }}-${{ hashFiles('wine-patches/*.patch', 'loader/**') }}-
+            ccache-${{ env.WINE_TAG }}-
+
+      - name: Get Wine and apply the patches
+        run: |
+          ccache -M 5G
+          git clone --depth 1 --branch "$WINE_TAG" https://gitlab.winehq.org/wine/wine.git wine-src
+          cd wine-src
+          for p in "$GITHUB_WORKSPACE"/wine-patches/*.patch; do
+            echo "Applying $(basename "$p")"
+            git apply "$p" || { echo "::error file=wine-patches/$(basename "$p")::does not apply to $WINE_TAG"; exit 1; }
+          done
+
+      - name: Configure Wine
+        run: |
+          mkdir build-wine && cd build-wine
+          ../wine-src/configure --prefix="$RUNTIME_PREFIX" \
+            --enable-archs=i386,x86_64 --disable-tests --without-capi --without-gstreamer \
+            CC="ccache gcc" CXX="ccache g++" \
+            i386_CC="ccache i686-w64-mingw32-gcc" i386_CXX="ccache i686-w64-mingw32-g++" \
+            x86_64_CC="ccache x86_64-w64-mingw32-gcc" x86_64_CXX="ccache x86_64-w64-mingw32-g++"
+          grep -q '^#define SONAME_LIBXDAMAGE ' include/config.h || { echo "::error::XDamage is missing"; exit 1; }
+          grep -q '^#define SONAME_LIBX11 ' include/config.h || { echo "::error::X11 is missing"; exit 1; }
+
+      - name: Build Wine
+        run: |
+          cd build-wine
+          make -j"$(nproc)"
+          ccache -s
+
+      - name: Build the WebView2 loader
+        run: sh loader/build.sh wine-src build-wine out/loader
+
+      - name: Get CEF
+        run: |
+          url="https://cef-builds.spotifycdn.com/$(printf '%s' "$CEF_ARCHIVE" | sed 's/+/%2B/g').tar.bz2"
+          curl -fL --retry 3 -o cef.tar.bz2 "$url"
+          echo "$CEF_SHA1  cef.tar.bz2" | sha1sum -c
+          tar -xjf cef.tar.bz2 && rm cef.tar.bz2
+          mv "$CEF_ARCHIVE" cef
+          cmake -S cef -B cef/build -DCMAKE_BUILD_TYPE=Release
+          make -C cef/build -j"$(nproc)" libcef_dll_wrapper
+
+      - name: Build the browser host
+        run: sh host/build.sh "$GITHUB_WORKSPACE/cef" "$GITHUB_WORKSPACE/out/wv2host"
+
+      - name: Build the tests
+        run: |
+          scripts/fetch-sdk.sh 1.0.2478.35
+          scripts/fetch-sdk.sh 1.0.4402.50
+          sh tests/native/build.sh
+
+      - name: Package
+        run: |
+          A="webview2-linux-$VERSION-x86_64"
+          L="dist/$A/lib"
+          install -Dm644 out/loader/x86_64-windows/webview2loader.dll "$L/wine/x86_64-windows/webview2loader.dll"
+          install -Dm644 out/loader/i386-windows/webview2loader.dll "$L/wine/i386-windows/webview2loader.dll"
+          install -Dm644 out/loader/x86_64-unix/webview2loader.so "$L/wine/x86_64-unix/webview2loader.so"
+          H="$L/wine-webview2"
+          install -Dm755 out/wv2host "$H/wv2host"
+          for f in libcef.so libvk_swiftshader.so libvulkan.so.1 v8_context_snapshot.bin vk_swiftshader_icd.json; do
+            cp -a "cef/Release/$f" "$H/"
+          done
+          cp -a cef/Resources/. "$H/"
+          strip --strip-unneeded "$H/libcef.so" "$H/libvk_swiftshader.so" "$H/libvulkan.so.1" "$H/wv2host"
+          sed -n 's/^#define CEF_VERSION ".*chromium-\([0-9.]*\)".*/\1/p' cef/include/cef_version.h > "$H/version"
+          test -s "$H/version"
+          cp cef/LICENSE.txt "$H/LICENSE.CEF.txt"
+          cp scripts/install.sh LICENSE THIRD-PARTY-NOTICES.md "dist/$A/"
+          cp docs/installing.md "dist/$A/INSTALL.md"
+          tar -C dist -cJf "dist/$A.tar.xz" "$A"
+
+          # the complete runtime: patched Wine with WebView2-Linux installed
+          R="wine-${WINE_TAG#wine-}-webview2-linux-$VERSION-x86_64"
+          make -C build-wine install DESTDIR="$GITHUB_WORKSPACE/stage" >/dev/null
+          mkdir -p "dist/$R"
+          cp -a "stage$RUNTIME_PREFIX/." "dist/$R/"
+          "dist/$A/install.sh" "dist/$R"
+          cp LICENSE THIRD-PARTY-NOTICES.md "dist/$R/"
+          cp docs/installing.md "dist/$R/INSTALL.md"
+          tar -C dist -cJf "dist/$R.tar.xz" "$R"
+
+          cd dist && sha256sum ./*.tar.xz | sed 's| \./| |' > SHA256SUMS && cat SHA256SUMS
+          ls -la
+
+      - name: Upload the archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: webview2-linux-${{ env.VERSION }}
+          path: |
+            dist/*.tar.xz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Download the archives
+        uses: actions/download-artifact@v7
+        with:
+          name: webview2-linux-${{ github.ref_name }}
+          path: dist
+
+      - name: Write the release notes
+        run: |
+          {
+            awk -v v="## ${GITHUB_REF_NAME}" '$0 == v {f=1; next} /^## / {f=0} f' CHANGELOG.md
+            echo
+            echo "## Downloads"
+            echo
+            echo "- \`wine-12.0-rc1-webview2-linux-${GITHUB_REF_NAME}-x86_64.tar.xz\`: Wine 12.0-rc1 with the"
+            echo "  patches from \`wine-patches/\` and WebView2-Linux installed. Unpack it anywhere and use its \`bin/wine\`."
+            echo "- \`webview2-linux-${GITHUB_REF_NAME}-x86_64.tar.xz\`: WebView2-Linux only, for a Wine you built"
+            echo "  yourself with the patches from \`wine-patches/\`. Install it with \`./install.sh /path/to/wine\`."
+            echo
+            echo "See [docs/installing.md](docs/installing.md). Checksums are in \`SHA256SUMS\`."
+          } > notes.md
+          cat notes.md
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.xz dist/SHA256SUMS \
+            --verify-tag --title "WebView2-Linux $GITHUB_REF_NAME" --notes-file notes.md \
+            --repo "$GITHUB_REPOSITORY"

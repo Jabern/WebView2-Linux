@@ -1,0 +1,43 @@
+# chrome.webview surface, page environment and messaging.
+JSON.stringify(Object.keys(chrome.webview).sort())
+typeof chrome.webview.postMessage
+typeof chrome.webview.addEventListener
+typeof chrome.webview.removeEventListener
+typeof chrome.webview.postMessageWithAdditionalObjects
+typeof chrome.webview.releaseBuffer
+(chrome.webview.postMessage('plain string'), 'sent')
+(chrome.webview.postMessage({a: 1, b: [true, null]}), 'sent')
+(chrome.webview.postMessage(42), 'sent')
+(chrome.webview.postMessage(undefined), 'sent')
+(function(){ try { chrome.webview.postMessage(function(){}); return 'sent'; } catch (e) { return 'threw ' + e.name; } })()
+(function(){ try { chrome.webview.postMessage(Symbol('x')); return 'sent'; } catch (e) { return 'threw ' + e.name; } })()
+typeof window.chrome
+JSON.stringify(Object.keys(window.chrome).sort())
+navigator.userAgent.replace(/[0-9.]+/g, 'N')
+/Edg\//.test(navigator.userAgent)
+navigator.webdriver
+navigator.vendor
+navigator.platform
+navigator.languages.length > 0
+window.devicePixelRatio
+typeof document.hasFocus
+location.href.slice(0, 9)
+document.referrer
+typeof window.external
+typeof window.chrome.webview.hostObjects
+window.isSecureContext
+typeof navigator.serviceWorker
+typeof navigator.credentials
+typeof navigator.share
+typeof Notification
+typeof window.showSaveFilePicker
+typeof navigator.clipboard
+document.querySelector('#f').contentWindow.chrome && typeof document.querySelector('#f').contentWindow.chrome.webview
+typeof Intl.DateTimeFormat().resolvedOptions().timeZone
+navigator.userAgentData && navigator.userAgentData.platform
+navigator.userAgentData && JSON.stringify(navigator.userAgentData.brands.map(b => b.brand).sort())
+(function(){ try { localStorage.setItem('k', 'v'); return localStorage.getItem('k'); } catch (e) { return 'threw ' + e.name; } })()
+(function(){ try { return document.cookie = 'a=b', document.cookie; } catch (e) { return 'threw ' + e.name; } })()
+location.origin
+document.domain
+typeof indexedDB.open

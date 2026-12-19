@@ -1,0 +1,55 @@
+# Host object behaviour. One JavaScript expression per line.
+typeof chrome.webview.hostObjects
+typeof chrome.webview.hostObjects.app
+typeof chrome.webview.hostObjects.sync
+chrome.webview.hostObjects.app.Add(20, 22)
+chrome.webview.hostObjects.app.Add('20', 22)
+chrome.webview.hostObjects.app.Add(1.5, 2.25)
+chrome.webview.hostObjects.sync.app.Add(20, 22)
+chrome.webview.hostObjects.app.Name
+chrome.webview.hostObjects.sync.app.Name
+(chrome.webview.hostObjects.sync.app.Name = 'renamed', chrome.webview.hostObjects.sync.app.Name)
+chrome.webview.hostObjects.app.Count
+chrome.webview.hostObjects.sync.app.Count
+chrome.webview.hostObjects.app.Fail()
+(function(){ try { chrome.webview.hostObjects.sync.app.Fail(); return 'no throw'; } catch (e) { return 'threw ' + e.message; } })()
+chrome.webview.hostObjects.app.Missing()
+(function(){ try { return chrome.webview.hostObjects.sync.app.Missing(); } catch (e) { return 'threw ' + e.message; } })()
+chrome.webview.hostObjects.app.Echo('text')
+chrome.webview.hostObjects.app.Echo(42)
+chrome.webview.hostObjects.app.Echo(4.5)
+chrome.webview.hostObjects.app.Echo(true)
+chrome.webview.hostObjects.app.Echo(null)
+chrome.webview.hostObjects.app.Echo(undefined)
+chrome.webview.hostObjects.app.Echo([1, 2, 3])
+chrome.webview.hostObjects.app.Echo({a: 1})
+chrome.webview.hostObjects.app.Echo(new Date(0))
+chrome.webview.hostObjects.app.Echo(12345678901234)
+chrome.webview.hostObjects.app.Arr()
+chrome.webview.hostObjects.sync.app.Arr()
+chrome.webview.hostObjects.app.Child().then(c => typeof c)
+chrome.webview.hostObjects.app.Child().then(c => 'got child')
+(async () => { const c = await chrome.webview.hostObjects.app.Child(); return await c.Add(7, 8); })()
+(async () => { const c = await chrome.webview.hostObjects.app.Child(); return await c.Depth; })()
+chrome.webview.hostObjects.sync.app.Child().Add(7, 8)
+chrome.webview.hostObjects.sync.app.Child().Depth
+chrome.webview.hostObjects.app.Child().then(c => c.Add(7, 8))
+chrome.webview.hostObjects.sync.app.Echo(chrome.webview.hostObjects.sync.app.Child()).Depth
+typeof chrome.webview.hostObjects.app.then
+typeof chrome.webview.hostObjects.sync.app.then
+JSON.stringify(Object.keys(chrome.webview.hostObjects.options || {}).sort())
+chrome.webview.hostObjects.options && chrome.webview.hostObjects.options.forceAsyncMethodMatches.length
+chrome.webview.hostObjects.cleanupSome ? 'has cleanupSome' : 'no cleanupSome'
+(chrome.webview.hostObjects.app.Add.name, typeof chrome.webview.hostObjects.app.Add)
+(chrome.webview.hostObjects.app.Name = 'async-set', 'assigned')
+chrome.webview.hostObjects.app.Name
+chrome.webview.hostObjects.app.Echo({a: 1, b: [1, 'x']})
+chrome.webview.hostObjects.sync.app.Echo([1, [2, 3]])
+chrome.webview.hostObjects.sync.app.Add(2, 3)
+chrome.webview.hostObjects.app.Child().then(c => c.Depth)
+chrome.webview.hostObjects.app.Child().then(c => c.Child()).then(c => c.Depth)
+chrome.webview.hostObjects.sync.app.Child().Child().Depth
+chrome.webview.hostObjects.app.Echo(new Uint8Array([1, 2, 3]))
+chrome.webview.hostObjects.sync.app.Echo('sync text')
+typeof chrome.webview.hostObjects.sync.missing
+typeof chrome.webview.hostObjects.missing

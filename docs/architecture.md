@@ -1,0 +1,51 @@
+# How WebView2-Linux works
+
+```
+ Windows application (PE)
+   │  calls the WebView2 COM API
+   ▼
+ webview2loader.dll  (Wine built-in, PE)
+   │  Wine Unix call
+   ▼
+ webview2loader.so   (Unix side)  ── Unix socket ──►  wv2host  (Linux, CEF)
+                                                         │
+                                                         ▼
+                                       Chromium draws into an X window
+                                       that Wine places inside the
+                                       application's window
+```
+
+**The loader.** Applications load `WebView2Loader.dll` and call its five exports
+(`CreateCoreWebView2EnvironmentWithOptions` and the rest). Wine's built-in
+`webview2loader.dll` implements them and the COM objects behind them: the environment,
+controllers, composition controllers, the WebView, settings, profiles, frames, cookies,
+downloads and every event and argument interface. It is an ordinary Wine DLL, built for both
+x86_64 and i386, so 64-bit and 32-bit applications are covered.
+
+**The host.** For each user data folder the loader starts one `wv2host` process through its
+Unix library and talks to it over a Unix socket. The messages are defined in
+`host/wv2ipc.h`. `wv2host` runs Chromium through CEF, with one browser for each WebView.
+Requests from the application (navigate, run a script, post a message, set a cookie) go to
+the host; events from Chromium (navigation, messages from the page, permission requests,
+downloads) come back and are raised on the application's thread, as in WebView2.
+
+**Windows.** Each controller creates a Win32 child window marked as a native child. With the
+patches in `wine-patches/`, Wine's X11 driver gives that window an X window of its own,
+keeps it in the right place and stacking order, hides and clips it when its window or a parent
+is hidden, and keeps the Win32 focus when X focus moves into it. The host embeds its
+Chromium browser in that X window, so pages draw, scroll and take keyboard and mouse input
+directly.
+
+**Pages and paths.** `file:///C:/...` addresses are translated to the Wine prefix's `drive_c`
+folder by the host and back for the events the application sees. Virtual host name
+mappings, custom schemes and `WebResourceRequested` are served by the host from the
+application's answers.
+
+**Script bridge.** The page-side `chrome.webview` object (`postMessage`, message events,
+`hostObjects`, shared buffers) is set up by the host in every frame. Host objects are
+`IDispatch` objects of the application, called from the page through the loader.
+
+**Profiles.** The profile is in `<user data folder>\EBWebView`, as with Microsoft's
+WebView2. Named and InPrivate profiles have separate cookie jars and storage. Background
+services an embedded browser has no use for (component updates, metrics, translation) are
+off.

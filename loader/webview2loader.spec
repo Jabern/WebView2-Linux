@@ -1,0 +1,5 @@
+@ stdcall CompareBrowserVersions(wstr wstr ptr)
+@ stdcall CreateCoreWebView2Environment(ptr)
+@ stdcall CreateCoreWebView2EnvironmentWithOptions(wstr wstr ptr ptr)
+@ stdcall GetAvailableCoreWebView2BrowserVersionString(wstr ptr)
+@ stdcall GetAvailableCoreWebView2BrowserVersionStringWithOptions(wstr ptr ptr)
