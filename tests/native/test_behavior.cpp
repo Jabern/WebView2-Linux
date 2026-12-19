@@ -620,6 +620,39 @@ static void test_resource_filters(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// B6: ExecuteScript results and WebMessageAsJson are the JSON the page's value gives
+
+static void test_json(View& v)
+{
+    wprintf(L"== JSON ==\n");
+    check(navigate_to_string(v, L"<html><body>json</body></html>"), L"JSON: page loads");
+    struct { const wchar_t* script; const wchar_t* json; } cases[] = {
+        {L"1734567890123", L"1734567890123"},
+        {L"3000000000", L"3000000000"},
+        {L"42", L"42"},
+        {L"1.5", L"1.5"},
+        {L"-0.25", L"-0.25"},
+        {L"({b: 1, a: 2, c: {z: 1, y: [3, 2, 1]}})", L"{\"b\":1,\"a\":2,\"c\":{\"z\":1,\"y\":[3,2,1]}}"},
+        {L"'<div>'", L"\"<div>\""},
+        {L"'quote \" and \\\\ backslash'", L"\"quote \\\" and \\\\ backslash\""},
+        {L"[1, 'two', null, true]", L"[1,\"two\",null,true]"},
+        {L"undefined", L"null"},
+    };
+    for (auto& c : cases) {
+        std::wstring r = exec(v, c.script);
+        check(r == c.json, (std::wstring(L"ExecuteScript ") + c.script).c_str(), L"got " + r);
+    }
+    size_t before = v.messages.size();
+    exec(v, L"chrome.webview.postMessage({id: 3000000000, time: 1734567890123, b: 1, a: [1, 2], s: '<b>'})");
+    check(wait_until([&]{ return v.messages.size() > before; }, 5000), L"WebMessageReceived");
+    if (v.messages.size() > before) {
+        std::wstring json = v.messages[before];
+        check(json == L"{\"id\":3000000000,\"time\":1734567890123,\"b\":1,\"a\":[1,2],\"s\":\"<b>\"}",
+              L"WebMessageAsJson is the page's JSON", json);
+    }
+}
+
+// ---------------------------------------------------------------------------
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -645,6 +678,7 @@ int wmain(int argc, wchar_t** argv)
         {L"navigation", test_navigation},
         {L"new_window", test_new_window},
         {L"resource_filters", test_resource_filters},
+        {L"json", test_json},
     };
     for (auto& t : tests) {
         if (!only.empty() && only != t.name) continue;

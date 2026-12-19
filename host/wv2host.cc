@@ -371,6 +371,65 @@ static std::map<uint32_t, View*> views;  // UI thread
 static std::mutex filters_lock;          // View::filters is read on the IO thread
 static std::mutex virtual_hosts_lock;    // View::virtual_hosts is read on the IO thread
 
+// The text of one member of a JSON object, exactly as written (not parsed and written again:
+// that would turn 123 into 123.0 and sort the keys); found false if the text has no such member
+static size_t json_skip_space(const std::string& t, size_t i) {
+  while (i < t.size() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r')) i++;
+  return i;
+}
+static size_t json_skip_string(const std::string& t, size_t i) {  // t[i] is the opening quote
+  for (i++; i < t.size(); i++) {
+    if (t[i] == '\\') i++;
+    else if (t[i] == '"') return i + 1;
+  }
+  return std::string::npos;
+}
+static size_t json_skip_value(const std::string& t, size_t i) {
+  i = json_skip_space(t, i);
+  if (i >= t.size()) return std::string::npos;
+  if (t[i] == '"') return json_skip_string(t, i);
+  if (t[i] == '{' || t[i] == '[') {
+    int depth = 0;
+    while (i < t.size()) {
+      char c = t[i];
+      if (c == '"') { i = json_skip_string(t, i); if (i == std::string::npos) return i; continue; }
+      if (c == '{' || c == '[') depth++;
+      else if (c == '}' || c == ']') { if (--depth == 0) return i + 1; }
+      i++;
+    }
+    return std::string::npos;
+  }
+  while (i < t.size() && t[i] != ',' && t[i] != '}' && t[i] != ']' && t[i] != ' ' && t[i] != '\n' &&
+         t[i] != '\r' && t[i] != '\t') i++;
+  return i;
+}
+static bool json_member_text(const std::string& t, const std::string& key, std::string* out) {
+  size_t i = json_skip_space(t, 0);
+  if (i >= t.size() || t[i] != '{') return false;
+  i++;
+  for (;;) {
+    i = json_skip_space(t, i);
+    if (i >= t.size() || t[i] != '"') return false;
+    size_t end = json_skip_string(t, i);
+    if (end == std::string::npos) return false;
+    std::string name = t.substr(i + 1, end - i - 2);  // member names here have no escapes
+    i = json_skip_space(t, end);
+    if (i >= t.size() || t[i] != ':') return false;
+    size_t start = json_skip_space(t, i + 1), stop = json_skip_value(t, start);
+    if (stop == std::string::npos) return false;
+    if (name == key) { *out = t.substr(start, stop - start); return true; }
+    i = json_skip_space(t, stop);
+    if (i >= t.size() || t[i] != ',') return false;
+    i++;
+  }
+}
+
+static std::string json_text_of(const std::string& text, const std::string& key, CefRefPtr<CefValue> parsed) {
+  std::string out;
+  if (json_member_text(text, key, &out)) return out;
+  return parsed ? CefWriteJSON(parsed, JSON_WRITER_DEFAULT).ToString() : "null";
+}
+
 static std::string json_quote(const std::string& s) {
   CefRefPtr<CefValue> v = CefValue::Create();
   v->SetString(s);
@@ -12501,8 +12560,11 @@ class Client : public CefClient,
       return;
     }
     CefRefPtr<CefDictionaryValue> r = d->GetDictionary("result");
-    std::string json = "null";
-    if (r && r->HasKey("value")) json = CefWriteJSON(r->GetValue("value"), JSON_WRITER_DEFAULT).ToString();
+    std::string json = "null", result_text;
+    if (r && r->HasKey("value")) {
+      if (!json_member_text(text, "result", &result_text) || !json_member_text(result_text, "value", &json))
+        json = CefWriteJSON(r->GetValue("value"), JSON_WRITER_DEFAULT).ToString();
+    }
     send_msg(make_msg(WV2_SCRIPT_RESULT, view_, req, {"1", json}));
   }
 
@@ -12638,7 +12700,7 @@ class Client : public CefClient,
       pending_frame_results.erase(pit);
       if (d->GetInt("ok") != 0) {
         std::string json = "null";
-        if (d->HasKey("value")) {
+        if (d->HasKey("value") && !json_member_text(payload, "value", &json)) {
           CefRefPtr<CefValue> value = d->GetValue("value");
           if (value) json = CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString();
         }
@@ -12710,7 +12772,7 @@ class Client : public CefClient,
       CefRefPtr<CefFrame> frame = view_frame(v, frame_id);
       std::string url = frame ? frame->GetURL().ToString() : "";
       send_msg(make_msg(WV2_WEB_MESSAGE, view_, 0,
-          {url, d->HasKey("d") ? CefWriteJSON(d->GetValue("d"), JSON_WRITER_DEFAULT).ToString()
+          {url, d->HasKey("d") ? json_text_of(payload, "d", d->GetValue("d"))
                                : std::string("undefined"),  // postMessage(undefined), as Edge reports it
            std::to_string(frame_id)}));
       return;
