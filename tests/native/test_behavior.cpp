@@ -178,7 +178,8 @@ static bool create_view(View& v, const wchar_t* title)
             BOOL redirect = FALSE; args->get_IsRedirected(&redirect);
             wprintf(L"  NavigationStarting id=%llu redirect=%d %ls\n", r.id, redirect, r.uri.c_str());
             if (!pv->nav(r.id)) pv->navs.push_back(r);
-            if (pv->on_starting) pv->on_starting(args);
+            auto on_starting = pv->on_starting;  // it may be replaced meanwhile
+            if (on_starting) on_starting(args);
             return S_OK;
         }), &token);
     v.webview->add_NavigationCompleted(Handler<ICoreWebView2NavigationCompletedEventHandler>(
@@ -261,6 +262,30 @@ static std::wstring exec_async(View& v, const std::wstring& js, int timeout_ms =
     return r;
 }
 
+
+// A WebResourceRequested response with the given body
+static ICoreWebView2WebResourceResponse* make_response(int status, const wchar_t* reason, const std::wstring& headers,
+                                                       const std::string& body)
+{
+    IStream* stream = nullptr;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, body.size() ? body.size() : 1);
+    if (body.size()) { memcpy(GlobalLock(mem), body.data(), body.size()); GlobalUnlock(mem); }
+    CreateStreamOnHGlobal(mem, TRUE, &stream);
+    if (stream) { ULARGE_INTEGER sz; sz.QuadPart = body.size(); stream->SetSize(sz); }
+    ICoreWebView2WebResourceResponse* response = nullptr;
+    g_env->CreateWebResourceResponse(body.empty() ? nullptr : stream, status, reason, headers.c_str(), &response);
+    if (stream) stream->Release();
+    return response;
+}
+
+static std::wstring request_uri(ICoreWebView2WebResourceRequestedEventArgs* args)
+{
+    ICoreWebView2WebResourceRequest* request = nullptr;
+    LPWSTR uri = nullptr;
+    if (SUCCEEDED(args->get_Request(&request)) && request) { request->get_Uri(&uri); request->Release(); }
+    return take_str(uri);
+}
+
 // ---------------------------------------------------------------------------
 // B1: IsScriptEnabled, IsWebMessageEnabled and AreHostObjectsAllowed take effect
 
@@ -320,6 +345,122 @@ static void test_settings(View& v)
     obj->Release();
 }
 
+
+// ---------------------------------------------------------------------------
+// B2, B4: every navigation gets its NavigationCompleted, with its own NavigationId
+
+static void test_navigation(View& v)
+{
+    wprintf(L"== navigation ==\n");
+    EventRegistrationToken token;
+    ICoreWebView2Deferral* held = nullptr;   // a response the test keeps waiting
+    ICoreWebView2WebResourceRequestedEventArgs* held_args = nullptr;
+    v.webview->AddWebResourceRequestedFilter(L"https://nav.test/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    v.webview->add_WebResourceRequested(Handler<ICoreWebView2WebResourceRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) {
+            std::wstring uri = request_uri(args);
+            wprintf(L"  WebResourceRequested %ls\n", uri.c_str());
+            ICoreWebView2WebResourceResponse* response = nullptr;
+            if (uri.find(L"/slow") != std::wstring::npos) {
+                if (!held && SUCCEEDED(args->GetDeferral(&held))) { held_args = args; args->AddRef(); }
+                return S_OK;
+            }
+            if (uri.find(L"/redirect") != std::wstring::npos)
+                response = make_response(302, L"Found", L"Location: https://nav.test/target\r\n", "");
+            else
+                response = make_response(200, L"OK", L"Content-Type: text/html\r\n",
+                                         "<html><body>nav test page</body></html>");
+            args->put_Response(response);
+            response->Release();
+            return S_OK;
+        }), &token);
+
+    // a navigation the application cancels
+    check(navigate(v, L"https://nav.test/first"), L"navigation completes");
+    v.on_starting = [](ICoreWebView2NavigationStartingEventArgs* args) {
+        LPWSTR uri = nullptr; args->get_Uri(&uri);
+        if (take_str(uri).find(L"cancel-me") != std::wstring::npos) args->put_Cancel(TRUE);
+    };
+    size_t n = v.navs.size();
+    check(navigate(v, L"https://nav.test/cancel-me", 5000), L"cancelled navigation: NavigationCompleted is raised");
+    if (v.navs.size() > n) {
+        NavRecord& r = v.navs[n];
+        check(r.completed && !r.success && r.status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+              L"cancelled navigation: IsSuccess FALSE, OPERATION_CANCELED, same NavigationId");
+    } else check(false, L"cancelled navigation: NavigationStarting raised");
+    v.on_starting = nullptr;
+
+    // a navigation replaced by another before it got its response
+    n = v.navs.size();
+    size_t done = v.completed_count();
+    v.webview->Navigate(L"https://nav.test/slow");
+    wait_until([&]{ return held != nullptr; }, 10000);
+    check(held != nullptr, L"replaced navigation: the slow response is pending");
+    v.webview->Navigate(L"https://nav.test/second");
+    wait_until([&]{ return v.completed_count() >= done + 2; }, 10000);
+    if (v.navs.size() >= n + 2) {
+        NavRecord &a = v.navs[n], &b = v.navs[n + 1];
+        check(a.id != b.id, L"replaced navigation: two NavigationIds");
+        check(a.completed && !a.success, L"replaced navigation: the first gets NavigationCompleted with IsSuccess FALSE");
+        check(b.completed && b.success, L"replaced navigation: the second completes");
+    } else check(false, L"replaced navigation: two NavigationStarting events");
+    if (held) {
+        ICoreWebView2WebResourceResponse* response = make_response(200, L"OK", L"Content-Type: text/html\r\n", "late");
+        held_args->put_Response(response);
+        response->Release();
+        held->Complete();
+        held->Release(); held = nullptr;
+        held_args->Release(); held_args = nullptr;
+    }
+    pump_ms(300);
+
+    // Stop() while a navigation is waiting for its response
+    n = v.navs.size();
+    v.webview->Navigate(L"https://nav.test/slow-stop");
+    wait_until([&]{ return held != nullptr; }, 10000);
+    v.webview->Stop();
+    wait_until([&]{ return v.navs.size() > n && v.navs[n].completed; }, 5000);
+    check(v.navs.size() > n && v.navs[n].completed && !v.navs[n].success,
+          L"Stop(): the stopped navigation gets NavigationCompleted with IsSuccess FALSE");
+    if (held) {
+        held->Complete();
+        held->Release(); held = nullptr;
+        held_args->Release(); held_args = nullptr;
+    }
+    pump_ms(300);
+
+    // a redirect keeps the NavigationId
+    n = v.navs.size();
+    size_t starting = 0;
+    v.on_starting = [&](ICoreWebView2NavigationStartingEventArgs*) { starting++; };
+    check(navigate(v, L"https://nav.test/redirect"), L"redirect: navigation completes");
+    v.on_starting = nullptr;
+    check(starting == 2, L"redirect: NavigationStarting raised for the request and the redirect",
+          std::to_wstring(starting));
+    check(v.navs.size() == n + 1 && v.navs[n].completed && v.navs[n].success,
+          L"redirect: one NavigationId, completed once");
+    std::wstring source;
+    { LPWSTR s = nullptr; v.webview->get_Source(&s); source = take_str(s); }
+    check(source == L"https://nav.test/target", L"redirect: Source is the target", source);
+
+    // a NavigationStarting handler that takes longer than 10 seconds (a dialog) still decides
+    n = v.navs.size();
+    v.on_starting = [](ICoreWebView2NavigationStartingEventArgs* args) {
+        LPWSTR uri = nullptr; args->get_Uri(&uri);
+        if (take_str(uri).find(L"slow-handler") == std::wstring::npos) return;
+        pump_ms(11000);
+        args->put_Cancel(TRUE);
+    };
+    v.webview->Navigate(L"https://nav.test/slow-handler");
+    wait_until([&]{ return v.navs.size() > n && v.navs[n].completed; }, 20000);
+    v.on_starting = nullptr;
+    check(v.navs.size() > n && v.navs[n].completed && !v.navs[n].success,
+          L"slow NavigationStarting handler: its Cancel is honoured");
+    { LPWSTR s = nullptr; v.webview->get_Source(&s); source = take_str(s); }
+    check(source == L"https://nav.test/target", L"slow NavigationStarting handler: the page stays", source);
+    v.webview->remove_WebResourceRequested(token);
+}
+
 // ---------------------------------------------------------------------------
 
 int wmain(int argc, wchar_t** argv)
@@ -343,6 +484,7 @@ int wmain(int argc, wchar_t** argv)
 
     struct { const wchar_t* name; void (*fn)(View&); } tests[] = {
         {L"settings", test_settings},
+        {L"navigation", test_navigation},
     };
     for (auto& t : tests) {
         if (!only.empty() && only != t.name) continue;

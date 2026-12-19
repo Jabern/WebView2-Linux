@@ -82,11 +82,11 @@ enum wv2_msg
     /* host -> Wine */
     WV2_READY = 100,        /* version, browser version */
     WV2_CREATED,
-    WV2_NAVIGATION_STARTING,/* req; url, user initiated, redirect -> WV2_REPLY: cancel */
+    WV2_NAVIGATION_STARTING,/* req; url, user initiated, redirect, kind, navigation id -> WV2_REPLY: cancel */
     WV2_SOURCE_CHANGED,     /* url */
-    WV2_CONTENT_LOADING,
-    WV2_DOM_CONTENT_LOADED,
-    WV2_NAVIGATION_COMPLETED, /* success, HTTP status or net error */
+    WV2_CONTENT_LOADING,    /* error page, navigation id */
+    WV2_DOM_CONTENT_LOADED, /* navigation id */
+    WV2_NAVIGATION_COMPLETED, /* success, HTTP status or net error, navigation id */
     WV2_HISTORY_CHANGED,    /* can go back, can go forward */
     WV2_TITLE_CHANGED,      /* title */
     WV2_SCRIPT_RESULT,      /* req; ok, JSON result or error message */

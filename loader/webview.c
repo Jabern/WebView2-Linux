@@ -268,13 +268,22 @@ static void reply_int( struct webview *webview, const struct msg *msg, INT64 val
     host_send( webview->host, &w );
 }
 
+/* the NavigationId a host message carries in field i, or the latest one */
+static UINT64 msg_navigation_id( struct webview *webview, const struct msg *msg, UINT i )
+{
+    INT64 id = msg->count > i ? msg_int( msg, i ) : 0;
+    return id > 0 ? id : webview->navigation_id;
+}
+
 static void navigation_starting( struct webview *webview, const struct msg *msg )
 {
     ICoreWebView2NavigationStartingEventArgs *args;
     WCHAR *uri = msg_wstr( msg, 0 );
     BOOL cancel = FALSE;
 
-    webview->navigation_id++;
+    /* the host numbers navigations (a redirect keeps its id); older hosts do not */
+    if (msg->count > 4) webview->navigation_id = msg_int( msg, 4 );
+    else webview->navigation_id++;
     if (uri && (args = navigation_starting_args_create( uri, msg_int( msg, 1 ), msg_int( msg, 2 ),
             webview->navigation_id,
             msg->count > 3 ? (COREWEBVIEW2_NAVIGATION_KIND)msg_int( msg, 3 )
@@ -1252,7 +1261,7 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         }
         break;
     case WV2_CONTENT_LOADING:
-        if ((args = (IUnknown *)content_loading_args_create( webview->navigation_id,
+        if ((args = (IUnknown *)content_loading_args_create( msg_navigation_id( webview, msg, 1 ),
                 msg->count > 0 && msg_int( msg, 0 ) != 0 )))
         {
             event_invoke( &webview->content_loading, webview_sender( webview ), args );
@@ -1260,7 +1269,7 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         }
         break;
     case WV2_DOM_CONTENT_LOADED:
-        if ((args = (IUnknown *)dom_content_loaded_args_create( webview->navigation_id )))
+        if ((args = (IUnknown *)dom_content_loaded_args_create( msg_navigation_id( webview, msg, 0 ) )))
         {
             event_invoke( &webview->dom_content_loaded, webview_sender( webview ), args );
             IUnknown_Release( args );
@@ -1268,7 +1277,7 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         break;
     case WV2_NAVIGATION_COMPLETED:
         if ((args = (IUnknown *)navigation_completed_args_create( msg_int( msg, 0 ), msg_int( msg, 1 ),
-                                                                   webview->navigation_id )))
+                                                                   msg_navigation_id( webview, msg, 2 ) )))
         {
             event_invoke( &webview->navigation_completed, webview_sender( webview ), args );
             IUnknown_Release( args );

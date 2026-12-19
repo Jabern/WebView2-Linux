@@ -5,12 +5,8 @@ documentation. Fixes are welcome; each item says what an application would notic
 
 ## Can break applications
 
-- **`NavigationCompleted` is missing for cancelled, stopped and replaced navigations**, and the
-  `NavigationId` can be wrong for redirects and overlapping navigations.
 - **`NewWindowRequested` with a deferral** stalls the page for 10 seconds, and a window opened
   through `NewWindow` loses its link to the page that opened it.
-- **`NavigationStarting` handlers that take longer than 10 seconds** (for example one that
-  shows a dialog) are ignored, and the page waits meanwhile.
 - **`WebResourceRequested` filters** ignore the resource context and only understand the
   `*` wildcard.
 - **`ExecuteScript` results and `WebMessageAsJson`** are re-encoded: whole numbers can come
@@ -28,7 +24,10 @@ documentation. Fixes are welcome; each item says what an application would notic
 - `IsZoomControlEnabled`, `IsStatusBarEnabled`, `IsBuiltInErrorPageEnabled`,
   `IsSwipeNavigationEnabled` and `IsPinchZoomEnabled` can be set and read back but are not
   applied. (`IsScriptEnabled`, `IsWebMessageEnabled` and `AreHostObjectsAllowed` are.)
-
+- While a `NavigationStarting` handler runs, the other WebViews of the application do not
+  update, and calls to them complete once the handler has returned.
+- `NavigationCompleted` of frames (`ICoreWebView2Frame`) is not raised for frame navigations
+  the application cancels.
 - `ZoomFactorChanged` is raised during `put_ZoomFactor` instead of afterwards.
 - `MoveFocusRequested` has no default action, and `MoveFocus` ignores the reason.
 - HTTP 4xx and 5xx responses are reported as successful navigations, and some network

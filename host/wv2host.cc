@@ -228,8 +228,10 @@ static bool request_sync(Msg m, Msg* reply, int timeout_ms) {
   }
   send_msg(m);
   std::unique_lock<std::mutex> lock(wait_lock);
-  bool ok = wait_cond.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                               [&] { return wait_replies.count(m.req) || ipc_closed; });
+  auto answered = [&] { return wait_replies.count(m.req) || ipc_closed; };
+  bool ok = true;
+  if (timeout_ms < 0) wait_cond.wait(lock, answered);  // no time limit
+  else ok = wait_cond.wait_for(lock, std::chrono::milliseconds(timeout_ms), answered);
   wait_pending.erase(m.req);
   if (!ok || !wait_replies.count(m.req)) return false;
   *reply = std::move(wait_replies[m.req]);
@@ -594,6 +596,10 @@ struct View {
   std::string hidden_initial_url;
   bool created_sent = false;
   bool load_failed = false;                      // OnLoadError was sent for this load
+  // NavigationIds of the main frame: the navigation allowed and not yet committed, and the
+  // committed one whose NavigationCompleted is still to come. A redirect keeps its id.
+  uint64_t nav_next = 0, nav_pending = 0, nav_current = 0;
+  std::string nav_pending_url, nav_current_url;
   int pending_setup = 0;                         // DevTools calls to finish before WV2_CREATED
 };
 
@@ -11827,8 +11833,19 @@ class Client : public CefClient,
     }
     if (v && v->created_sent) {
       v->load_failed = false;
-      send_msg(make_msg(WV2_CONTENT_LOADING, view_, 0, {"0"}));
+      if (v->nav_pending) {
+        v->nav_current = v->nav_pending;
+        v->nav_current_url = v->nav_pending_url;
+        v->nav_pending = 0;
+      }
+      hlog("load_start view=%u id=%llu", view_, (unsigned long long)v->nav_current);
+      send_msg(make_msg(WV2_CONTENT_LOADING, view_, 0, {"0", std::to_string(v->nav_current)}));
     }
+  }
+  // NavigationCompleted for a main-frame navigation
+  void nav_complete(uint64_t id, bool ok, int status) {
+    hlog("nav_complete view=%u id=%llu ok=%d status=%d", view_, (unsigned long long)id, ok, status);
+    send_msg(make_msg(WV2_NAVIGATION_COMPLETED, view_, 0, {ok ? "1" : "0", std::to_string(status), std::to_string(id)}));
   }
   void OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, int status) override {
     View* v = view();
@@ -11848,12 +11865,31 @@ class Client : public CefClient,
       return;  // OnLoadError already sent the completion for this navigation
     }
     hlog("load_end view=%u status=%d", view_, status);
-    send_msg(make_msg(WV2_NAVIGATION_COMPLETED, view_, 0, {"1", std::to_string(status)}));
+    uint64_t id = v->nav_current;
+    v->nav_current = 0;
+    nav_complete(id, true, status);
   }
   void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, ErrorCode error, const CefString&,
-                   const CefString&) override {
+                   const CefString& failed_url) override {
     View* v = view();
-    if (!v || !v->created_sent || error == ERR_ABORTED) return;
+    if (!v || !v->created_sent) return;
+    if (error == ERR_ABORTED) {
+      // a cancelled or stopped navigation: complete it if it is the one we are tracking
+      if (!frame->IsMain()) return;
+      std::string url = failed_url.ToString();
+      hlog("load_aborted view=%u url=%s pending=%llu current=%llu", view_, url.c_str(),
+           (unsigned long long)v->nav_pending, (unsigned long long)v->nav_current);
+      if (v->nav_pending && (url.empty() || url == v->nav_pending_url)) {
+        uint64_t id = v->nav_pending;
+        v->nav_pending = 0;
+        nav_complete(id, false, ERR_ABORTED);
+      } else if (!v->nav_pending && v->nav_current && (url.empty() || url == v->nav_current_url)) {
+        uint64_t id = v->nav_current;
+        v->nav_current = 0;
+        nav_complete(id, false, ERR_ABORTED);
+      }
+      return;
+    }
     if (!frame->IsMain()) {
       auto it = v->frame_ids.find(frame_key(frame));
       if (it == v->frame_ids.end()) return;
@@ -11863,9 +11899,12 @@ class Client : public CefClient,
       return;
     }
     v->load_failed = true;
-    hlog("load_error view=%u error=%d url=%s", view_, (int)error, frame->GetURL().ToString().c_str());
-    send_msg(make_msg(WV2_CONTENT_LOADING, view_, 0, {"1"}));
-    send_msg(make_msg(WV2_NAVIGATION_COMPLETED, view_, 0, {"0", std::to_string(error)}));
+    uint64_t id = v->nav_pending ? v->nav_pending : v->nav_current;
+    v->nav_pending = v->nav_current = 0;
+    hlog("load_error view=%u error=%d url=%s id=%llu", view_, (int)error, frame->GetURL().ToString().c_str(),
+         (unsigned long long)id);
+    send_msg(make_msg(WV2_CONTENT_LOADING, view_, 0, {"1", std::to_string(id)}));
+    nav_complete(id, false, error);
   }
 
   // CefRequestHandler
@@ -11937,7 +11976,7 @@ class Client : public CefClient,
       }
       Msg reply;
       if (request_sync(make_msg(WV2_FRAME_NAVIGATION_STARTING, view_, 0,
-              {std::to_string(fid), url, user_gesture ? "1" : "0", is_redirect ? "1" : "0"}), &reply, 10000))
+              {std::to_string(fid), url, user_gesture ? "1" : "0", is_redirect ? "1" : "0"}), &reply, -1))
         return reply.num(0) != 0;
       return false;
     }
@@ -11946,14 +11985,40 @@ class Client : public CefClient,
     if (transition & TT_FORWARD_BACK_FLAG) nav_kind = 1;  // BACK_OR_FORWARD
     else if ((transition & TT_SOURCE_MASK) == TT_RELOAD) nav_kind = 0;  // RELOAD
     Msg reply;
-    hlog("before_browse view=%u url=%s transition=%u kind=%d", view_, url.c_str(), transition, nav_kind);
+    uint64_t id;
+    if (is_redirect && v->nav_pending) {
+      id = v->nav_pending;
+    } else {
+      // a new navigation replaces the one still starting, and the document still loading
+      if (v->nav_pending) {
+        uint64_t old = v->nav_pending;
+        v->nav_pending = 0;
+        nav_complete(old, false, ERR_ABORTED);
+      }
+      if (v->nav_current) {
+        uint64_t old = v->nav_current;
+        v->nav_current = 0;
+        nav_complete(old, false, ERR_ABORTED);
+      }
+      id = ++v->nav_next;
+    }
+    hlog("before_browse view=%u url=%s transition=%u kind=%d id=%llu", view_, url.c_str(), transition, nav_kind,
+         (unsigned long long)id);
     bool cancel = false;
+    // Navigations wait for the application's NavigationStarting handlers however long they take
     if (request_sync(make_msg(WV2_NAVIGATION_STARTING, view_, 0,
                               {url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
-                               std::to_string(nav_kind)}), &reply, 10000))
+                               std::to_string(nav_kind), std::to_string(id)}), &reply, -1))
       cancel = reply.num(0) != 0;
-    if (!cancel) apply_script_enabled(v);
-    return cancel;
+    if (cancel) {
+      if (v->nav_pending == id) v->nav_pending = 0;
+      nav_complete(id, false, ERR_ABORTED);
+      return true;
+    }
+    v->nav_pending = id;
+    v->nav_pending_url = raw_url;
+    apply_script_enabled(v);
+    return false;
   }
 
   bool OnCertificateError(CefRefPtr<CefBrowser>, cef_errorcode_t cert_error, const CefString& request_url,
@@ -12305,7 +12370,8 @@ class Client : public CefClient,
     std::string params_text(static_cast<const char*>(params), size);
     send_msg(make_msg(WV2_CDP_EVENT, view_, 0, {m, params_text, ""}));
     if (m == "Page.domContentEventFired") {
-      send_msg(make_msg(WV2_DOM_CONTENT_LOADED, view_, 0));
+      View* dv = view();
+      send_msg(make_msg(WV2_DOM_CONTENT_LOADED, view_, 0, {std::to_string(dv ? dv->nav_current : 0)}));
     } else if (m == "Runtime.executionContextCreated") {
       CefRefPtr<CefValue> parsed = CefParseJSON(std::string(static_cast<const char*>(params), size), JSON_PARSER_RFC);
       if (parsed && parsed->GetType() == VTYPE_DICTIONARY) {
