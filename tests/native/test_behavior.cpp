@@ -816,6 +816,19 @@ static void test_file_source(View& v)
     std::wstring sub = exec(v, L"window.__sub");
     check(sub == L"\"loaded\"", L"file page: relative script loads from the same folder", sub);
 
+    std::wstring folder = url.substr(0, url.rfind(L'/') + 1);
+    check(navigate(v, folder), L"folder: listing loads");
+    std::wstring fhref = exec(v, L"location.href");
+    check(fhref.rfind(L"\"file:///C:/", 0) == 0 || fhref.rfind(L"\"file:///c:/", 0) == 0,
+          L"folder: location.href is its file:///C:/ address", fhref);
+    std::wstring links = exec(v, L"Array.from(document.querySelectorAll('a')).map(a => a.href).join(' ')");
+    check(links.find(L"page.html") != std::wstring::npos && links.find(L"sub.js") != std::wstring::npos &&
+          links.find(L"drive_c") == std::wstring::npos && links.find(L"file:///C:/") != std::wstring::npos,
+          L"folder: lists its files at file:///C:/ addresses", links);
+    std::wstring title = exec(v, L"document.title");
+    check(title.find(L"C:\\\\") != std::wstring::npos && title.find(L"drive_c") == std::wstring::npos,
+          L"folder: title shows the C: path", title);
+
     std::wstring missing = url.substr(0, url.rfind(L'/')) + L"/missing.html";
     size_t n = v.navs.size();
     check(navigate(v, missing), L"missing file: navigation completes");

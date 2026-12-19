@@ -521,23 +521,13 @@ static std::string url_decode_path(const std::string& path) {
   return out;
 }
 
+// The address Chromium loads for one the application gives: extension pages are served at
+// wv2-extension://; file:///C:/ addresses stay, and DriveFileSchemeFactory serves them
 static std::string map_file_url(const std::string& url) {
   static const char ext_prefix[] = "chrome-extension://";
   if (url.compare(0, sizeof(ext_prefix) - 1, ext_prefix) == 0)
     return "wv2-extension://" + url.substr(sizeof(ext_prefix) - 1);
-  if (g_drive_c.empty()) return url;
-  static const char win_prefix[] = "file:///C:/";
-  if (url.size() < sizeof(win_prefix) - 1 || strncasecmp(url.c_str(), win_prefix, sizeof(win_prefix) - 1)) return url;
-  std::string rest = url.substr(sizeof(win_prefix) - 1);
-  size_t mark = rest.find_first_of("?#");
-  std::string path = mark == std::string::npos ? rest : rest.substr(0, mark);
-  std::string tail = mark == std::string::npos ? "" : rest.substr(mark);
-  // files keep their C: address and DriveFileSchemeFactory serves them; a folder is
-  // listed by Chromium, which can only list it at its Linux path
-  struct stat st;
-  std::string local = g_drive_c + "/" + url_decode_path(path);
-  if (stat(local.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return url;
-  return "file://" + url_encode_path(local) + tail;
+  return url;
 }
 
 // The Linux path of a file:///C:/ address, or "" for any other address
@@ -8766,6 +8756,77 @@ class VirtualHostSchemeFactory : public CefSchemeHandlerFactory {
   IMPLEMENT_REFCOUNTING(VirtualHostSchemeFactory);
 };
 
+// Reads from a string it owns
+class OwnedDataReader : public CefReadHandler {
+ public:
+  explicit OwnedDataReader(std::string data) : data_(std::move(data)) {}
+  size_t Read(void* ptr, size_t size, size_t n) override {
+    size_t want = size * n, left = data_.size() - pos_;
+    if (want > left) want = left - left % (size ? size : 1);
+    memcpy(ptr, data_.data() + pos_, want);
+    pos_ += want;
+    return size ? want / size : 0;
+  }
+  int Seek(int64_t offset, int whence) override {
+    int64_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? (int64_t)pos_ : (int64_t)data_.size();
+    int64_t to = base + offset;
+    if (to < 0 || to > (int64_t)data_.size()) return -1;
+    pos_ = (size_t)to;
+    return 0;
+  }
+  int64_t Tell() override { return (int64_t)pos_; }
+  int Eof() override { return pos_ >= data_.size(); }
+  bool MayBlock() override { return false; }
+ private:
+  std::string data_;
+  size_t pos_ = 0;
+  IMPLEMENT_REFCOUNTING(OwnedDataReader);
+};
+
+static std::string html_text(const std::string& s) {
+  std::string out;
+  for (char c : s) {
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
+
+// The listing of a folder at a file:///C:/ address, as a page at that address
+static std::string drive_folder_listing(const std::string& url, const std::string& folder) {
+  std::string base = url.substr(0, url.find_first_of("?#"));
+  if (base.empty() || base.back() != '/') base += '/';
+  std::string shown = "C:\\" + url_decode_path(base.substr(sizeof("file:///C:/") - 1));
+  for (char& c : shown) if (c == '/') c = '\\';
+  std::vector<std::pair<bool, std::string>> entries;  // (is a file, name)
+  if (DIR* d = opendir(folder.c_str())) {
+    while (struct dirent* e = readdir(d)) {
+      std::string name = e->d_name;
+      if (name == "." || name == "..") continue;
+      struct stat st;
+      bool dir = stat((folder + "/" + name).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+      entries.push_back({!dir, name});
+    }
+    closedir(d);
+  }
+  std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+    if (a.first != b.first) return !a.first;
+    return strcasecmp(a.second.c_str(), b.second.c_str()) < 0;
+  });
+  std::string html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><base href=\"" + html_text(base) +
+                     "\"><title>Index of " + html_text(shown) + "</title></head><body><h1>Index of " +
+                     html_text(shown) + "</h1><ul>";
+  if (base.size() > sizeof("file:///C:/") - 1) html += "<li><a href=\"../\">[parent directory]</a></li>";
+  for (const auto& e : entries) {
+    std::string href = url_encode_path(e.second) + (e.first ? "" : "/");
+    html += "<li><a href=\"" + html_text(href) + "\">" + html_text(e.second) + (e.first ? "" : "/") + "</a></li>";
+  }
+  return html + "</ul></body></html>";
+}
+
 // Pages at file:///C:/ addresses keep them, as on Windows: Chromium has no C: drive, so
 // this serves their files from the prefix's drive_c
 class DriveFileSchemeFactory : public CefSchemeHandlerFactory {
@@ -8773,9 +8834,15 @@ class DriveFileSchemeFactory : public CefSchemeHandlerFactory {
   CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&,
                                        CefRefPtr<CefRequest> request) override {
     if (!request) return nullptr;
-    std::string full = drive_file_path(request->GetURL().ToString());
+    std::string url = request->GetURL().ToString();
+    std::string full = drive_file_path(url);
     struct stat st;
-    if (full.empty() || stat(full.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) return nullptr;
+    if (full.empty() || stat(full.c_str(), &st) != 0) return nullptr;
+    if (S_ISDIR(st.st_mode)) {
+      std::string html = drive_folder_listing(url, full);
+      return new CefStreamResourceHandler("text/html", CefStreamReader::CreateForHandler(
+          new OwnedDataReader(std::move(html))));
+    }
     CefRefPtr<CefStreamReader> stream = CefStreamReader::CreateForFile(full);
     if (!stream) return nullptr;
     std::string ext;

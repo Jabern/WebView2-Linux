@@ -28,8 +28,6 @@ documentation. Fixes are welcome; each item says what an application would notic
 - `Print()` prints through the CUPS `lp` command; without CUPS it reports
   `PRINTER_UNAVAILABLE`. Of the print settings it applies the printer, copies, orientation,
   page size and ranges, margins, scale, backgrounds and headers and footers.
-- A `file:///C:/` folder opens at its Linux path, so its listing shows that path; files
-  keep their `file:///C:/` address.
 - `ZoomFactorChanged` is raised during `put_ZoomFactor` instead of afterwards.
 - `MoveFocusRequested` has no default action, and `MoveFocus` ignores the reason.
 - HTTP 4xx and 5xx responses are reported as successful navigations, and some network

@@ -37,9 +37,7 @@ Chromium browser in that X window, so pages draw, scroll and take keyboard and m
 directly.
 
 **Pages and paths.** Pages at `file:///C:/...` addresses keep them, as on Windows: the host
-serves their files from the Wine prefix's `drive_c` folder. Only a folder, which Chromium
-lists itself, is opened at its Linux path, translated back for the events the application
-sees. Virtual host name
+serves their files, and the listings of folders, from the Wine prefix's `drive_c` folder. Virtual host name
 mappings, custom schemes and `WebResourceRequested` are served by the host from the
 application's answers.
 
