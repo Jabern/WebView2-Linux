@@ -2088,6 +2088,7 @@ static HRESULT STDMETHODCALLTYPE webview_AddWebResourceRequestedFilter( ICoreWeb
         struct msg_writer w;
         msg_start( &w, WV2_ADD_RESOURCE_FILTER, webview->view, 0 );
         msg_add_str( &w, pattern );
+        msg_add_int( &w, context );
         host_send( webview->host, &w );
         free( pattern );
     }
@@ -2107,7 +2108,14 @@ static HRESULT STDMETHODCALLTYPE webview_RemoveWebResourceRequestedFilter( ICore
         list_remove( &filter->entry );
         free( filter->uri );
         free( filter );
-        send_string( webview, WV2_REMOVE_RESOURCE_FILTER, 0, uri );
+        if (!webview->closed)
+        {
+            struct msg_writer w;
+            msg_start( &w, WV2_REMOVE_RESOURCE_FILTER, webview->view, 0 );
+            msg_add_wstr( &w, uri );
+            msg_add_int( &w, context );
+            host_send( webview->host, &w );
+        }
         return S_OK;
     }
     return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );

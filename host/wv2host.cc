@@ -495,6 +495,37 @@ static bool wildcard_match(const char* pattern, const char* s) {
   return *pattern == *s && wildcard_match(pattern + 1, s + 1);
 }
 
+// AddWebResourceRequestedFilter: '*' any characters, '?' one character, '\\*' and '\\?' themselves,
+// matched against the whole address without its fragment
+static bool resource_filter_match(const char* p, const char* s) {
+  for (;;) {
+    if (!*p) return !*s;
+    if (*p == '*') {
+      while (*p == '*') p++;
+      if (!*p) return true;
+      for (; *s; s++)
+        if (resource_filter_match(p, s)) return true;
+      return resource_filter_match(p, s);
+    }
+    if (!*s) return false;
+    if (*p == '?') { p++; s++; continue; }
+    if (*p == '\\' && (p[1] == '*' || p[1] == '?')) p++;
+    if (*p != *s) return false;
+    p++; s++;
+  }
+}
+
+struct ResourceFilter {
+  std::string pattern;
+  int context = 0;  // COREWEBVIEW2_WEB_RESOURCE_CONTEXT, 0 all
+};
+
+// whether a filter's resource context takes a request of this context (fetch() requests are
+// XMLHttpRequest ones for the engine)
+static bool resource_context_match(int filter, int request) {
+  return filter == 0 || filter == request || (filter == 8 && request == 7);
+}
+
 class Client;
 
 struct View {
@@ -508,7 +539,7 @@ struct View {
   // IsScriptEnabled (applied from the next navigation on), IsWebMessageEnabled (new documents),
   // AreHostObjectsAllowed
   bool script_enabled = true, script_applied = true, web_messages = true, host_objects_allowed = true;
-  std::vector<std::string> filters;              // filters_lock
+  std::vector<ResourceFilter> filters;           // filters_lock
   std::vector<std::string> host_objects;
   std::string bootstrap_id;                      // the chrome.webview script on new documents
   std::map<int, uint32_t> script_requests;       // DevTools message id -> Wine request
@@ -8411,6 +8442,8 @@ static int web_resource_context_for_type(CefRequest::ResourceType type) {
     case RT_SCRIPT: return 6;             // SCRIPT
     case RT_XHR: return 7;                // XML_HTTP_REQUEST
     case RT_PING: return 14;              // PING
+    case RT_CSP_REPORT: return 15;        // CSP_VIOLATION_REPORT
+    case RT_FAVICON: return 3;            // IMAGE
     default: return 16;                   // OTHER
   }
 }
@@ -8820,7 +8853,8 @@ static std::vector<DnrRule> extension_collect_dnr_rules(View* v, const std::stri
 }
 
 static CefRefPtr<CefResourceRequestHandler> create_view_resource_request_handler(uint32_t view_id,
-                                                                                const std::string& url) {
+                                                                                const std::string& url,
+                                                                                int context) {
   {
     std::string host;
     size_t scheme = url.find("://");
@@ -8842,8 +8876,12 @@ static CefRefPtr<CefResourceRequestHandler> create_view_resource_request_handler
     std::lock_guard<std::mutex> lock(filters_lock);
     auto it = views.find(view_id);
     if (it == views.end()) return nullptr;
+    std::string bare = url.substr(0, url.find('#'));
     for (const auto& f : it->second->filters)
-      if (wildcard_match(f.c_str(), url.c_str())) { intercept = true; break; }
+      if (resource_context_match(f.context, context) && resource_filter_match(f.pattern.c_str(), bare.c_str())) {
+        intercept = true;
+        break;
+      }
     response_events = (it->second->event_flags & 128) != 0;
   }
   if (intercept || response_events) return new ResourceRequestHandler(view_id, intercept);
@@ -10803,7 +10841,8 @@ class DnrResourceRequestHandler : public CefResourceRequestHandler {
   }
  private:
   CefRefPtr<CefResourceRequestHandler> delegate(CefRefPtr<CefRequest> request) {
-    return create_view_resource_request_handler(view_, request ? request->GetURL().ToString() : "");
+    return create_view_resource_request_handler(view_, request ? request->GetURL().ToString() : "",
+                                                request ? web_resource_context_for_type(request->GetResourceType()) : 0);
   }
   uint32_t view_;
   std::vector<DnrRule> rules_;
@@ -12129,7 +12168,8 @@ class Client : public CefClient,
       if (!dnr_rules.empty() || has_extension)
         return new DnrResourceRequestHandler(view_, std::move(dnr_rules), request_initiator.ToString(), blocking);
     }
-    return create_view_resource_request_handler(view_, url);
+    return create_view_resource_request_handler(view_, url,
+                                                request ? web_resource_context_for_type(request->GetResourceType()) : 0);
   }
 
   // CefKeyboardHandler
@@ -13539,13 +13579,14 @@ static void handle_msg(Msg m) {
     case WV2_ADD_RESOURCE_FILTER: {
       hlog("add_resource_filter view=%u filter=%s", m.view, m.str(0).c_str());
       std::lock_guard<std::mutex> lock(filters_lock);
-      v->filters.push_back(m.str(0));
+      v->filters.push_back({m.str(0), m.fields.size() > 1 ? static_cast<int>(m.num(1)) : 0});
       break;
     }
     case WV2_REMOVE_RESOURCE_FILTER: {
       std::lock_guard<std::mutex> lock(filters_lock);
+      int context = m.fields.size() > 1 ? static_cast<int>(m.num(1)) : 0;
       for (auto f = v->filters.begin(); f != v->filters.end(); ++f)
-        if (*f == m.str(0)) {
+        if (f->pattern == m.str(0) && f->context == context) {
           v->filters.erase(f);
           break;
         }

@@ -10,8 +10,6 @@ documentation. Fixes are welcome; each item says what an application would notic
   WebView given as `NewWindow` loads the address as a new page (a form posted to a new window
   is loaded with GET), so sign-in pop-ups that report back through `window.opener` do not
   work there.
-- **`WebResourceRequested` filters** ignore the resource context and only understand the
-  `*` wildcard.
 - **`ExecuteScript` results and `WebMessageAsJson`** are re-encoded: whole numbers can come
   back as `123.0`, and object keys can change order.
 - **Registering a `ScriptDialogOpening` handler** turns the default script dialogs off, even
@@ -31,6 +29,8 @@ documentation. Fixes are welcome; each item says what an application would notic
   update, and calls to them complete once the handler has returned.
 - `NavigationCompleted` of frames (`ICoreWebView2Frame`) is not raised for frame navigations
   the application cancels.
+- `fetch()` requests are reported with the `XML_HTTP_REQUEST` resource context, and a
+  `WebResourceRequested` filter for `FETCH` also takes `XMLHttpRequest` requests.
 - `ZoomFactorChanged` is raised during `put_ZoomFactor` instead of afterwards.
 - `MoveFocusRequested` has no default action, and `MoveFocus` ignores the reason.
 - HTTP 4xx and 5xx responses are reported as successful navigations, and some network

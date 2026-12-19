@@ -35,8 +35,8 @@ enum wv2_msg
     WV2_REMOVE_DOCUMENT_SCRIPT, /* id */
     WV2_SET_HOST_OBJECTS,   /* names... */
     WV2_HOST_OBJECT_RESULT, /* req; ok (0/1), JSON result or error message */
-    WV2_ADD_RESOURCE_FILTER,    /* uri pattern */
-    WV2_REMOVE_RESOURCE_FILTER, /* uri pattern */
+    WV2_ADD_RESOURCE_FILTER,    /* uri pattern, resource context */
+    WV2_REMOVE_RESOURCE_FILTER, /* uri pattern, resource context */
     WV2_SET_SETTINGS,       /* context menus, accelerator keys, script, web messages, host objects */
     WV2_SET_BACKGROUND,     /* ARGB */
     WV2_SET_ZOOM,           /* factor */

@@ -532,6 +532,94 @@ static void test_new_window(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// B5: WebResourceRequested filters: the resource context, '?', escapes, fragments
+
+static void test_resource_filters(View& v)
+{
+    wprintf(L"== resource filters ==\n");
+    struct Seen { std::wstring uri; COREWEBVIEW2_WEB_RESOURCE_CONTEXT context; };
+    std::vector<Seen> seen;
+    EventRegistrationToken token;
+    v.webview->add_WebResourceRequested(Handler<ICoreWebView2WebResourceRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) {
+            Seen s;
+            s.uri = request_uri(args);
+            args->get_ResourceContext(&s.context);
+            wprintf(L"  WebResourceRequested %ls context=%d\n", s.uri.c_str(), (int)s.context);
+            seen.push_back(s);
+            ICoreWebView2WebResourceResponse* response = nullptr;
+            if (s.context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE)
+                response = make_response(403, L"Blocked", L"", "");
+            else if (s.uri.find(L".js") != std::wstring::npos)
+                response = make_response(200, L"OK", L"Content-Type: text/javascript\r\n", "window.scriptRan = true;");
+            else if (s.uri.find(L"/page") != std::wstring::npos)
+                response = make_response(200, L"OK", L"Content-Type: text/html\r\n",
+                    "<html><head><script src='https://res.test/app.js'></script></head><body>"
+                    "<img id='i' src='https://res.test/pic.png' onload='window.img=\"loaded\"'"
+                    " onerror='window.img=\"error\"'></body></html>");
+            else
+                response = make_response(200, L"OK",
+                    L"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n", "served");
+            args->put_Response(response);
+            response->Release();
+            return S_OK;
+        }), &token);
+    auto count = [&](const wchar_t* part, COREWEBVIEW2_WEB_RESOURCE_CONTEXT context) {
+        int n = 0;
+        for (auto& s : seen) if (s.uri.find(part) != std::wstring::npos && s.context == context) n++;
+        return n;
+    };
+
+    // the documented way to block images: the page and its script must still load
+    v.webview->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE);
+    v.webview->AddWebResourceRequestedFilter(L"https://res.test/page*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT);
+    v.webview->AddWebResourceRequestedFilter(L"https://res.test/*.js", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT);
+    check(navigate(v, L"https://res.test/page.html"), L"filters: page loads");
+    check(count(L"/page.html", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT) == 1,
+          L"filters: the document is reported once, with the DOCUMENT context");
+    check(count(L"/app.js", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT) == 1,
+          L"filters: the script is reported with the SCRIPT context");
+    std::wstring r = exec_async(v, L"(function w() { if (window.img) window.__r = window.img; else setTimeout(w, 50); })();");
+    check(r == L"\"error\"", L"filters: the IMAGE filter blocks the image", r);
+    check(count(L"/pic.png", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE) == 1, L"filters: the image is reported as IMAGE");
+    check(exec(v, L"window.scriptRan === true") == L"true", L"filters: the IMAGE filter leaves scripts alone");
+
+    // a filter of another context does not take the request
+    seen.clear();
+    v.webview->AddWebResourceRequestedFilter(L"https://res.test/only-images/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE);
+    r = exec_async(v, L"fetch('https://res.test/only-images/x.txt').then((x) => x.text())"
+                      L".then((t) => window.__r = t, () => window.__r = 'failed');");
+    check(r == L"\"failed\"" && seen.empty(), L"filters: an XHR/fetch request is not taken by an IMAGE filter", r);
+
+    // '?' matches one character, '\*' is a literal '*'
+    seen.clear();
+    v.webview->AddWebResourceRequestedFilter(L"https://res.test/data?.txt", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    v.webview->AddWebResourceRequestedFilter(L"https://res.test/lit\\*.txt", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    auto fetch = [&](const wchar_t* url) {
+        return exec_async(v, std::wstring(L"fetch('") + url + L"').then((x) => x.text())"
+                             L".then((t) => window.__r = t, () => window.__r = 'failed');");
+    };
+    check(fetch(L"https://res.test/data1.txt") == L"\"served\"", L"filters: '?' matches one character");
+    check(fetch(L"https://res.test/data12.txt") == L"\"failed\"", L"filters: '?' does not match two characters");
+    check(fetch(L"https://res.test/lit*.txt") == L"\"served\"", L"filters: '\\*' matches a '*'");
+    check(fetch(L"https://res.test/litx.txt") == L"\"failed\"", L"filters: '\\*' matches only a '*'");
+
+    // the fragment is not part of the address matched
+    v.webview->AddWebResourceRequestedFilter(L"https://res.test/frag.html", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT);
+    seen.clear();
+    check(navigate(v, L"https://res.test/frag.html#part"), L"filters: page with a fragment loads");
+    check(count(L"/frag.html", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT) == 1,
+          L"filters: an exact filter matches an address with a fragment");
+
+    // removing a filter takes its context into account
+    check(SUCCEEDED(v.webview->RemoveWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE)),
+          L"filters: RemoveWebResourceRequestedFilter");
+    check(v.webview->RemoveWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE) ==
+          HRESULT_FROM_WIN32(ERROR_NOT_FOUND), L"filters: removing it again fails");
+    v.webview->remove_WebResourceRequested(token);
+}
+
+// ---------------------------------------------------------------------------
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -556,6 +644,7 @@ int wmain(int argc, wchar_t** argv)
         {L"settings", test_settings},
         {L"navigation", test_navigation},
         {L"new_window", test_new_window},
+        {L"resource_filters", test_resource_filters},
     };
     for (auto& t : tests) {
         if (!only.empty() && only != t.name) continue;
