@@ -10,8 +10,6 @@ documentation. Fixes are welcome; each item says what an application would notic
   WebView given as `NewWindow` loads the address as a new page (a form posted to a new window
   is loaded with GET), so sign-in pop-ups that report back through `window.opener` do not
   work there.
-- **`WebMessageReceived.Source` for local files** is the Linux path of the file instead of its
-  `file:///C:/...` address.
 
 ## Change behaviour
 

@@ -11534,10 +11534,10 @@ class Client : public CefClient,
     bool has_size = popup_features.widthSet || popup_features.heightSet;
     std::string visible = popup_features.isPopup ? "0" : "1";
     std::vector<std::string> fields = {
-        url.ToString(), user_gesture ? "1" : "0",
+        unmap_file_url(url.ToString()), user_gesture ? "1" : "0",
         target_frame_name.ToString(),
         frame ? frame->GetName().ToString() : "",
-        frame ? frame->GetURL().ToString() : "",
+        frame ? unmap_file_url(frame->GetURL().ToString()) : "",
         has_position ? "1" : "0", std::to_string(popup_features.x),
         std::to_string(popup_features.y), has_size ? "1" : "0",
         std::to_string(popup_features.width), std::to_string(popup_features.height),
@@ -12780,7 +12780,7 @@ class Client : public CefClient,
     }
     if (t == "msg") {
       CefRefPtr<CefFrame> frame = view_frame(v, frame_id);
-      std::string url = frame ? frame->GetURL().ToString() : "";
+      std::string url = frame ? unmap_file_url(frame->GetURL().ToString()) : "";  // file:///C:/..., as Source has it
       send_msg(make_msg(WV2_WEB_MESSAGE, view_, 0,
           {url, d->HasKey("d") ? json_text_of(payload, "d", d->GetValue("d"))
                                : std::string("undefined"),  // postMessage(undefined), as Edge reports it

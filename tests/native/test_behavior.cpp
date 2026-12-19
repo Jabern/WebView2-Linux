@@ -775,6 +775,38 @@ static void test_print(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// B10: pages from local files are known by their file:///C:/ address
+
+static void test_file_source(View& v)
+{
+    wprintf(L"== file source ==\n");
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring dir = std::wstring(temp) + L"wv2_behavior_files";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring path = dir + L"\\page.html";
+    const char html[] = "<html><body>local<script>chrome.webview.postMessage('from file');</script></body></html>";
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD written = 0;
+    WriteFile(f, html, sizeof(html) - 1, &written, nullptr);
+    CloseHandle(f);
+    std::wstring url = L"file:///" + path;
+    for (auto& c : url) if (c == L'\\') c = L'/';
+    size_t before = v.messages.size();
+    check(navigate(v, url), L"file page loads");
+    check(wait_until([&]{ return v.messages.size() > before; }, 5000), L"file page: WebMessageReceived");
+    LPWSTR src = nullptr; v.webview->get_Source(&src);
+    std::wstring source = take_str(src);
+    check(source.rfind(L"file:///C:/", 0) == 0 || source.rfind(L"file:///c:/", 0) == 0,
+          L"file page: Source is a file:///C:/ address", source);
+    if (v.messages.size() > before)
+        check(v.message_sources[before] == source, L"file page: WebMessageReceived Source is the page's Source",
+              v.message_sources[before]);
+    DeleteFileW(path.c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
+// ---------------------------------------------------------------------------
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -804,6 +836,7 @@ int wmain(int argc, wchar_t** argv)
         {L"script_dialogs", test_script_dialogs},
         {L"close", test_close},
         {L"print", test_print},
+        {L"file_source", test_file_source},
     };
     for (auto& t : tests) {
         if (!only.empty() && only != t.name) continue;
