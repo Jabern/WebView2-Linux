@@ -22,6 +22,18 @@ scripts/fetch-sdk.sh 1.0.4402.50   # for the newer-interfaces test
 WINE=/path/to/wine/bin/wine tests/native/run_all.sh
 ```
 
+The tests open windows and click into them. To keep them off your desktop, run them on
+a screen of their own, for example a headless mutter:
+
+```bash
+WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--password-store=basic \
+  dbus-run-session -- mutter --wayland --headless --virtual-monitor 1920x1080 \
+  --wayland-display wv2-tests -- sh -c 'xdpyinfo >/dev/null; WINE=/path/to/wine/bin/wine tests/native/run_all.sh'
+```
+
+A new D-Bus session starts a desktop wallet that nobody can unlock, and Chromium waits on it
+before loading cookies: `--password-store=basic` keeps the browser from asking it.
+
 It builds the tests, creates a test prefix (in `$WV2_TEST_TMP`, by default
 `/tmp/wv2-tests`, or `WINEPREFIX` if set), and runs:
 

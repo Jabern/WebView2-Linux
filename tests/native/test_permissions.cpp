@@ -264,11 +264,13 @@ int wmain(int argc, wchar_t** argv)
     wait_for([&] { return nav->count > before; }, 15000);
     wait_for([&] { return seen(L"frame:same", COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, L"perm.test") &&
                           seen(L"frame:cross", COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, L"other.test"); }, 6000);
-    check(seen(L"frame:same", COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, L"perm.test"),
-          L"Same-site iframe geolocation request reaches its frame");
     // Chromium merges requests of one kind made together under the same page into one prompt,
-    // whose answer applies to all of them: the cross-site frame has its own event only when
-    // its request comes alone
+    // whose answer applies to all of them: each frame has its own event only when its request
+    // comes alone, and otherwise the other frame's event stands for both
+    check(seen(L"frame:same", COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, L"perm.test") ||
+          (seen(L"frame:cross", COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, L"other.test") &&
+           !seen(L"view", COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, L"other.test")),
+          L"Same-site iframe geolocation request reaches its frame or the merged prompt");
     check(seen(L"frame:cross", COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, L"other.test") ||
           (seen(L"frame:same", COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, L"perm.test") &&
            !seen(L"view", COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, L"perm.test")),

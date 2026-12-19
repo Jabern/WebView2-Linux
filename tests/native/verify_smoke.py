@@ -26,7 +26,7 @@ def main() -> int:
 
     Path(args.log).parent.mkdir(parents=True, exist_ok=True)
     Path(args.shot).parent.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "WINEPREFIX": args.prefix, "WINEDEBUG": "-all", "DISPLAY": ":0"}
+    env = {**os.environ, "WINEPREFIX": args.prefix, "WINEDEBUG": "-all", "DISPLAY": os.environ.get("DISPLAY", ":0")}
     env.pop("WAYLAND_DISPLAY", None)
     logf = open(args.log, "wb")
     proc = subprocess.Popen([args.wine, args.exe], stdout=logf, stderr=subprocess.STDOUT, env=env)

@@ -7,7 +7,7 @@ TMP = os.environ.get("WV2_TEST_TMP", tempfile.gettempdir())  # logs and triggers
 USER = getpass.getuser()  # the Wine prefix user is the Linux user
 
 def xdo(*args):
-    return subprocess.run(["xdotool", *args], capture_output=True, text=True, env={**os.environ, "DISPLAY": ":0"})
+    return subprocess.run(["xdotool", *args], capture_output=True, text=True, env={**os.environ, "DISPLAY": os.environ.get("DISPLAY", ":0")})
 
 def main():
     ap = argparse.ArgumentParser()
@@ -15,7 +15,7 @@ def main():
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--log", default=TMP + "/wv2-input.log")
     args = ap.parse_args()
-    env = {**os.environ, "WINEPREFIX": args.prefix, "WINEDEBUG": "-all", "DISPLAY": ":0"}
+    env = {**os.environ, "WINEPREFIX": args.prefix, "WINEDEBUG": "-all", "DISPLAY": os.environ.get("DISPLAY", ":0")}
     env.pop("WAYLAND_DISPLAY", None)
     exe = Path(__file__).resolve().parent / "build" / "test_input.exe"
     logf = open(args.log, "wb")
