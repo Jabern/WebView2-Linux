@@ -1215,6 +1215,41 @@ static void test_settings_defaults(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// A WebView closed while the browser waits on it: an iframe starts navigating while the
+// application is busy, and the application closes the WebView before its request is
+// handled. The browser must not keep waiting, or every WebView of the folder freezes.
+static void test_close_while_waited_on(View& v)
+{
+    wprintf(L"== close while waited on ==\n");
+    View c;
+    if (!create_view(c, L"close while waited on")) { check(false, L"close while waited on: controller"); return; }
+    EventRegistrationToken token;
+    bool closed = false;
+    c.webview->add_WebMessageReceived(
+        Handler<ICoreWebView2WebMessageReceivedEventHandler>(
+            [&](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs*) {
+                if (closed) return S_OK;
+                Sleep(1500);   // busy: the iframe's FrameNavigationStarting request queues
+                c.controller->Close();
+                closed = true;
+                return S_OK;
+            }), &token);
+    c.webview->NavigateToString(
+        L"<html><body><iframe id='f' src='about:blank'></iframe><script>"
+        L"window.chrome.webview.postMessage('go');"
+        L"setTimeout(() => { document.getElementById('f').src = 'data:text/html,<p>moved</p>'; }, 300);"
+        L"</script></body></html>");
+    check(wait_until([&]{ return closed; }, 15000), L"close while waited on: closed from the handler");
+    pump_ms(1000);
+    close_view(c);
+    check(exec(v, L"1 + 1", 15000) == L"2", L"close while waited on: another WebView still answers");
+    View after;
+    bool ok = create_view(after, L"after close while waited on");
+    check(ok && navigate(after, L"data:text/html,<p>after</p>", 15000), L"close while waited on: a new WebView opens and navigates");
+    if (ok) close_view(after);
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -1376,6 +1411,7 @@ int wmain(int argc, wchar_t** argv)
         {L"visibility", test_visibility},
         {L"release_in_handler", test_release_in_handler},
         {L"settings_defaults", test_settings_defaults},
+        {L"close_while_waited_on", test_close_while_waited_on},
         {L"host_crash", test_host_crash},
     };
     for (auto& t : tests) {

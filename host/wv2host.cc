@@ -220,7 +220,14 @@ static std::map<uint32_t, Msg> wait_replies;
 static std::set<uint32_t> wait_pending;
 static std::atomic<uint32_t> next_req{1};
 static std::atomic<bool> ipc_closed{false};
+static std::set<uint32_t> wait_closed_views;  // views the loader has closed (under wait_lock)
 
+// Navigation waits: the application's handlers may take their time (a dialog of their own),
+// but a request that is never answered must not hold the browser's UI thread for good
+static const int navigation_wait_ms = 300000;
+
+// Waits until the loader answers, closes the request's view or goes away, or timeout_ms
+// passes (-1: no limit); false without an answer
 static bool request_sync(Msg m, Msg* reply, int timeout_ms) {
   if (is_hidden_extension_view_id(m.view)) {
     if (reply) *reply = Msg{};
@@ -233,11 +240,16 @@ static bool request_sync(Msg m, Msg* reply, int timeout_ms) {
   }
   send_msg(m);
   std::unique_lock<std::mutex> lock(wait_lock);
-  auto answered = [&] { return wait_replies.count(m.req) || ipc_closed; };
+  if (wait_closed_views.count(m.view)) {
+    wait_pending.erase(m.req);
+    return false;
+  }
+  auto answered = [&] { return wait_replies.count(m.req) || ipc_closed || wait_closed_views.count(m.view); };
   bool ok = true;
   if (timeout_ms < 0) wait_cond.wait(lock, answered);  // no time limit
   else ok = wait_cond.wait_for(lock, std::chrono::milliseconds(timeout_ms), answered);
   wait_pending.erase(m.req);
+  if (!ok) hlog("request_sync_timeout type=%u view=%u req=%u after %d ms", m.type, m.view, m.req, timeout_ms);
   if (!ok || !wait_replies.count(m.req)) return false;
   *reply = std::move(wait_replies[m.req]);
   wait_replies.erase(m.req);
@@ -12519,7 +12531,8 @@ class Client : public CefClient,
       }
       Msg reply;
       if (request_sync(make_msg(WV2_FRAME_NAVIGATION_STARTING, view_, 0,
-              {std::to_string(fid), url, user_gesture ? "1" : "0", is_redirect ? "1" : "0"}), &reply, -1))
+              {std::to_string(fid), url, user_gesture ? "1" : "0", is_redirect ? "1" : "0"}), &reply,
+              navigation_wait_ms))
         return reply.num(0) != 0;
       return false;
     }
@@ -12548,10 +12561,10 @@ class Client : public CefClient,
     hlog("before_browse view=%u url=%s transition=%u kind=%d id=%llu", view_, url.c_str(), transition, nav_kind,
          (unsigned long long)id);
     bool cancel = false;
-    // Navigations wait for the application's NavigationStarting handlers however long they take
+    // Navigations wait for the application's NavigationStarting handlers, up to five minutes
     if (request_sync(make_msg(WV2_NAVIGATION_STARTING, view_, 0,
                               {url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
-                               std::to_string(nav_kind), std::to_string(id)}), &reply, -1))
+                               std::to_string(nav_kind), std::to_string(id)}), &reply, navigation_wait_ms))
       cancel = reply.num(0) != 0;
     if (cancel) {
       if (v->nav_pending == id) v->nav_pending = 0;
@@ -14720,6 +14733,12 @@ static void read_ipc() {
       }
       if (callback) callback(m);
       continue;
+    }
+    if (m.type == WV2_CLOSE) {
+      // the UI thread may be waiting on this view's application: it will not answer now
+      std::lock_guard<std::mutex> lock(wait_lock);
+      wait_closed_views.insert(m.view);
+      wait_cond.notify_all();
     }
     static const bool times = getenv("WV2HOST_LOG_TIMES") != nullptr;
     if (times) hlog("ipc_in type=%u view=%u req=%u", m.type, m.view, m.req);

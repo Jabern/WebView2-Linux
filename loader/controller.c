@@ -436,7 +436,7 @@ static ULONG STDMETHODCALLTYPE controller_Release( ICoreWebView2Controller4 *ifa
         if (controller->root_visual) IUnknown_Release( controller->root_visual );
         webview_fail_pending( controller->webview );
         if (controller->webview) ICoreWebView2_Release( webview_iface( controller->webview ) );
-        DestroyWindow( controller->message_window );
+        message_window_destroy( controller->message_window, controller->host );
         controller_clear_events( controller );
         host_release( controller->host );
         ICoreWebView2Environment_Release( controller->env );

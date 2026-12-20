@@ -77,6 +77,23 @@ HWND message_window_create( void (*callback)( void *, struct msg * ), void *cont
     return hwnd;
 }
 
+/* Destroy a message window. Messages still queued for it would go with it: the browser
+ * waits for an answer to some of them, so answer those first. */
+void message_window_destroy( HWND hwnd, struct host *host )
+{
+    MSG queued;
+
+    if (!hwnd) return;
+    while (PeekMessageW( &queued, hwnd, WM_WV2_MESSAGE, WM_WV2_MESSAGE, PM_REMOVE ))
+    {
+        struct msg *m = (struct msg *)queued.lParam;
+        if (!m) continue;
+        if (host && m->req) host_reply_default( host, m );
+        free( m );
+    }
+    DestroyWindow( hwnd );
+}
+
 /* Environment */
 
 struct environment

@@ -172,28 +172,54 @@ static HWND find_view_window( struct host *host, UINT view )
     return ret;
 }
 
-/* The host waits for an answer to these: answer it ourselves when nobody can. */
+/* The host waits for an answer to every request below: when nobody can answer one (its
+ * WebView is closed or gone, or its message window was destroyed with the message queued),
+ * answer it ourselves, safely: deny, cancel or leave it to the browser. A request missing
+ * here would leave the browser waiting (see request_sync in wv2host.cc). */
 void host_reply_default( struct host *host, const struct msg *msg )
 {
     struct msg_writer w;
+    int value;
 
     switch (msg->type)
     {
+    /* the first field 0: go on as the browser would (allow the navigation, no handler, ...) */
     case WV2_NAVIGATION_STARTING:
+    case WV2_FRAME_NAVIGATION_STARTING:
     case WV2_NEW_WINDOW:
     case WV2_ACCELERATOR_KEY:
     case WV2_RESOURCE_REQUEST:
-        msg_start( &w, WV2_REPLY, msg->view, msg->req );
-        msg_add_int( &w, 0 );
-        host_send( host, &w );
+    case WV2_SCRIPT_DIALOG:          /* dismissed */
+    case WV2_PERMISSION_REQUEST:     /* denied */
+        value = 0;
         break;
+    /* the first field 1: cancel */
+    case WV2_DOWNLOAD_STARTING:
+    case WV2_BASIC_AUTH_REQUEST:
+    case WV2_SERVER_CERT_ERROR:      /* 1 is CANCEL: 0 would be ALWAYS_ALLOW */
+    case WV2_CLIENT_CERT_REQUEST:
+    case WV2_LAUNCH_EXTERNAL_URI:
+    case WV2_SCREEN_CAPTURE_STARTING:
+        value = 1;
+        break;
+    case WV2_CONTEXT_MENU_REQUEST:   /* handled, nothing selected: no menu */
+        msg_start( &w, WV2_REPLY, msg->view, msg->req );
+        msg_add_int( &w, 1 );
+        msg_add_int( &w, -1 );
+        host_send( host, &w );
+        return;
     case WV2_HOST_OBJECT_CALL:
         msg_start( &w, WV2_HOST_OBJECT_RESULT, msg->view, msg->req );
         msg_add_int( &w, 0 );
         msg_add_str( &w, "the WebView is gone" );
         host_send( host, &w );
-        break;
+        return;
+    default:
+        return;
     }
+    msg_start( &w, WV2_REPLY, msg->view, msg->req );
+    msg_add_int( &w, value );
+    host_send( host, &w );
 }
 
 static struct msg *parse_msg( char *data, UINT size )
