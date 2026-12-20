@@ -766,8 +766,7 @@ HRESULT client_cert_args_create( const struct msg *msg,
     args->iface.lpVtbl = &client_cert_args_vtbl;
     args->ref = 2;
     host = msg ? msg_wstr( msg, 0 ) : wcsdup( L"" );
-    args->host = host ? host : wcsdup( L"" );
-    free( host );
+    args->host = host ? host : wcsdup( L"" );   /* owned by args from here */
     args->port = msg ? (int)msg_int( msg, 1 ) : 0;
     args->is_proxy = msg ? !!msg_int( msg, 2 ) : FALSE;
     args->done = done;

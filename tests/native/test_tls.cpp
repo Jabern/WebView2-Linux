@@ -21,6 +21,13 @@ static void check(bool ok, const wchar_t* name, const std::wstring& detail = L""
     fflush(stdout);
 }
 static std::wstring take_str(LPWSTR s) { std::wstring r = s ? s : L""; if (s) CoTaskMemFree(s); return r; }
+// a string as its code points, for details that may not print
+static std::wstring code_points(const std::wstring& s)
+{
+    std::wstring out;
+    for (wchar_t c : s) out += std::to_wstring((unsigned)c) + L" ";
+    return out;
+}
 static bool contains(const std::wstring& s, const wchar_t* sub) { return s.find(sub) != std::wstring::npos; }
 
 #define COM_HEAD(CLASS, IFACE) \
@@ -124,12 +131,33 @@ struct CertHandler : ICoreWebView2ServerCertificateErrorDetectedEventHandler {
     }
 };
 
+// The client certificate request of the second server: the WebView continues without one
+struct ClientCertHandler : ICoreWebView2ClientCertificateRequestedEventHandler {
+    COM_HEAD(ClientCertHandler, ICoreWebView2ClientCertificateRequestedEventHandler)
+    int count = 0;
+    std::wstring host, host_again;
+    int port = 0;
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2ClientCertificateRequestedEventArgs* args) override {
+        count++;
+        if (!args) return E_POINTER;
+        LPWSTR s = nullptr;
+        args->get_Host(&s); host = take_str(s);
+        args->get_Host(&s); host_again = take_str(s);
+        args->get_Port(&port);
+        args->put_Handled(TRUE);   // no certificate selected: continue without one
+        return S_OK;
+    }
+};
+
 struct State {
     HWND hwnd = nullptr;
     EnvHandler* envh = nullptr;
     CtrlDone* ctrlh = nullptr;
     NavDone* nav = nullptr;
     CertHandler* cert = nullptr;
+    ClientCertHandler* client = nullptr;
+    NavDone* nav2 = nullptr;
+    std::wstring client_url;
     ICoreWebView2Controller* ctrl = nullptr;
     ICoreWebView2Environment* env = nullptr;
     ICoreWebView2_14* wv14 = nullptr;
@@ -168,6 +196,16 @@ static void finish(State* s)
         s->wv14 = nullptr;
     }
     check(s->nav && s->nav->done && s->nav->success, L"TLS navigation completed after allow");
+    if (!s->client_url.empty()) {
+        check(s->client && s->client->count > 0, L"ClientCertificateRequested raised");
+        if (s->client && s->client->count > 0) {
+            check(s->client->host == L"127.0.0.1" && s->client->host_again == L"127.0.0.1",
+                  L"ClientCertificateRequested Host", code_points(s->client->host) + L" / " + code_points(s->client->host_again));
+            check(s->client->port > 0 && s->client_url.find(L":" + std::to_wstring(s->client->port) + L"/") != std::wstring::npos,
+                  L"ClientCertificateRequested Port", std::to_wstring(s->client->port));
+        }
+        check(s->nav2 && s->nav2->done && s->nav2->success, L"TLS navigation completed without a client certificate");
+    }
     if (s->ctrl) {
         s->ctrl->Close();
         s->ctrl->Release();
@@ -178,6 +216,8 @@ static void finish(State* s)
     if (s->ctrlh) s->ctrlh->Release();
     if (s->nav) s->nav->Release();
     if (s->cert) s->cert->Release();
+    if (s->client) s->client->Release();
+    if (s->nav2) s->nav2->Release();
     wprintf(L"TLS SUMMARY passes=%d failures=%d\n", g_passes, g_failures);
     fflush(stdout);
     PostQuitMessage(0);
@@ -221,8 +261,28 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 wv->Release();
             }
         }
-        bool done = s->cert && s->cert->count > 0 && s->nav && s->nav->done;
-        if (done || (s->start && GetTickCount64() - s->start > 20000)) finish(s);
+        bool first_done = s->cert && s->cert->count > 0 && s->nav && s->nav->done;
+        if (first_done && !s->nav2 && s->ctrl) {
+            wchar_t url[1024] = {};
+            if (GetEnvironmentVariableW(L"WV2_TLS_CLIENT_URL", url, 1024) > 0) {
+                s->client_url = url;
+                ICoreWebView2* wv = nullptr;
+                ICoreWebView2_5* wv5 = nullptr;
+                if (SUCCEEDED(s->ctrl->get_CoreWebView2(&wv)) && wv &&
+                    SUCCEEDED(wv->QueryInterface(IID_ICoreWebView2_5, (void**)&wv5)) && wv5) {
+                    EventRegistrationToken tok;
+                    s->client = new ClientCertHandler();
+                    wv5->add_ClientCertificateRequested(s->client, &tok);
+                    s->nav2 = new NavDone();
+                    wv->add_NavigationCompleted(s->nav2, &tok);
+                    wv->Navigate(url);
+                    wv5->Release();
+                }
+                if (wv) wv->Release();
+            }
+        }
+        bool done = first_done && (s->client_url.empty() || (s->nav2 && s->nav2->done));
+        if (done || (s->start && GetTickCount64() - s->start > 30000)) finish(s);
         return 0;
     }
     if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }

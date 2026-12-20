@@ -42,6 +42,7 @@ def main() -> int:
     cert = tmp / "server.crt"
     key = tmp / "server.key"
     httpd = None
+    httpd2 = None
     try:
         subprocess.run([
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
@@ -57,13 +58,23 @@ def main() -> int:
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
+        # a second server that asks for a client certificate (and accepts none)
+        httpd2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        ctx2 = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx2.load_cert_chain(str(cert), str(key))
+        ctx2.load_verify_locations(str(cert))
+        ctx2.verify_mode = ssl.CERT_OPTIONAL
+        httpd2.socket = ctx2.wrap_socket(httpd2.socket, server_side=True)
+        port2 = httpd2.server_address[1]
+        threading.Thread(target=httpd2.serve_forever, daemon=True).start()
 
         env = {**os.environ,
                "WINEPREFIX": args.prefix,
                "WINEDEBUG": "-all",
                "DISPLAY": os.environ.get("DISPLAY", ":0"),
                "WINEDLLOVERRIDES": "WebView2Loader=b",
-               "WV2_TLS_URL": f"https://127.0.0.1:{port}/"}
+               "WV2_TLS_URL": f"https://127.0.0.1:{port}/",
+               "WV2_TLS_CLIENT_URL": f"https://127.0.0.1:{port2}/"}
         env.pop("WAYLAND_DISPLAY", None)
         try:
             proc = subprocess.run([args.wine, args.exe], env=env, capture_output=True,
@@ -85,9 +96,10 @@ def main() -> int:
             sys.stderr.write(output[-4000:])
         return 0 if ok else 1
     finally:
-        if httpd is not None:
-            httpd.shutdown()
-            httpd.server_close()
+        for server in (httpd, httpd2):
+            if server is not None:
+                server.shutdown()
+                server.server_close()
         for p in (cert, key):
             try:
                 p.unlink()
