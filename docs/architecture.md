@@ -24,7 +24,8 @@ x86_64 and i386, so 64-bit and 32-bit applications are covered.
 
 **The host.** For each user data folder the loader starts one `wv2host` process through its
 Unix library and talks to it over a Unix socket. The messages are defined in
-`host/wv2ipc.h`. `wv2host` runs Chromium through CEF, with one browser for each WebView.
+`host/wv2ipc.h`, which both build from; the loader refuses a `wv2host` whose protocol
+version differs from its own. `wv2host` runs Chromium through CEF, with one browser for each WebView.
 Requests from the application (navigate, run a script, post a message, set a cookie) go to
 the host; events from Chromium (navigation, messages from the page, permission requests,
 downloads) come back and are raised on the application's thread, as in WebView2.

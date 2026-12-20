@@ -59,9 +59,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ env.WINE_TAG }}-${{ hashFiles('wine-patches/*.patch', 'loader/**') }}-${{ github.sha }}
+          key: ccache-${{ env.WINE_TAG }}-${{ hashFiles('wine-patches/*.patch', 'loader/**', 'host/wv2ipc.h') }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ env.WINE_TAG }}-${{ hashFiles('wine-patches/*.patch', 'loader/**') }}-
+            ccache-${{ env.WINE_TAG }}-${{ hashFiles('wine-patches/*.patch', 'loader/**', 'host/wv2ipc.h') }}-
             ccache-${{ env.WINE_TAG }}-
 
       - name: Get Wine and apply the patches
@@ -97,7 +97,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ env.WINE_TAG }}-${{ hashFiles('wine-patches/*.patch', 'loader/**') }}-${{ github.sha }}
+          key: ccache-${{ env.WINE_TAG }}-${{ hashFiles('wine-patches/*.patch', 'loader/**', 'host/wv2ipc.h') }}-${{ github.sha }}
 
       - name: Build the WebView2 loader
         run: sh loader/build.sh wine-src build-wine out/loader

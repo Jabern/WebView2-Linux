@@ -12,11 +12,15 @@
  *   uint32 req    matches a reply to its request, 0 if none is expected
  *   fields: uint32 length, then that many bytes, UTF-8 text or raw data
  * Numbers are fields holding decimal text.
+ *
+ * The loader and wv2host both build from this file. WV2_READY carries
+ * WV2_PROTOCOL_VERSION, and the loader refuses a host of another version: raise it when a
+ * message changes in a way the other side would misread.
  */
 #ifndef WV2IPC_H
 #define WV2IPC_H
 
-#define WV2_PROTOCOL_VERSION 1
+#define WV2_PROTOCOL_VERSION 2
 
 enum wv2_msg
 {

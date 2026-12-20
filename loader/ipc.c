@@ -246,6 +246,14 @@ static DWORD CALLBACK reader_thread( void *arg )
         if (!msg) continue;
         TRACE( "message %u view %u req %u, %u fields\n", msg->type, msg->view, msg->req, msg->count );
 
+        if (msg->type == WV2_READY && msg_int( msg, 0 ) != WV2_PROTOCOL_VERSION)
+        {
+            /* a wv2host from another build: its messages would be misread */
+            ERR( "wv2host speaks protocol %I64d, this loader %d: install the loader and wv2host of the same build\n",
+                 msg_int( msg, 0 ), WV2_PROTOCOL_VERSION );
+            free( msg );
+            break;
+        }
         if (msg->type == WV2_READY && msg->count > 1)
         {
             char *version = msg_str( msg, 1 ), *chromium = strstr( version, "chromium-" );

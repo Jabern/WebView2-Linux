@@ -18,7 +18,7 @@ OBJ="$OUT/obj"
 mkdir -p "$OBJ/pe" "$OBJ/pe32" "$OBJ/unix" "$OUT/x86_64-windows" "$OUT/x86_64-unix"
 CCACHE=$(command -v ccache || true)
 
-INC="-I$OBJ -I$S -I$B/include -I$W/include"
+INC="-I$OBJ -I$S -I$S/../host -I$B/include -I$W/include"  # ../host: wv2ipc.h, shared with wv2host
 PE_FLAGS="-D_UCRT -D__WINESRC__ -D__WINE_PE_BUILD -Wall -fno-strict-aliasing -Wempty-body
  -Wignored-qualifiers -Winit-self -Wno-packed-not-aligned -Wshift-overflow=2 -Wtype-limits
  -Wunused-but-set-parameter -Wvla -Wwrite-strings -Wpointer-arith -Wlogical-op -ffunction-sections
