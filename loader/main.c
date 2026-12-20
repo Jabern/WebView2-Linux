@@ -29,9 +29,26 @@ WINE_DEFAULT_DEBUG_CHANNEL(webview2);
 
 struct message_target
 {
-    void (*callback)( void *context, struct msg *msg );
+    void (*callback)( void *context, struct msg *msg );   /* NULL once its object is gone */
     void *context;
+    struct host *host;   /* answers what the browser waits for, once its object is gone */
 };
+
+#define WM_WV2_DESTROY (WM_APP + 0x7a3)
+
+/* answer and drop the messages still queued for a window whose object is gone */
+static void message_window_drain( HWND hwnd, struct host *host )
+{
+    MSG queued;
+
+    while (PeekMessageW( &queued, hwnd, WM_WV2_MESSAGE, WM_WV2_MESSAGE, PM_REMOVE ))
+    {
+        struct msg *m = (struct msg *)queued.lParam;
+        if (!m) continue;
+        if (host && m->req) host_reply_default( host, m );
+        free( m );
+    }
+}
 
 static LRESULT CALLBACK message_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
 {
@@ -40,11 +57,24 @@ static LRESULT CALLBACK message_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPA
     if (msg == WM_WV2_MESSAGE)
     {
         struct msg *m = (struct msg *)lparam;
-        if (target) target->callback( target->context, m );
+        void (*callback)( void *, struct msg * ) = target ? ReadPointerAcquire( (void **)&target->callback ) : NULL;
+
+        if (callback) callback( target->context, m );
+        else if (target && target->host && m && m->req) host_reply_default( target->host, m );
         free( m );
         return 0;
     }
-    if (msg == WM_NCDESTROY) free( target );
+    if (msg == WM_WV2_DESTROY)
+    {
+        message_window_drain( hwnd, target ? target->host : NULL );
+        DestroyWindow( hwnd );
+        return 0;
+    }
+    if (msg == WM_NCDESTROY && target)
+    {
+        if (target->host) host_release( target->host );
+        free( target );
+    }
     return DefWindowProcW( hwnd, msg, wparam, lparam );
 }
 
@@ -67,6 +97,7 @@ HWND message_window_create( void (*callback)( void *, struct msg * ), void *cont
     if (!(target = malloc( sizeof(*target) ))) return NULL;
     target->callback = callback;
     target->context = context;
+    target->host = NULL;
     if (!(hwnd = CreateWindowW( class_name, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL,
                                 GetModuleHandleW( L"webview2loader.dll" ), NULL )))
     {
@@ -77,20 +108,34 @@ HWND message_window_create( void (*callback)( void *, struct msg * ), void *cont
     return hwnd;
 }
 
-/* Destroy a message window. Messages still queued for it would go with it: the browser
- * waits for an answer to some of them, so answer those first. */
+/* Detach a message window from its object, which is going: from now on its messages are
+ * answered with defaults (the browser waits for an answer to some) and dropped, also those
+ * that arrive while the object is torn down. Call it first, on any thread. */
+void message_window_detach( HWND hwnd, struct host *host )
+{
+    struct message_target *target;
+
+    if (!hwnd || !(target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA ))) return;
+    if (host && !target->host)
+    {
+        host_add_ref( host );
+        target->host = host;
+    }
+    WritePointerRelease( (void **)&target->callback, NULL );
+}
+
+/* Destroy a detached message window, answering what is queued for it. Only its own thread can
+ * destroy it: from another thread, it is asked to destroy itself. */
 void message_window_destroy( HWND hwnd, struct host *host )
 {
-    MSG queued;
-
     if (!hwnd) return;
-    while (PeekMessageW( &queued, hwnd, WM_WV2_MESSAGE, WM_WV2_MESSAGE, PM_REMOVE ))
+    message_window_detach( hwnd, host );
+    if (GetWindowThreadProcessId( hwnd, NULL ) != GetCurrentThreadId())
     {
-        struct msg *m = (struct msg *)queued.lParam;
-        if (!m) continue;
-        if (host && m->req) host_reply_default( host, m );
-        free( m );
+        PostMessageW( hwnd, WM_WV2_DESTROY, 0, 0 );
+        return;
     }
+    message_window_drain( hwnd, host );
     DestroyWindow( hwnd );
 }
 

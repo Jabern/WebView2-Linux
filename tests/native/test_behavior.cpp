@@ -1464,6 +1464,48 @@ static void test_release_without_close(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// The last references to a controller and its WebView may go on another thread: its windows
+// are still destroyed, by their own thread
+
+static int count_message_windows()
+{
+    int n = 0;
+    HWND w = nullptr;
+    while ((w = FindWindowExW(HWND_MESSAGE, w, L"WineWebView2MessageWindow", nullptr))) n++;
+    return n;
+}
+
+static DWORD WINAPI release_view_on_thread(void* p)
+{
+    View* c = (View*)p;
+    if (c->settings) c->settings->Release();
+    if (c->webview) c->webview->Release();
+    return c->controller->Release();
+}
+
+static void test_release_on_other_thread(View& v)
+{
+    wprintf(L"== release on another thread ==\n");
+    int before = count_message_windows();
+    View c;
+    if (!create_view(c, L"release on another thread")) { check(false, L"release on another thread: controller"); return; }
+    check(navigate_to_string(c, L"<p>released elsewhere</p>"), L"release on another thread: page loads");
+    check(count_message_windows() > before, L"release on another thread: the controller has a message window");
+    HANDLE thread = CreateThread(nullptr, 0, release_view_on_thread, &c, 0, nullptr);
+    while (MsgWaitForMultipleObjects(1, &thread, FALSE, 10000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) pump_ms(10);
+    DWORD left = 1;
+    GetExitCodeThread(thread, &left);
+    CloseHandle(thread);
+    c.controller = nullptr; c.webview = nullptr; c.settings = nullptr;
+    check(left == 0, L"release on another thread: it held the last reference", std::to_wstring(left));
+    check(wait_until([&]{ return count_message_windows() == before; }, 5000),
+          L"release on another thread: its message window is destroyed",
+          std::to_wstring(count_message_windows() - before));
+    if (c.hwnd) DestroyWindow(c.hwnd);
+    check(exec(v, L"1 + 1") == L"2", L"release on another thread: the loader still works");
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -1797,6 +1839,7 @@ int wmain(int argc, wchar_t** argv)
         {L"settings_defaults", test_settings_defaults},
         {L"close_while_waited_on", test_close_while_waited_on},
         {L"release_without_close", test_release_without_close},
+        {L"release_on_other_thread", test_release_on_other_thread},
         {L"function_arguments", test_function_arguments},
         {L"wrong_thread", test_wrong_thread},
         {L"reparent", test_reparent},

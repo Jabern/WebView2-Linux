@@ -403,7 +403,11 @@ static void controller_close( struct controller *controller )
     if (controller->window)
     {
         SetWindowLongPtrW( controller->window, GWLP_USERDATA, 0 );
-        DestroyWindow( controller->window );
+        /* only its own thread can destroy it; from another, it is asked to close */
+        if (GetWindowThreadProcessId( controller->window, NULL ) == GetCurrentThreadId())
+            DestroyWindow( controller->window );
+        else
+            PostMessageW( controller->window, WM_CLOSE, 0, 0 );
         controller->window = NULL;
     }
     /* the WebView lets go of the application's handlers, and its pending calls fail (later, not
@@ -429,6 +433,9 @@ static ULONG STDMETHODCALLTYPE controller_Release( ICoreWebView2Controller4 *ifa
     TRACE( "%p decreasing refcount to %lu\n", controller, ref );
     if (!ref)
     {
+        /* first, so that messages handled while it goes (an event handler may pump them)
+         * do not reach it again */
+        message_window_detach( controller->message_window, controller->host );
         controller_close( controller );
         if (controller->created_handler)
             ICoreWebView2CreateCoreWebView2ControllerCompletedHandler_Release( controller->created_handler );
