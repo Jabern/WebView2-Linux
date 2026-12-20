@@ -837,6 +837,23 @@ BOOL profile_workers_message( struct profile_workers *pw, const struct msg *msg 
     return FALSE;
 }
 
+/* the browser process is gone: lists asked of it fail */
+void profile_workers_fail_pending( struct profile_workers *pw )
+{
+    struct list_request *request, *next;
+
+    if (!pw) return;
+    LIST_FOR_EACH_ENTRY_SAFE( request, next, &pw->list_requests, struct list_request, entry )
+    {
+        list_remove( &request->entry );
+        ICoreWebView2GetServiceWorkerRegistrationsCompletedHandler_Invoke( request->handler,
+                HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), NULL );
+        ICoreWebView2GetServiceWorkerRegistrationsCompletedHandler_Release( request->handler );
+        free( request->scope );
+        free( request );
+    }
+}
+
 /* the profile is going away: everything it found is gone */
 void profile_workers_destroy( struct profile_workers *pw )
 {

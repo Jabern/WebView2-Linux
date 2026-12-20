@@ -245,6 +245,8 @@ HRESULT profile_workers_shared_manager( struct profile_workers *pw, ICoreWebView
 BOOL profile_workers_message( struct profile_workers *pw, const struct msg *msg );
 void profile_workers_destroy( struct profile_workers *pw );
 BOOL profile_worker_message( ICoreWebView2Profile *iface, const struct msg *msg );
+void profile_fail_pending( ICoreWebView2Profile *iface, struct host *host );
+void profile_workers_fail_pending( struct profile_workers *pw );
 void workers_clear( struct list *workers );
 
 /* find in page, find.c */
@@ -270,8 +272,8 @@ HRESULT window_features_create_ex( BOOL has_position, UINT32 left, UINT32 top,
         BOOL menu_bar, BOOL status_bar, BOOL toolbar, BOOL scrollbars,
         ICoreWebView2WindowFeatures **out );
 HRESULT cookie_manager_create( struct host *host, UINT view, ICoreWebView2CookieManager **out );
-HRESULT cookie_manager_complete_result( const struct msg *msg );
-void profile_clear_complete( const struct msg *msg );
+HRESULT cookie_manager_complete_result( struct host *host, const struct msg *msg );
+void profile_clear_complete( struct host *host, const struct msg *msg );
 HRESULT profile_create( struct host *host, UINT view, const WCHAR *name, const WCHAR *path, BOOL in_private,
                         ICoreWebView2Profile **out );
 HRESULT cdp_event_args_create( const WCHAR *json, const WCHAR *session_id,

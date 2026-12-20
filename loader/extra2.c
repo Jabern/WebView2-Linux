@@ -1008,6 +1008,7 @@ struct cookie_manager
 struct cookie_pending
 {
     struct list entry;
+    struct host *host;
     UINT req;
     IUnknown *handler;
 };
@@ -1166,7 +1167,7 @@ static WCHAR *cookie_read_string( const BYTE **p, const BYTE *end )
     return value ? value : wcsdup( L"" );
 }
 
-HRESULT cookie_manager_complete_result( const struct msg *msg )
+HRESULT cookie_manager_complete_result( struct host *host, const struct msg *msg )
 {
     struct cookie_pending *pending;
     BOOL ok = !!msg_int( msg, 0 );
@@ -1222,7 +1223,7 @@ HRESULT cookie_manager_complete_result( const struct msg *msg )
     }
     LIST_FOR_EACH_ENTRY( pending, &cookie_pending, struct cookie_pending, entry )
     {
-        if (pending->req != msg->req) continue;
+        if (pending->req != msg->req || pending->host != host) continue;
         list_remove( &pending->entry );
         ICoreWebView2GetCookiesCompletedHandler_Invoke( (ICoreWebView2GetCookiesCompletedHandler *)pending->handler,
                                                         S_OK, list );
@@ -1245,6 +1246,7 @@ static HRESULT STDMETHODCALLTYPE cookie_manager_GetCookies( ICoreWebView2CookieM
     if (!handler) return E_POINTER;
     if (!uri) return E_INVALIDARG;
     if (!(pending = calloc( 1, sizeof(*pending) ))) return E_OUTOFMEMORY;
+    pending->host = manager->host;
     pending->req = host_new_request( manager->host );
     pending->handler = (IUnknown *)handler;
     IUnknown_AddRef( pending->handler );
@@ -1768,6 +1770,7 @@ static HRESULT STDMETHODCALLTYPE profile_put_PreferredColorScheme( ICoreWebView2
 struct clear_pending
 {
     struct list entry;
+    struct host *host;
     UINT req;
     ICoreWebView2ClearBrowsingDataCompletedHandler *handler;
 };
@@ -1775,13 +1778,13 @@ struct clear_pending
 static struct list clear_pending = LIST_INIT( clear_pending );
 
 /* WV2_CLEAR_DATA_DONE */
-void profile_clear_complete( const struct msg *msg )
+void profile_clear_complete( struct host *host, const struct msg *msg )
 {
     struct clear_pending *pending;
 
     LIST_FOR_EACH_ENTRY( pending, &clear_pending, struct clear_pending, entry )
     {
-        if (pending->req != msg->req) continue;
+        if (pending->req != msg->req || pending->host != host) continue;
         list_remove( &pending->entry );
         ICoreWebView2ClearBrowsingDataCompletedHandler_Invoke( pending->handler, msg_int( msg, 0 ) ? S_OK : E_FAIL );
         ICoreWebView2ClearBrowsingDataCompletedHandler_Release( pending->handler );
@@ -1806,6 +1809,7 @@ static HRESULT profile_clear( struct profile *p, COREWEBVIEW2_BROWSING_DATA_KIND
         return S_OK;
     }
     if (!(pending = calloc( 1, sizeof(*pending) ))) return E_OUTOFMEMORY;
+    pending->host = p->host;
     pending->req = host_new_request( p->host );
     pending->handler = handler;
     ICoreWebView2ClearBrowsingDataCompletedHandler_AddRef( handler );
@@ -2252,6 +2256,33 @@ static HRESULT STDMETHODCALLTYPE profile_get_SharedWorkerManager( ICoreWebView2P
     if (!value) return E_POINTER;
     if (!(pw = profile_get_workers( impl_from_ICoreWebView2Profile9( iface ) ))) return E_OUTOFMEMORY;
     return profile_workers_shared_manager( pw, value );
+}
+
+/* The browser process is gone: what was asked of it fails */
+void profile_fail_pending( ICoreWebView2Profile *iface, struct host *host )
+{
+    const HRESULT hr = HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+    struct cookie_pending *cookie, *next_cookie;
+    struct clear_pending *clear, *next_clear;
+
+    LIST_FOR_EACH_ENTRY_SAFE( cookie, next_cookie, &cookie_pending, struct cookie_pending, entry )
+    {
+        if (cookie->host != host) continue;
+        list_remove( &cookie->entry );
+        ICoreWebView2GetCookiesCompletedHandler_Invoke( (ICoreWebView2GetCookiesCompletedHandler *)cookie->handler,
+                                                        hr, NULL );
+        IUnknown_Release( cookie->handler );
+        free( cookie );
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( clear, next_clear, &clear_pending, struct clear_pending, entry )
+    {
+        if (clear->host != host) continue;
+        list_remove( &clear->entry );
+        ICoreWebView2ClearBrowsingDataCompletedHandler_Invoke( clear->handler, hr );
+        ICoreWebView2ClearBrowsingDataCompletedHandler_Release( clear->handler );
+        free( clear );
+    }
+    if (iface) profile_workers_fail_pending( impl_from_ICoreWebView2Profile9( (ICoreWebView2Profile9 *)iface )->workers );
 }
 
 BOOL profile_worker_message( ICoreWebView2Profile *iface, const struct msg *msg )

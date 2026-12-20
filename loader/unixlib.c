@@ -28,12 +28,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "ntstatus.h"
@@ -264,12 +266,25 @@ static NTSTATUS host_shutdown( void *args )
     return STATUS_SUCCESS;
 }
 
+/* waits for a host that is leaving, so that it does not stay behind as a zombie */
+static void *reap_host( void *arg )
+{
+    pid_t pid = (pid_t)(UINT_PTR)arg;
+    while (waitpid( pid, NULL, 0 ) < 0 && errno == EINTR) ;
+    return NULL;
+}
+
 static NTSTATUS host_close( void *args )
 {
     const struct host_close_params *params = args;
     struct connection *conn = (struct connection *)(UINT_PTR)params->handle;
+    pthread_t thread;
 
     close( conn->fd );
+    /* the host leaves once its socket is closed */
+    if (conn->pid > 0 && waitpid( conn->pid, NULL, WNOHANG ) == 0 &&
+        !pthread_create( &thread, NULL, reap_host, (void *)(UINT_PTR)conn->pid ))
+        pthread_detach( thread );
     free( conn );
     return STATUS_SUCCESS;
 }

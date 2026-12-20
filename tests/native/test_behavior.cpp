@@ -879,6 +879,60 @@ static void test_message_source(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// When the browser process dies, calls waiting for it fail instead of waiting forever.
+// It has a browser process of its own, which it crashes.
+static void test_host_crash(View&)
+{
+    wprintf(L"== host crash ==\n");
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring udf = std::wstring(temp) + L"wv2_behavior_crash_" + std::to_wstring(GetCurrentProcessId());
+    ICoreWebView2Environment* env = nullptr;
+    HRESULT env_hr = E_PENDING;
+    CreateCoreWebView2EnvironmentWithOptions(nullptr, udf.c_str(), nullptr,
+        Handler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [&](HRESULT hr, ICoreWebView2Environment* e) {
+                env_hr = hr;
+                if (SUCCEEDED(hr) && e) { env = e; e->AddRef(); }
+                return S_OK;
+            }));
+    bool env_ok = wait_until([&]{ return env_hr != E_PENDING; }, 30000) && env;
+    check(env_ok, L"host crash: own environment");
+    if (!env_ok) return;
+    ICoreWebView2Environment* saved = g_env;
+    g_env = env;
+    View c;
+    bool created = create_view(c, L"host crash");
+    g_env = saved;
+    check(created, L"host crash: controller");
+    if (!created) { env->Release(); return; }
+    navigate(c, L"about:blank");
+
+    bool failed_event = false;
+    EventRegistrationToken token;
+    c.webview->add_ProcessFailed(Handler<ICoreWebView2ProcessFailedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*) { failed_event = true; return S_OK; }), &token);
+    HRESULT waiting_hr = E_PENDING, script_hr = E_PENDING;
+    c.webview->CallDevToolsProtocolMethod(L"Runtime.evaluate",
+        L"{\"expression\":\"new Promise(() => {})\",\"awaitPromise\":true}",
+        Handler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [&](HRESULT hr, LPCWSTR) { waiting_hr = hr; return S_OK; }));
+    pump_ms(500);
+    check(waiting_hr == E_PENDING, L"host crash: the call waits while the browser runs");
+    c.webview->CallDevToolsProtocolMethod(L"Browser.crash", L"{}",
+        Handler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>([](HRESULT, LPCWSTR) { return S_OK; }));
+    check(wait_until([&]{ return failed_event; }, 15000), L"host crash: ProcessFailed");
+    check(wait_until([&]{ return waiting_hr != E_PENDING; }, 5000) && FAILED(waiting_hr),
+          L"host crash: the waiting call fails", std::to_wstring((long)waiting_hr));
+    HRESULT hr = c.webview->ExecuteScript(L"1", Handler<ICoreWebView2ExecuteScriptCompletedHandler>(
+        [&](HRESULT h, LPCWSTR) { script_hr = h; return S_OK; }));
+    check(FAILED(hr) || (wait_until([&]{ return script_hr != E_PENDING; }, 5000) && FAILED(script_hr)),
+          L"host crash: a later call fails");
+    close_view(c);
+    env->Release();
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -1034,6 +1088,7 @@ int wmain(int argc, wchar_t** argv)
         {L"close", test_close},
         {L"print", test_print},
         {L"file_source", test_file_source},
+        {L"host_crash", test_host_crash},
     };
     for (auto& t : tests) {
         if (!only.empty() && only != t.name) continue;

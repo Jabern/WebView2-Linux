@@ -1362,10 +1362,10 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         permission_requested( webview, msg );
         break;
     case WV2_COOKIES_RESULT:
-        cookie_manager_complete_result( msg );
+        cookie_manager_complete_result( webview->host, msg );
         break;
     case WV2_CLEAR_DATA_DONE:
-        profile_clear_complete( msg );
+        profile_clear_complete( webview->host, msg );
         break;
     case WV2_SAVE_AS_INFO_RESULT:
     case WV2_SAVE_AS_RESULT:
@@ -1479,6 +1479,11 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
     case WV2_PROCESS_FAILED:
         ERR( "the browser engine process is gone\n" );
         webview->closed = TRUE;
+        /* nothing asked of it will be answered */
+        webview_fail_pending( webview );
+        save_as_destroy( webview->save_as );
+        webview->save_as = NULL;
+        profile_fail_pending( webview->profile, webview->host );
         {
             ICoreWebView2ProcessFailedEventArgs *args = NULL;
             if (SUCCEEDED(process_failed_args_create( COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
@@ -1555,6 +1560,9 @@ void webview_fail_pending( struct webview *webview )
 {
     struct script_request *request, *next_request;
     struct cdp_request *cdp, *next_cdp;
+    struct capture_request *capture, *next_capture;
+    struct print_request *print, *next_print;
+    struct favicon_request *favicon, *next_favicon;
     const HRESULT hr = HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
 
     if (!webview) return;
@@ -1580,6 +1588,38 @@ void webview_fail_pending( struct webview *webview )
                 (ICoreWebView2CallDevToolsProtocolMethodCompletedHandler *)cdp->handler, hr, NULL );
         IUnknown_Release( cdp->handler );
         free( cdp );
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( capture, next_capture, &webview->capture_requests, struct capture_request, entry )
+    {
+        list_remove( &capture->entry );
+        ICoreWebView2CapturePreviewCompletedHandler_Invoke(
+                (ICoreWebView2CapturePreviewCompletedHandler *)capture->handler, hr );
+        IStream_Release( capture->stream );
+        IUnknown_Release( capture->handler );
+        free( capture );
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( print, next_print, &webview->print_requests, struct print_request, entry )
+    {
+        list_remove( &print->entry );
+        if (print->kind == 0)
+            ICoreWebView2PrintToPdfCompletedHandler_Invoke(
+                    (ICoreWebView2PrintToPdfCompletedHandler *)print->handler, hr, FALSE );
+        else if (print->kind == 1)
+            ICoreWebView2PrintToPdfStreamCompletedHandler_Invoke(
+                    (ICoreWebView2PrintToPdfStreamCompletedHandler *)print->handler, hr, NULL );
+        else
+            ICoreWebView2PrintCompletedHandler_Invoke( (ICoreWebView2PrintCompletedHandler *)print->handler,
+                    hr, COREWEBVIEW2_PRINT_STATUS_OTHER_ERROR );
+        IUnknown_Release( print->handler );
+        free( print );
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( favicon, next_favicon, &webview->favicon_requests, struct favicon_request, entry )
+    {
+        list_remove( &favicon->entry );
+        ICoreWebView2GetFaviconCompletedHandler_Invoke(
+                (ICoreWebView2GetFaviconCompletedHandler *)favicon->handler, hr, NULL );
+        IUnknown_Release( favicon->handler );
+        free( favicon );
     }
 }
 
