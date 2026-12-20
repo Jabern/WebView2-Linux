@@ -1174,6 +1174,47 @@ static void test_release_in_handler(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// The settings start as WebView2's do.
+static void test_settings_defaults(View& v)
+{
+    wprintf(L"== settings defaults ==\n");
+    ICoreWebView2Settings9* s9 = nullptr;
+    v.settings->QueryInterface(IID_ICoreWebView2Settings9, (void**)&s9);
+    if (!s9) { check(false, L"settings defaults: ICoreWebView2Settings9"); return; }
+    struct { const wchar_t* name; HRESULT (STDMETHODCALLTYPE ICoreWebView2Settings9::*get)(BOOL*); BOOL want; } cases[] = {
+        {L"IsScriptEnabled", &ICoreWebView2Settings9::get_IsScriptEnabled, TRUE},
+        {L"IsWebMessageEnabled", &ICoreWebView2Settings9::get_IsWebMessageEnabled, TRUE},
+        {L"AreDefaultScriptDialogsEnabled", &ICoreWebView2Settings9::get_AreDefaultScriptDialogsEnabled, TRUE},
+        {L"IsStatusBarEnabled", &ICoreWebView2Settings9::get_IsStatusBarEnabled, TRUE},
+        {L"AreDevToolsEnabled", &ICoreWebView2Settings9::get_AreDevToolsEnabled, TRUE},
+        {L"AreDefaultContextMenusEnabled", &ICoreWebView2Settings9::get_AreDefaultContextMenusEnabled, TRUE},
+        {L"AreHostObjectsAllowed", &ICoreWebView2Settings9::get_AreHostObjectsAllowed, TRUE},
+        {L"IsZoomControlEnabled", &ICoreWebView2Settings9::get_IsZoomControlEnabled, TRUE},
+        {L"IsBuiltInErrorPageEnabled", &ICoreWebView2Settings9::get_IsBuiltInErrorPageEnabled, TRUE},
+        {L"AreBrowserAcceleratorKeysEnabled", &ICoreWebView2Settings9::get_AreBrowserAcceleratorKeysEnabled, TRUE},
+        {L"IsPasswordAutosaveEnabled", &ICoreWebView2Settings9::get_IsPasswordAutosaveEnabled, FALSE},
+        {L"IsGeneralAutofillEnabled", &ICoreWebView2Settings9::get_IsGeneralAutofillEnabled, TRUE},
+        {L"IsPinchZoomEnabled", &ICoreWebView2Settings9::get_IsPinchZoomEnabled, TRUE},
+        {L"IsSwipeNavigationEnabled", &ICoreWebView2Settings9::get_IsSwipeNavigationEnabled, TRUE},
+        {L"IsReputationCheckingRequired", &ICoreWebView2Settings9::get_IsReputationCheckingRequired, TRUE},
+        {L"IsNonClientRegionSupportEnabled", &ICoreWebView2Settings9::get_IsNonClientRegionSupportEnabled, FALSE},
+    };
+    View fresh;
+    ICoreWebView2Settings9* f9 = nullptr;
+    if (create_view(fresh, L"settings defaults") && fresh.settings)
+        fresh.settings->QueryInterface(IID_ICoreWebView2Settings9, (void**)&f9);
+    s9->Release();
+    if (!f9) { check(false, L"settings defaults: a new WebView's settings"); close_view(fresh); return; }
+    for (auto& c : cases) {
+        BOOL got = -1;
+        HRESULT hr = (f9->*c.get)(&got);
+        check(SUCCEEDED(hr) && got == c.want, (std::wstring(L"settings defaults: ") + c.name).c_str(), std::to_wstring(got));
+    }
+    f9->Release();
+    close_view(fresh);
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -1334,6 +1375,7 @@ int wmain(int argc, wchar_t** argv)
         {L"open_close", test_open_close},
         {L"visibility", test_visibility},
         {L"release_in_handler", test_release_in_handler},
+        {L"settings_defaults", test_settings_defaults},
         {L"host_crash", test_host_crash},
     };
     for (auto& t : tests) {

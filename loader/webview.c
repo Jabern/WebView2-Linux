@@ -3142,6 +3142,7 @@ static ULONG STDMETHODCALLTYPE settings_Release( ICoreWebView2Settings9 *iface )
     return ref;
 }
 
+/* notify: a change goes to the browser process (the defaults are set in settings_create) */
 #define BOOL_SETTING( name, field, notify ) \
 static HRESULT STDMETHODCALLTYPE settings_get_##name( ICoreWebView2Settings9 *iface, BOOL *value ) \
 { \
@@ -3247,6 +3248,7 @@ HRESULT settings_create( struct webview *webview, ICoreWebView2Settings **out )
     settings->dev_tools = settings->default_context_menus = settings->host_objects = TRUE;
     settings->zoom_control = settings->built_in_error_page = settings->browser_accelerator_keys = TRUE;
     settings->general_autofill = settings->pinch_zoom = TRUE;
+    settings->swipe_navigation = settings->reputation_checking = TRUE;
     *out = (ICoreWebView2Settings *)&settings->ICoreWebView2Settings8_iface;
     return S_OK;
 }
