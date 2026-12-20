@@ -15,7 +15,9 @@
   keep their host until their arguments are released; every request the browser waits on is
   answered when a view closes.
 - Wine: a WebView's window follows its parent when the application moves it to another
-  window (docking and floating panels).
+  window (docking and floating panels), and the window it moves into keeps its keyboard and
+  mouse events.
+- Host object arguments that are not valid JSON are refused instead of hanging the application.
 - `install.sh` checks that the Wine it installs into is the one it was built for.
 
 ## v0.1.3
