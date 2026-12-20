@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.1.3
+
+- Messages from a page (`postMessage`, host object calls, extension calls) carry the frame
+  and extension Chromium says they come from; a page can no longer claim another frame's or
+  an extension's.
+- Host objects are for the top-level document only, as in WebView2; iframes get them through
+  `AddHostObjectToScriptWithOrigins`, which now works, for the origins listed. Objects
+  returned to script get names a page cannot guess.
+- When the browser process exits, every call waiting on it fails (scripts, DevTools calls,
+  captures, printing, cookies, clearing data, service worker lists, Save As), and the process
+  is reaped.
+- `file:///X:/` and virtual host addresses find files in any case, as on Windows, and
+  `file:///` addresses work on every drive of the prefix, not only `C:`.
+- `IsVisible = FALSE` hides the page too: `document.visibilityState` is `"hidden"`.
+- An application may release its last references to a WebView in an event handler.
+- `IsSwipeNavigationEnabled` and `IsReputationCheckingRequired` start `TRUE`, as in WebView2.
+- The loader refuses a `wv2host` from a build with another protocol version, and says why.
+- Fixed races between Chromium's threads over the WebViews' state.
+- `docs/known-issues.md` notes that the browser runs without Chromium's sandbox.
+
 ## v0.1.2
 
 - `file:///C:/` folders are listed at their own address, with their `C:` path as the
