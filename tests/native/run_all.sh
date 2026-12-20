@@ -15,16 +15,19 @@ mkdir -p "$ART"
 sh "$HERE/build.sh"
 
 if [ ! -f "$WINEPREFIX/system.reg" ]; then
-    WINEARCH=win64 timeout 120 "$WINE" wineboot -u >/dev/null 2>&1 || true
+    # without Mono and Gecko, whose install prompts would wait on a screen nobody watches
+    WINEARCH=win64 WINEDLLOVERRIDES="mscoree,mshtml=" timeout 300 "$WINE" wineboot -u >/dev/null 2>&1 || true
+    WINEPREFIX="$WINEPREFIX" timeout 60 "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
 fi
 
-echo "== rendering smoke test =="
-python3 "$HERE/verify_smoke.py" --wine "$WINE" --prefix "$WINEPREFIX" \
-    --log "$ART/smoke.log" --shot "$ART/smoke.png" | tee "$ART/smoke.out"
-
-if [ -n "${WV2_SKIP_INPUT:-}" ]; then
-    echo "== input and resize test: skipped (WV2_SKIP_INPUT) =="
+# WV2_HEADLESS: a screen with no desktop, whose image cannot be read and which loses typed
+# keys, so the two tests that need those are skipped
+if [ -n "${WV2_HEADLESS:-}" ]; then
+    echo "== rendering smoke test and input test: skipped (WV2_HEADLESS) =="
 else
+    echo "== rendering smoke test =="
+    python3 "$HERE/verify_smoke.py" --wine "$WINE" --prefix "$WINEPREFIX" \
+        --log "$ART/smoke.log" --shot "$ART/smoke.png" | tee "$ART/smoke.out"
     echo "== input and resize test =="
     python3 "$HERE/verify_input.py" --wine "$WINE" --prefix "$WINEPREFIX" \
         --log "$ART/input.log" | tee "$ART/input.out"

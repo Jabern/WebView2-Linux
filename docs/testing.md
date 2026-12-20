@@ -33,7 +33,8 @@ It runs the suite in a headless mutter (with Xwayland), on a new D-Bus session w
 notification service (`tests/native/notify_service.py`), and passes
 `--password-store=basic` to the browser: a new D-Bus session starts a desktop wallet that
 nobody can unlock, and Chromium would wait on it before loading cookies. Keys typed on a
-headless screen are lost, so the input and resize test is skipped there (`WV2_SKIP_INPUT`).
+headless screen are lost and its image cannot be read, so the input and resize test and the
+rendering smoke test are skipped there (`WV2_HEADLESS`).
 It needs mutter, Xwayland, `xdpyinfo`, `xdotool` and Python's `gi` and `PIL`.
 
 It builds the tests, creates a test prefix (in `$WV2_TEST_TMP`, by default

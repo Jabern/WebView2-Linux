@@ -5,7 +5,8 @@
 # Run the native test suite, or another command, on a screen of its own with no desktop:
 # headless mutter with Xwayland, a session bus with a notification service, and no keyring.
 #   WINE=/path/to/runtime/bin/wine tests/native/run_headless.sh [command...]
-# The input test types keys, which the headless screen loses, so it is skipped.
+# The screen's image cannot be read and typed keys are lost there, so the rendering smoke test
+# and the input test are skipped (WV2_HEADLESS).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 [ $# -gt 0 ] || set -- sh "$HERE/run_all.sh"
@@ -25,7 +26,7 @@ exit $rc
 INNER_EOF
 chmod +x "$INNER"
 set +e
-env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY WV2_HERE="$HERE" WV2_SKIP_INPUT=1 \
+env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY WV2_HERE="$HERE" WV2_HEADLESS=1 \
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--password-store=basic \
     dbus-run-session -- mutter --wayland --headless --virtual-monitor 1920x1080 \
     --wayland-display "wv2-test-$$" -- "$INNER" "$@"
