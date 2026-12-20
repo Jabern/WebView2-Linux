@@ -27,10 +27,20 @@ if [ -n "${WV2_HEADLESS:-}" ]; then
 else
     echo "== rendering smoke test =="
     python3 "$HERE/verify_smoke.py" --wine "$WINE" --prefix "$WINEPREFIX" \
-        --log "$ART/smoke.log" --shot "$ART/smoke.png" | tee "$ART/smoke.out"
+        --log "$ART/smoke.log" --shot "$ART/smoke.png" > "$ART/smoke.out" 2>&1 || true
+    cat "$ART/smoke.out"
+    if ! grep -q '^SMOKE_RESULT PASS$' "$ART/smoke.out"; then
+        echo "RENDERING SMOKE TEST FAILED"
+        exit 1
+    fi
     echo "== input and resize test =="
     python3 "$HERE/verify_input.py" --wine "$WINE" --prefix "$WINEPREFIX" \
-        --log "$ART/input.log" | tee "$ART/input.out"
+        --log "$ART/input.log" > "$ART/input.out" 2>&1 || true
+    cat "$ART/input.out"
+    if ! grep -q '^INPUT_RESULT PASS$' "$ART/input.out"; then
+        echo "INPUT TEST FAILED"
+        exit 1
+    fi
 fi
 
 echo "== API test =="
@@ -43,8 +53,17 @@ if [ "$api_rc" -ne 0 ] || ! grep -q 'TEST SUMMARY passes=.* failures=0' "$ART/ap
     echo "API TEST FAILED rc=$api_rc"
     exit 1
 fi
+# clear_profiles NAME: removes test profiles NAME* from the prefix's temp folder. A browser
+# that is still exiting may write into one meanwhile: try again, and go on if it stays.
+clear_profiles() {
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        rm -rf "$WINEPREFIX"/drive_c/users/*/AppData/Local/Temp/"$1"* 2>/dev/null && return 0
+        sleep 1
+    done
+    echo "warning: could not remove the old $1 profiles"
+}
 run_test() {  # run_test EXE LOG PATTERN [SECONDS]: a test that prints a summary line
-    rm -rf "$WINEPREFIX"/drive_c/users/*/AppData/Local/Temp/wv2_perm_*  # a new profile
+    clear_profiles wv2_perm_  # a new profile
     set +e
     timeout "${4:-150}" "$WINE" "$1" > "$2" 2>&1
     rc=$?
@@ -71,7 +90,7 @@ if [ -d "$HERE/build/x86" ]; then
 fi
 echo "== extended API test =="
 # a new profile: Wine reuses process ids, and with them the test's profile folder
-rm -rf "$WINEPREFIX"/drive_c/users/*/AppData/Local/Temp/wv2_ext_test_*
+clear_profiles wv2_ext_test_
 set +e
 rm -f "$ART/extended-host.log" "$ART/notify-signals.log" "$ART/action-click.log" "$ART/context-menu-click.log" $T/action-click-trigger $T/context-menu-click-trigger
 python3 "$HERE/notify_signal_helper.py" "$ART/extended-host.log" > "$ART/notify-signals.log" 2>&1 &
@@ -96,7 +115,7 @@ if [ "$ext_rc" -ne 0 ] || ! grep -q 'EXTENDED TEST SUMMARY passes=.* failures=0'
     exit 1
 fi
 echo "== behaviour test =="
-rm -rf "$WINEPREFIX"/drive_c/users/*/AppData/Local/Temp/wv2_behavior_test_*
+clear_profiles wv2_behavior_test_
 run_test "$HERE/build/test_behavior.exe" "$ART/behavior.log" 'BEHAVIOR TEST SUMMARY' 300
 echo "== TLS certificate metadata test =="
 python3 "$HERE/verify_tls_cert.py" --wine "$WINE" --prefix "$WINEPREFIX" \
