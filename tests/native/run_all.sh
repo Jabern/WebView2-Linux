@@ -117,6 +117,15 @@ fi
 echo "== behaviour test =="
 clear_profiles wv2_behavior_test_
 run_test "$HERE/build/test_behavior.exe" "$ART/behavior.log" 'BEHAVIOR TEST SUMMARY' 300
+echo "== reparent and dock test =="
+clear_profiles wv2_behavior_test_
+python3 "$HERE/verify_reparent.py" --wine "$WINE" --prefix "$WINEPREFIX" \
+    --log "$ART/reparent.log" > "$ART/reparent.out" 2>&1 || true
+grep -E '^FAIL|SUMMARY|^  test:' "$ART/reparent.out"
+if ! grep -q '^REPARENT_RESULT PASS$' "$ART/reparent.out"; then
+    echo "REPARENT TEST FAILED"
+    exit 1
+fi
 echo "== TLS certificate metadata test =="
 python3 "$HERE/verify_tls_cert.py" --wine "$WINE" --prefix "$WINEPREFIX" \
     --log "$ART/tls.log"

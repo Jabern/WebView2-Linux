@@ -1541,6 +1541,58 @@ static void test_resource_network(View& v)
 
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// A WebView moved to another parent window, and its window docked into another and floated
+// again, keeps its browser window. With WV2_REPARENT_FILE set, each step is written there
+// and held for verify_reparent.py, which checks the X windows.
+
+static void test_reparent(View& v)
+{
+    wprintf(L"== reparent ==\n");
+    WCHAR file[MAX_PATH] = L"";
+    bool probe = GetEnvironmentVariableW(L"WV2_REPARENT_FILE", file, MAX_PATH) > 0;
+    check(navigate_to_string(v, L"<html><body style='background:#00ff00'>reparent</body></html>"),
+          L"reparent: page loads");
+    HWND child = GetWindow(v.hwnd, GW_CHILD);
+    HWND a = v.hwnd, b = make_window(L"reparent B");
+    auto xid = [](HWND h) { return (unsigned long long)(UINT_PTR)GetPropW(h, L"__wine_x11_whole_window"); };
+    unsigned long long child_xid = xid(child);
+    check(child_xid != 0, L"reparent: the WebView has an X window");
+    auto step = [&](const char* name, HWND expected_parent) {
+        pump_ms(1000);
+        std::wstring r = exec(v, L"document.body.textContent", 5000);
+        check(r == L"\"reparent\"", (std::wstring(L"reparent: the page still runs after ") +
+              std::wstring(name, name + strlen(name))).c_str(), r);
+        check(GetParent(child) == expected_parent && xid(child) == child_xid,
+              (std::wstring(L"reparent: the WebView keeps its X window after ") +
+              std::wstring(name, name + strlen(name))).c_str(), L"xid " + std::to_wstring(xid(child)));
+        if (!probe) return;
+        FILE* f = _wfopen(file, L"a");
+        if (!f) return;
+        fprintf(f, "%s A=%llx B=%llx child=%llx top=%llx\n", name, xid(a), xid(b), xid(child),
+                xid(GetAncestor(child, GA_ROOT)));
+        fclose(f);
+        pump_ms(2500);   // verify_reparent.py looks now
+    };
+    step("start", a);
+    v.controller->put_ParentWindow(b);
+    step("put_ParentWindow_B", b);
+    v.controller->put_ParentWindow(a);
+    step("put_ParentWindow_A", a);
+    // docking: the window that holds the WebView becomes a child of another
+    SetWindowLongW(a, GWL_STYLE, (GetWindowLongW(a, GWL_STYLE) & ~WS_OVERLAPPEDWINDOW) | WS_CHILD);
+    SetParent(a, b);
+    SetWindowPos(a, nullptr, 0, 0, 600, 400, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    step("dock", a);
+    // floating again
+    SetParent(a, nullptr);
+    SetWindowLongW(a, GWL_STYLE, (GetWindowLongW(a, GWL_STYLE) & ~WS_CHILD) | WS_OVERLAPPEDWINDOW);
+    SetWindowPos(a, nullptr, 60, 60, 800, 600, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    step("float", a);
+    if (probe) { FILE* f = _wfopen(file, L"a"); if (f) { fprintf(f, "done\n"); fclose(f); } }
+    DestroyWindow(b);
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1582,6 +1634,7 @@ int wmain(int argc, wchar_t** argv)
         {L"settings_defaults", test_settings_defaults},
         {L"close_while_waited_on", test_close_while_waited_on},
         {L"release_without_close", test_release_without_close},
+        {L"reparent", test_reparent},
         {L"host_crash", test_host_crash},
     };
     for (auto& t : tests) {
