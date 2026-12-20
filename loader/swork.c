@@ -156,7 +156,7 @@ static HRESULT STDMETHODCALLTYPE service_worker_PostWebMessageAsJson( ICoreWebVi
     struct service_worker *worker = impl_from_ICoreWebView2ServiceWorker( iface );
     struct msg_writer w;
 
-    if (!json) return E_INVALIDARG;
+    if (!json_valid_w( json )) return E_INVALIDARG;
     if (!worker->host) return S_OK;   /* discarded, as for a worker that is gone */
     msg_start( &w, WV2_WORKER_POST, worker->view, 0 );
     msg_add_int( &w, worker->id );

@@ -16,6 +16,7 @@ SOURCES = \
 	swork.c \
 	frame.c \
 	hostobj.c \
+	json.c \
 	ipc.c \
 	main.c \
 	objects.c \

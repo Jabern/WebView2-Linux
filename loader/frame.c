@@ -309,7 +309,7 @@ static HRESULT STDMETHODCALLTYPE frame_obj_ExecuteScript( ICoreWebView2Frame8 *i
 static HRESULT STDMETHODCALLTYPE frame_obj_PostWebMessageAsJson( ICoreWebView2Frame8 *iface, LPCWSTR json )
 {
     struct frame_obj *frame = impl_from_ICoreWebView2Frame8( iface );
-    if (!json) return E_INVALIDARG;
+    if (!json_valid_w( json )) return E_INVALIDARG;
     if (frame->destroyed || !frame->webview) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
     return webview_frame_post_message( frame->webview, frame->id, json );
 }

@@ -2010,7 +2010,7 @@ static HRESULT STDMETHODCALLTYPE webview_Reload( ICoreWebView2_29 *iface )
 static HRESULT STDMETHODCALLTYPE webview_PostWebMessageAsJson( ICoreWebView2_29 *iface, LPCWSTR json )
 {
     struct webview *webview = impl_from_ICoreWebView2_19( iface );
-    if (!json) return E_INVALIDARG;
+    if (!json_valid_w( json )) return E_INVALIDARG;   /* the page runs it */
     return send_frame_message( webview, WV2_POST_MESSAGE, 0, json );
 }
 
@@ -2022,7 +2022,7 @@ static HRESULT STDMETHODCALLTYPE webview_PostWebMessageAsJsonWithAdditionalObjec
     HRESULT hr;
 
     TRACE( "iface %p, json %s, objects %p\n", iface, debugstr_w( json ), objects );
-    if (!json) return E_INVALIDARG;
+    if (!json_valid_w( json )) return E_INVALIDARG;
     if (webview->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
     if (!settings_web_messages( webview->settings )) return E_ACCESSDENIED;
     msg_start( &w, WV2_POST_MESSAGE_OBJECTS, webview->view, 0 );

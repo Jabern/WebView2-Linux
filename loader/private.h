@@ -95,6 +95,8 @@ const WCHAR *host_browser_version( struct host *host );
 /* A message-only window calling callback( context, msg ) for each WM_WV2_MESSAGE. */
 HWND message_window_create( void (*callback)( void *, struct msg * ), void *context );
 void message_window_destroy( HWND hwnd, struct host *host );
+BOOL json_valid_w( const WCHAR *text );
+BOOL json_valid( const char *utf8 );
 void host_reply_default( struct host *host, const struct msg *msg );
 /* posted by the loader to a controller's message window once it is closed */
 #define WV2_LOADER_CLOSED 0x7ffe

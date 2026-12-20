@@ -90,7 +90,7 @@ static HRESULT STDMETHODCALLTYPE worker_PostWebMessageAsJson( ICoreWebView2Dedic
     struct worker *worker = impl_from_ICoreWebView2DedicatedWorker( iface );
     struct msg_writer w;
 
-    if (!json) return E_INVALIDARG;
+    if (!json_valid_w( json )) return E_INVALIDARG;
     /* a message to a worker that is gone, or with web messages off, is discarded */
     if (!worker->host || !settings_web_messages( worker->settings )) return S_OK;
     msg_start( &w, WV2_WORKER_POST, worker->view, 0 );

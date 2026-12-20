@@ -654,6 +654,43 @@ static void test_json(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// JSON from the application is checked before the page runs it; host object arguments from
+// the page are limited in depth and number
+
+static void test_json_limits(View& v)
+{
+    wprintf(L"== JSON limits ==\n");
+    check(navigate_to_string(v, L"<html><body>json limits</body></html>"), L"JSON limits: page loads");
+    const wchar_t* bad[] = {L"{bad", L"1); document.title = 'ran'; (1", L"[1,]", L"'single'", L"", L"{\"a\":1} x"};
+    for (auto json : bad)
+        check(v.webview->PostWebMessageAsJson(json) == E_INVALIDARG,
+              (std::wstring(L"PostWebMessageAsJson refuses ") + json).c_str());
+    check(exec(v, L"document.title") != L"\"ran\"", L"PostWebMessageAsJson: refused JSON does not run");
+    check(SUCCEEDED(v.webview->PostWebMessageAsJson(L" [1, {\"a\": \"\\u00e9\", \"b\": -1.5e3}, null, true] ")),
+          L"PostWebMessageAsJson takes valid JSON");
+
+    HostObject* obj = new HostObject();
+    VARIANT var; VariantInit(&var); V_VT(&var) = VT_DISPATCH; V_DISPATCH(&var) = obj;
+    v.webview->AddHostObjectToScript(L"limits", &var);
+    check(navigate_to_string(v, L"<html><body>host object limits</body></html>"), L"JSON limits: host object page loads");
+    auto call = [&](const std::wstring& args) {
+        return exec_async(v, L"chrome.webview.hostObjects.limits.Answer(" + args + L").then("
+                             L"(x) => window.__r = 'answered ' + x, (e) => window.__r = 'rejected');");
+    };
+    std::wstring r = call(L"JSON.parse('['.repeat(50) + ']'.repeat(50))");
+    check(r == L"\"answered 42\"", L"host objects: an argument nested 50 deep is passed", r);
+    int calls = obj->calls;
+    r = call(L"JSON.parse('['.repeat(150) + ']'.repeat(150))");
+    check(r == L"\"rejected\"" && obj->calls == calls, L"host objects: an argument nested 150 deep is refused", r);
+    r = call(L"...Array(17).fill(1)");
+    check(r == L"\"rejected\"" && obj->calls == calls, L"host objects: more than 16 arguments are refused", r);
+    r = call(L"...Array(16).fill(1)");
+    check(r == L"\"answered 42\"", L"host objects: 16 arguments are passed", r);
+    v.webview->RemoveHostObjectFromScript(L"limits");
+    obj->Release();
+}
+
+// ---------------------------------------------------------------------------
 // B7: ScriptDialogOpening replaces the default dialogs only when they are turned off
 
 static void test_script_dialogs(View& v)
@@ -1455,6 +1492,7 @@ int wmain(int argc, wchar_t** argv)
         {L"message_source", test_message_source},
         {L"host_objects", test_host_objects},
         {L"json", test_json},
+        {L"json_limits", test_json_limits},
         {L"script_dialogs", test_script_dialogs},
         {L"close", test_close},
         {L"print", test_print},

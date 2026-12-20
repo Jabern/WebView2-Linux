@@ -231,9 +231,13 @@ static const IDispatchVtbl js_object_vtbl =
     js_object_Invoke,
 };
 
-static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview );
+/* how deep arrays and objects from a page may nest: deeper ones are refused, not parsed on
+ * the application's stack */
+#define MAX_JSON_DEPTH 100
 
-static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct webview *webview )
+static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT depth );
+
+static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT depth )
 {
     const char *q, *e;
     SAFEARRAY *array;
@@ -250,7 +254,7 @@ static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct w
     {
         VARIANT item;
         e = skip_value( q );
-        if (FAILED(hr = parse_value( q, e, &item, webview ))) break;
+        if (FAILED(hr = parse_value( q, e, &item, webview, depth + 1 ))) break;
         hr = SafeArrayPutElement( array, &i, &item );
         VariantClear( &item );
         if (FAILED(hr)) break;
@@ -267,7 +271,7 @@ static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct w
     return S_OK;
 }
 
-static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct webview *webview )
+static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT depth )
 {
     struct js_object *object;
     const char *q, *e;
@@ -300,7 +304,7 @@ static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct 
         if (*q != ':') { SysFreeString( object->names[object->count] ); break; }
         q = skip_space( q + 1 );
         e = skip_value( q );
-        if (FAILED(hr = parse_value( q, e, &object->values[object->count], webview )))
+        if (FAILED(hr = parse_value( q, e, &object->values[object->count], webview, depth + 1 )))
         {
             SysFreeString( object->names[object->count] );
             break;
@@ -319,9 +323,10 @@ static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct 
     return S_OK;
 }
 
-static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview )
+static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT depth )
 {
     VariantInit( v );
+    if (depth > MAX_JSON_DEPTH) return E_INVALIDARG;
     p = skip_space( p );
     if (*p == '"')
     {
@@ -351,7 +356,7 @@ static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct w
         }
         return S_OK;
     }
-    if (*p == '[') return parse_array( p, end, v, webview );
+    if (*p == '[') return parse_array( p, end, v, webview, depth );
     if (*p == '{')
     {
         static const char marker[] = "{\"__wv2_host_object__\":";
@@ -371,7 +376,7 @@ static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct w
                 return S_OK;
             }
         }
-        return parse_object( p, end, v, webview );
+        return parse_object( p, end, v, webview, depth );
     }
     return S_OK;
 }
@@ -521,7 +526,10 @@ static void put_variant( struct buffer *b, VARIANT *v, struct webview *webview )
         {
             /* a page object coming back: the page gets the object it sent */
             const char *json = unsafe_js_object( (IUnknown *)dispatch )->json;
-            put( b, json, strlen( json ) );
+            /* the page runs it: what a page sent may not be JSON (synchronous calls pass it
+               on unchecked) */
+            if (json_valid( json )) put( b, json, strlen( json ) );
+            else put( b, "null", 4 );
         }
         else if (dispatch && webview &&
             SUCCEEDED(webview_register_host_object( webview, dispatch, &name )) && name)
@@ -629,10 +637,21 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
     while (*p && *p != ']' && count < ARRAY_SIZE(args))
     {
         end = skip_value( p );
-        if (FAILED(hr = parse_value( p, end, &args[count], webview ))) break;
+        if (FAILED(hr = parse_value( p, end, &args[count], webview, 0 ))) break;
         count++;
         p = skip_space( end );
         if (*p == ',') p = skip_space( p + 1 );
+    }
+    if (SUCCEEDED(hr) && *p && *p != ']')
+    {
+        hr = DISP_E_BADPARAMCOUNT;   /* more arguments than we pass */
+        *error = strdup( "too many arguments" );
+    }
+    else if (FAILED(hr)) *error = strdup( "an argument is not valid (nested too deeply?)" );
+    if (FAILED(hr))
+    {
+        for (i = 0; i < count; i++) VariantClear( &args[i] );
+        return hr;
     }
     for (i = 0; i < count / 2; i++)
     {
