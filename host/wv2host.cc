@@ -635,6 +635,14 @@ struct View {
   std::map<uint32_t, std::string> frame_names;
   std::map<uint32_t, CefRefPtr<CefFrame>> frame_refs;
   std::map<uint32_t, std::string> frame_identifiers;
+  // the page's script contexts, from Runtime.executionContextCreated: what a binding call
+  // comes from is taken from these, never from what the page says
+  struct ScriptContext { std::string frame_ident, name; bool is_default = false; };
+  std::map<int, ScriptContext> contexts;
+  // DevTools frame id -> our frame id, learned by a token the host sends to the frame
+  std::map<std::string, uint32_t> devtools_frames;
+  std::map<std::string, uint32_t> hello_tokens;            // token -> our frame id
+  std::deque<std::pair<std::string, int>> unplaced_calls;  // payload, context, until their frame is known
   std::set<uint32_t> frame_load_failed;
   std::set<uint32_t> frame_dom_sent;
   struct ExtensionState {
@@ -1139,12 +1147,8 @@ static std::string extension_runtime_js() {
     } catch (e) {}
     return 0;
   }
-  function relayHostCall(fn, args) {
-    if (isolatedMode) return;
-    try {
-      document.dispatchEvent(new CustomEvent('wv2-ext-host-call', {detail: JSON.stringify({fn: fn, args: args || []})}));
-    } catch (e) {}
-  }
+  // the host calls each world itself; nothing is passed between worlds through the page
+  function relayHostCall(fn, args) {}
   window.__wv2_ext_set_isolated = function() { isolatedMode = true; };
   function webRequestUrlMatches(pattern, url) {
     pattern = String(pattern || '');
@@ -2284,13 +2288,12 @@ static std::string bootstrap_script(const View* view) {
   const binding = window.__wv2_binding;
   if (!binding) return;
   delete window.__wv2_binding;
+  // the host's token for this frame, sent back from this frame's own script context
+  Object.defineProperty(window, '__wv2_hello', {value: (n) => {
+    try { binding(JSON.stringify({t: 'hello', n: String(n)})); } catch (_) {}
+  }});
   )JS" + extension_runtime_js() + R"JS(
   window.__wv2_ext_install((payload) => binding(JSON.stringify(payload)));
-  try {
-    document.addEventListener('wv2-ext-send', function(ev) {
-      try { binding(typeof ev.detail === 'string' ? ev.detail : JSON.stringify(ev.detail)); } catch (_) {}
-    });
-  } catch (_) {}
   )JS" + extension_fetch_rewrite_js() + R"JS(
   )JS" + R"JS(
   const names = new Set()JS" + names + R"JS();
@@ -3295,6 +3298,27 @@ static CefRefPtr<CefFrame> view_frame(View* v, uint32_t frame_id) {
   return nullptr;
 }
 
+static std::string random_token();
+
+// Sends each frame a token, which it returns from its own
+// script context: that context's frame is then known to be this frame. Sent when a context
+// of a frame not yet known appears.
+static void send_frame_hellos(uint32_t view_id) {
+  auto it = views.find(view_id);
+  if (it == views.end() || !it->second || !it->second->browser) return;
+  View* v = it->second;
+  std::vector<std::pair<uint32_t, CefRefPtr<CefFrame>>> frames;
+  frames.emplace_back(0, v->browser->GetMainFrame());
+  for (const auto& kv : v->frame_refs) frames.emplace_back(kv.first, kv.second);
+  if (v->hello_tokens.size() > 256) v->hello_tokens.clear();
+  for (auto& f : frames) {
+    if (!f.second || !f.second->IsValid()) continue;
+    std::string token = random_token();
+    v->hello_tokens[token] = f.first;
+    f.second->ExecuteJavaScript("window.__wv2_hello && window.__wv2_hello('" + token + "')", "", 0);
+  }
+}
+
 static void run_in_frame(View* v, uint32_t frame_id, const std::string& js) {
   CefRefPtr<CefFrame> frame = view_frame(v, frame_id);
   if (frame) frame->ExecuteJavaScript(js, "", 0);
@@ -3303,6 +3327,38 @@ static void run_in_frame(View* v, uint32_t frame_id, const std::string& js) {
 static void run_in_frame_by_view(uint32_t view_id, uint32_t frame_id, std::string js) {
   auto it = views.find(view_id);
   if (it != views.end()) run_in_frame(it->second, frame_id, js);
+}
+
+// Runs an extension's script in a frame: in the extension's content-script world there, and in
+// the main world only when the frame is one of the extension's own pages. An empty ext_id
+// means every extension's world.
+static void extension_run_in_frame(View* v, uint32_t frame_id, const std::string& ext_id, const std::string& js) {
+  CefRefPtr<CefFrame> frame = view_frame(v, frame_id);
+  if (!frame) return;
+  std::string url = frame->GetURL().ToString();
+  for (const char* scheme : {"wv2-extension://", "chrome-extension://"}) {
+    size_t n = strlen(scheme);
+    if (url.compare(0, n, scheme) != 0) continue;
+    std::string page_ext = url.substr(n, url.find('/', n) - n);
+    if (ext_id.empty() || page_ext == ext_id) frame->ExecuteJavaScript(js, "", 0);
+  }
+  std::set<std::string> idents;  // the frame's DevTools ids
+  for (const auto& kv : v->devtools_frames)
+    if (kv.second == frame_id) idents.insert(kv.first);
+  for (const auto& kv : v->contexts) {
+    const View::ScriptContext& c = kv.second;
+    if (c.is_default || !idents.count(c.frame_ident) || c.name.rfind("wv2-ext-", 0) != 0) continue;
+    if (!ext_id.empty() && c.name != "wv2-ext-" + ext_id) continue;
+    CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+    p->SetString("expression", js);
+    p->SetInt("contextId", kv.first);
+    devtools_call(v, "Runtime.evaluate", p, nullptr);
+  }
+}
+
+static std::string extension_id_of_key(const std::string& key) {
+  auto it = extension_runtimes.find(key);
+  return it != extension_runtimes.end() ? it->second->id : std::string();
 }
 
 static void extension_set_context_frame_id_ui(uint32_t view_id, int context_id, uint32_t frame_id) {
@@ -3319,9 +3375,23 @@ static CefRefPtr<CefCookieManager> view_cookie_manager(View* v) {
   return CefCookieManager::GetGlobalManager(nullptr);
 }
 
-static std::atomic<uint64_t> next_frame_eval_token{1};
-static std::map<std::string, std::pair<uint32_t, uint32_t>> pending_frame_results;
-struct ExtEvalTarget { bool background = false; std::string runtime_key; uint32_t view = 0, frame = 0, req = 0; };
+// a token a page cannot guess
+static std::string random_token() {
+  unsigned char b[16] = {};
+  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    if (read(fd, b, sizeof(b)) != (ssize_t)sizeof(b)) memset(b, 0, sizeof(b));
+    close(fd);
+  }
+  static const char hex[] = "0123456789abcdef";
+  std::string t;
+  for (unsigned char c : b) { t += hex[c >> 4]; t += hex[c & 15]; }
+  return t;
+}
+struct FrameResultTarget { uint32_t view = 0, req = 0, frame = 0; };
+static std::map<std::string, FrameResultTarget> pending_frame_results;
+struct ExtEvalTarget { bool background = false; std::string runtime_key; uint32_t view = 0, frame = 0, req = 0;
+                       uint32_t eval_view = 0, eval_frame = 0; };
 static std::map<std::string, ExtEvalTarget> pending_ext_frame_evals;
 
 static void mark_frame(View* v, uint32_t frame_id, CefRefPtr<CefFrame> frame) {
@@ -3341,8 +3411,8 @@ static void execute_frame_script(View* v, uint32_t frame_id, uint32_t req, const
     send_msg(make_msg(WV2_SCRIPT_RESULT, v->id, req, {"0", "frame was destroyed"}));
     return;
   }
-  std::string token = std::to_string(next_frame_eval_token.fetch_add(1));
-  pending_frame_results[token] = {v->id, req};
+  std::string token = random_token();
+  pending_frame_results[token] = {v->id, req, frame_id};
   std::string js = "window.__wv2 && window.__wv2.evalFrame(" + json_quote(token) + "," + json_quote(script) + ")";
   frame->ExecuteJavaScript(js, "", 0);
 }
@@ -3547,17 +3617,16 @@ static void register_hidden_extension_relay(View* v) {
   if (!v || !v->hidden_extension_tab) return;
   CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
   std::string source =
-    "(function(){\n" + extension_runtime_js() + "\n"
+    "(function(){\n"
+    "var binding = window.__wv2_binding;\n"
+    "if (!binding) return;\n"
+    "delete window.__wv2_binding;\n"
+    "Object.defineProperty(window, '__wv2_hello', {value: function(n) {\n"
+    "  try { binding(JSON.stringify({t: 'hello', n: String(n)})); } catch (e) {}\n"
+    "}});\n" + extension_runtime_js() + "\n"
     "window.__wv2_ext_install(function(payload){\n"
     "  var s; try { s = JSON.stringify(payload); } catch (e) { return; }\n"
-    "  if (window.__wv2_binding) { try { window.__wv2_binding(s); return; } catch (e) {} }\n"
-    "  try { document.dispatchEvent(new CustomEvent('wv2-ext-send', {detail: s})); } catch (e) {}\n"
-    "});\n"
-    "document.addEventListener('wv2-ext-send', function(ev) {\n"
-    "  try { if (window.__wv2_binding) {\n"
-    "    var s = typeof ev.detail === 'string' ? ev.detail : JSON.stringify(ev.detail);\n"
-    "    window.__wv2_binding(s);\n"
-    "  } } catch (e) {}\n"
+    "  try { binding(s); } catch (e) {}\n"
     "});\n"
     "})();";
   p->SetString("source", source);
@@ -3573,6 +3642,11 @@ static void register_extension_script(View* v, const std::string& ext_id, const 
   CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
   p->SetString("source", wrapper);
   p->SetString("worldName", "wv2-ext-" + ext_id);
+  // the extension's world gets a binding of its own, so its calls come from that world
+  CefRefPtr<CefDictionaryValue> b = CefDictionaryValue::Create();
+  b->SetString("name", "__wv2_binding");
+  b->SetString("executionContextName", "wv2-ext-" + ext_id);
+  devtools_call(v, "Runtime.addBinding", b, nullptr);
   int id = 0;
   devtools_call(v, "Page.addScriptToEvaluateOnNewDocument", p, &id);
   if (id) {
@@ -4906,7 +4980,10 @@ static void extension_eval_background(const std::string& key, const std::string&
 static void extension_eval_target(bool background, const std::string& key,
                                   uint32_t view_id, uint32_t frame_id, const std::string& js) {
   if (background) extension_eval_background(key, js);
-  else run_in_frame_by_view(view_id, frame_id, js);
+  else {
+    auto it = views.find(view_id);
+    if (it != views.end()) extension_run_in_frame(it->second, frame_id, extension_id_of_key(key), js);
+  }
 }
 
 static void extension_prepare_background(ExtensionRuntime* rt) {
@@ -5249,7 +5326,10 @@ static void extension_dispatch_to_targets(const std::shared_ptr<ExtPendingRespon
     std::string js = "window.__wv2_ext_dispatch && window.__wv2_ext_dispatch(" +
                      json_quote(ext_id) + "," + json_quote(dispatch_id) + "," +
                      json_quote(msg_json) + "," + json_quote(sender_json) + ");";
-    run_in_frame_by_view(t.view, t.frame, js);
+    {
+      auto vit = views.find(t.view);
+      if (vit != views.end()) extension_run_in_frame(vit->second, t.frame, ext_id, js);
+    }
   }
   CefPostDelayedTask(TID_UI, base::BindOnce(&extension_message_timeout, pending), 3000);
 }
@@ -6128,7 +6208,7 @@ static bool extension_dispatch_menu_command(View* v, int command_id) {
     CefRefPtr<CefFrame> main = vv->browser->GetMainFrame();
     std::string url = main ? main->GetURL().ToString() : "";
     if (url.rfind("wv2-extension://", 0) != 0 && url.rfind("chrome-extension://", 0) != 0) continue;
-    for (const auto& fr : extension_view_frames(vv)) run_in_frame(vv, fr.first, js);
+    for (const auto& fr : extension_view_frames(vv)) extension_run_in_frame(vv, fr.first, rt->id, js);
   }
   hlog("context_menu_extension_click ext=%s item=%s url=%s", rt->id.c_str(), cmd.item_id.c_str(), cmd.page_url.c_str());
   return true;
@@ -6624,7 +6704,9 @@ static void extension_exec_script(bool from_background, const std::string& runti
   } else {
     CefRefPtr<CefFrame> frame = view_frame(tv, want_frame);
     if (!frame) { reject("No frame with id"); return; }
-    std::string token = std::to_string(next_frame_eval_token.fetch_add(1));
+    std::string token = random_token();
+    target.eval_view = tv->id;
+    target.eval_frame = want_frame;
     pending_ext_frame_evals[token] = target;
     std::string js = "window.__wv2 && window.__wv2.evalFrame(" + json_quote(token) + "," + json_quote(code) + ")";
     frame->ExecuteJavaScript(js, "", 0);
@@ -6772,7 +6854,7 @@ static void extension_alarm_event_ui(std::string runtime_key, std::string alarm_
     CefRefPtr<CefFrame> main = vit->second->browser->GetMainFrame();
     std::string url = main ? main->GetURL().ToString() : "";
     if (url.rfind("wv2-extension://", 0) != 0 && url.rfind("chrome-extension://", 0) != 0) continue;
-    for (const auto& fr : extension_view_frames(vit->second)) run_in_frame(vit->second, fr.first, js);
+    for (const auto& fr : extension_view_frames(vit->second)) extension_run_in_frame(vit->second, fr.first, rt->id, js);
   }
 }
 
@@ -6973,7 +7055,7 @@ static void extension_notification_broadcast_js(ExtensionRuntime* rt, const std:
     CefRefPtr<CefFrame> main = vv->browser->GetMainFrame();
     std::string url = main ? main->GetURL().ToString() : "";
     if (url.rfind("wv2-extension://", 0) != 0 && url.rfind("chrome-extension://", 0) != 0) continue;
-    for (const auto& fr : extension_view_frames(vv)) run_in_frame(vv, fr.first, js);
+    for (const auto& fr : extension_view_frames(vv)) extension_run_in_frame(vv, fr.first, rt->id, js);
   }
 }
 
@@ -7661,7 +7743,7 @@ static void extension_permissions_broadcast(ExtensionRuntime* rt) {
   for (uint32_t vid : rt->enabled_views) {
     auto vit = views.find(vid);
     if (vit == views.end() || !vit->second) continue;
-    for (const auto& fr : extension_view_frames(vit->second)) run_in_frame(vit->second, fr.first, js);
+    for (const auto& fr : extension_view_frames(vit->second)) extension_run_in_frame(vit->second, fr.first, rt->id, js);
   }
 }
 
@@ -8094,7 +8176,7 @@ static void extension_storage_broadcast(ExtensionRuntime* rt, const std::string&
   for (uint32_t vid : rt->enabled_views) {
     auto vit = views.find(vid);
     if (vit == views.end() || !vit->second) continue;
-    for (const auto& fr : extension_view_frames(vit->second)) run_in_frame(vit->second, fr.first, js);
+    for (const auto& fr : extension_view_frames(vit->second)) extension_run_in_frame(vit->second, fr.first, rt->id, js);
   }
 }
 
@@ -8379,20 +8461,10 @@ static void apply_extension_scripts(View* v, const std::string& ext_id) {
     "  if (window.__wv2_ext_set_isolated) window.__wv2_ext_set_isolated();\n"
     "  window.__wv2_ext_install(function(payload) {\n"
     "    var s; try { s = JSON.stringify(payload); } catch (e) { return; }\n"
-    "    if (window.__wv2_binding) { try { window.__wv2_binding(s); return; } catch (e) {} }\n"
-    "    try { document.dispatchEvent(new CustomEvent('wv2-ext-send', {detail: s})); } catch (e) {}\n"
+    "    if (window.__wv2_binding) { try { window.__wv2_binding(s); } catch (e) {} }\n"
     "  });\n"
     "}\n"
-    "if (!window.__wv2_isolated_listener) {\n"
-    "  window.__wv2_isolated_listener = true;\n"
-    "  document.addEventListener('wv2-ext-host-call', function(ev) {\n"
-    "    try {\n"
-    "      var m = JSON.parse(ev.detail);\n"
-    "      var fn = window['__wv2_ext_' + m.fn];\n"
-    "      if (typeof fn === 'function') fn.apply(window, m.args || []);\n"
-    "    } catch (e) {}\n"
-    "  });\n"
-    "}\n" + extension_fetch_rewrite_js() +
+ + extension_fetch_rewrite_js() +
     "})();\n";
   for (size_t i = 0; i < scripts->GetSize(); i++) {
     CefRefPtr<CefDictionaryValue> cs = scripts->GetDictionary(i);
@@ -9211,7 +9283,7 @@ static void extension_webrequest_event_ui(uint32_t view_id, std::string event_na
       CefRefPtr<CefFrame> main = vv->browser->GetMainFrame();
       std::string url = main ? main->GetURL().ToString() : "";
       if (url.rfind("wv2-extension://", 0) != 0 && url.rfind("chrome-extension://", 0) != 0) continue;
-      for (const auto& fr : extension_view_frames(vv)) run_in_frame(vv, fr.first, js);
+      for (const auto& fr : extension_view_frames(vv)) extension_run_in_frame(vv, fr.first, rt->id, js);
     }
   }
 }
@@ -12737,6 +12809,14 @@ class Client : public CefClient,
           CefRefPtr<CefDictionaryValue> aux = context->GetDictionary("auxData");
           std::string frame_ident = aux ? aux->GetString("frameId").ToString() : "";
           if (v && !frame_ident.empty()) {
+            View::ScriptContext& sc = v->contexts[context_id];
+            sc.frame_ident = frame_ident;
+            sc.name = name;
+            sc.is_default = aux->GetBool("isDefault");
+          }
+          if (v && aux && aux->GetBool("isDefault") && !v->devtools_frames.count(frame_ident))
+            CefPostTask(TID_UI, base::BindOnce(&send_frame_hellos, view_));
+          if (v && !frame_ident.empty()) {
             for (const auto& kv : v->frame_identifiers)
               if (kv.second == frame_ident) { frame_id = kv.first; break; }
             if (!frame_id) {
@@ -12748,6 +12828,13 @@ class Client : public CefClient,
             CefPostTask(TID_UI, base::BindOnce(&extension_set_context_frame_id_ui, view_, context_id, frame_id));
         }
       }
+    } else if (m == "Runtime.executionContextDestroyed") {
+      CefRefPtr<CefValue> parsed = CefParseJSON(params_text, JSON_PARSER_RFC);
+      View* v = view();
+      if (v && parsed && parsed->GetType() == VTYPE_DICTIONARY)
+        v->contexts.erase(parsed->GetDictionary()->GetInt("executionContextId"));
+    } else if (m == "Runtime.executionContextsCleared") {
+      if (View* v = view()) v->contexts.clear();
     } else if (m == "Runtime.bindingCalled") {
       CefRefPtr<CefValue> parsed = CefParseJSON(std::string(static_cast<const char*>(params), size), JSON_PARSER_RFC);
       if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) return;
@@ -12802,15 +12889,80 @@ class Client : public CefClient,
     send_msg(make_msg(WV2_SCRIPT_RESULT, view_, req, {"1", json}));
   }
 
+  // The frame and the extension a binding call comes from, from Chromium's record of the
+  // script context that made it: the page can write anything in the payload itself.
+  // An extension's content scripts run in a world of their own, "wv2-ext-<id>"; its pages
+  // run in the main world of a frame at its own address.
+  bool binding_source(View* v, int context_id, uint32_t* frame_id, std::string* ext_id, bool* main_world) {
+    if (!v) return false;
+    auto cit = v->contexts.find(context_id);
+    if (cit == v->contexts.end()) return false;
+    const View::ScriptContext& c = cit->second;
+    auto fit = v->devtools_frames.find(c.frame_ident);
+    if (fit == v->devtools_frames.end()) return false;
+    *frame_id = fit->second;
+    CefRefPtr<CefFrame> frame = view_frame(v, fit->second);
+    *main_world = c.is_default;
+    ext_id->clear();
+    if (c.name.rfind("wv2-ext-", 0) == 0 && !c.is_default) {
+      *ext_id = c.name.substr(8);
+    } else if (c.is_default && frame) {
+      std::string url = frame->GetURL().ToString();
+      for (const char* scheme : {"wv2-extension://", "chrome-extension://"}) {
+        size_t n = strlen(scheme);
+        if (url.compare(0, n, scheme) == 0) *ext_id = url.substr(n, url.find('/', n) - n);
+      }
+    }
+    return true;
+  }
+
   void binding_called(const std::string& payload, int context_id) {
-    (void)context_id;
     CefRefPtr<CefValue> parsed = CefParseJSON(payload, JSON_PARSER_RFC);
     if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) return;
     CefRefPtr<CefDictionaryValue> d = parsed->GetDictionary();
     std::string t = d->GetString("t").ToString();
     View* v = view();
+    if (!v) return;
+    if (t == "hello") {
+      auto hit = v->hello_tokens.find(d->GetString("n").ToString());
+      auto cit = v->contexts.find(context_id);
+      if (hit == v->hello_tokens.end() || cit == v->contexts.end() || !cit->second.is_default) return;
+      std::string ident = cit->second.frame_ident;
+      v->devtools_frames[ident] = hit->second;
+      v->hello_tokens.erase(hit);
+      // calls that came before their frame was known
+      std::deque<std::pair<std::string, int>> calls;
+      calls.swap(v->unplaced_calls);
+      for (auto& call : calls) {
+        auto cc = v->contexts.find(call.second);
+        if (cc != v->contexts.end() && cc->second.frame_ident == ident) binding_called(call.first, call.second);
+        else v->unplaced_calls.push_back(call);
+      }
+      return;
+    }
+    uint32_t frame_id = 0;
+    std::string source_ext;
+    bool main_world = false;
+    if (!binding_source(v, context_id, &frame_id, &source_ext, &main_world)) {
+      if (v->contexts.count(context_id) && v->unplaced_calls.size() < 256) {
+        v->unplaced_calls.emplace_back(payload, context_id);
+      } else {
+        hlog("binding_unknown_context view=%u context=%d t=%s", view_, context_id, t.c_str());
+      }
+      return;
+    }
+    if (t.rfind("ext_", 0) == 0) {
+      // only an extension's own scripts speak for it
+      if (source_ext.empty() || (d->HasKey("ext") && d->GetString("ext").ToString() != source_ext)) {
+        hlog("binding_refused view=%u frame=%u t=%s", view_, frame_id, t.c_str());
+        return;
+      }
+      d->SetString("ext", source_ext);
+    } else if (!main_world) {
+      return;  // the page's own messages come from its main world
+    }
     if (t == "ext_send") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_send_from_view(v, fid, d);
       return;
     }
@@ -12819,87 +12971,87 @@ class Client : public CefClient,
       return;
     }
     if (t == "ext_storage") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_storage_request(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_tabs_query") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_tabs_query(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_tabs_send") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_tabs_send(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_connect") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_handle_connect(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_port_post") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_handle_port_post(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_port_disconnect") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_handle_port_disconnect(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_port_ready") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_handle_port_ready(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_tabs_op") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_tabs_op(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_windows_op") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_windows_op(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_runtime_op") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_runtime_op(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_exec_script") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_exec_script(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_dnr") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_dnr_op(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_alarms") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_alarms_op(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_notifications") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_notifications_op(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_context_menus") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_context_menus_op(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_permissions") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_permissions_op(false, "", view_, fid, d);
       return;
     }
     if (t == "ext_action") {
-      uint32_t fid = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
+      uint32_t fid = frame_id;
       extension_action_op(false, "", view_, fid, d);
       return;
     }
@@ -12912,6 +13064,7 @@ class Client : public CefClient,
       auto eit = pending_ext_frame_evals.find(token);
       if (eit != pending_ext_frame_evals.end()) {
         ExtEvalTarget target = eit->second;
+        if (target.eval_view != view_ || target.eval_frame != frame_id) return;
         pending_ext_frame_evals.erase(eit);
         if (d->GetInt("ok") != 0) {
           std::string value_json = "undefined";
@@ -12930,7 +13083,8 @@ class Client : public CefClient,
       }
       auto pit = pending_frame_results.find(token);
       if (pit == pending_frame_results.end()) return;
-      uint32_t view_id = pit->second.first, req = pit->second.second;
+      if (pit->second.view != view_ || pit->second.frame != frame_id) return;
+      uint32_t view_id = pit->second.view, req = pit->second.req;
       pending_frame_results.erase(pit);
       if (d->GetInt("ok") != 0) {
         std::string json = "null";
@@ -12945,7 +13099,6 @@ class Client : public CefClient,
       }
       return;
     }
-    uint32_t frame_id = d->HasKey("fid") ? static_cast<uint32_t>(d->GetInt("fid")) : 0;
     if (t == "permIntent") {
       if (v) record_permission_intent(v, d->GetInt("kind"), frame_id);
       return;

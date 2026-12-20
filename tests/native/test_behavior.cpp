@@ -842,6 +842,43 @@ static void test_file_source(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// A page cannot say which frame its messages come from: the host knows it from where the
+// script runs. An iframe that claims to be the main frame still sends a frame message.
+static void test_message_source(View& v)
+{
+    wprintf(L"== message source ==\n");
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring dir = std::wstring(temp) + L"wv2_behavior_files";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring parent = dir + L"\\parent.html", child = dir + L"\\child.html";
+    write_temp_file(child, "<html><body>child<script>"
+                           "setTimeout(function() { window.__wv2_frame_id = 0;"
+                           " document.documentElement.setAttribute('data-wv2-frame-id', '0');"
+                           " chrome.webview.postMessage('forged by the iframe'); }, 300);"
+                           "</script></body></html>");
+    write_temp_file(parent, "<html><body>parent<iframe src=\"child.html\"></iframe><script>"
+                            "window.__wv2_frame_id = 12345;"
+                            "setTimeout(function() { chrome.webview.postMessage('from the page'); }, 600);"
+                            "</script></body></html>");
+    std::wstring url = L"file:///" + parent;
+    for (auto& c : url) if (c == L'\\') c = L'/';
+    size_t before = v.messages.size();
+    check(navigate(v, url), L"message source: page loads");
+    check(wait_until([&]{ return v.messages.size() > before; }, 5000), L"message source: the page's message arrives");
+    pump_ms(800);
+    bool forged = false, page = false;
+    std::wstring page_source;
+    for (size_t i = before; i < v.messages.size(); i++) {
+        if (v.messages[i].find(L"forged") != std::wstring::npos) forged = true;
+        if (v.messages[i].find(L"from the page") != std::wstring::npos) { page = true; page_source = v.message_sources[i]; }
+    }
+    check(page, L"message source: a page that sets __wv2_frame_id still sends from the main frame");
+    check(page_source.find(L"parent.html") != std::wstring::npos, L"message source: its Source is the page", page_source);
+    check(!forged, L"message source: an iframe cannot send as the main frame");
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -991,6 +1028,7 @@ int wmain(int argc, wchar_t** argv)
         {L"new_window", test_new_window},
         {L"resource_filters", test_resource_filters},
         {L"resource_network", test_resource_network},
+        {L"message_source", test_message_source},
         {L"json", test_json},
         {L"script_dialogs", test_script_dialogs},
         {L"close", test_close},
