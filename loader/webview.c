@@ -274,6 +274,13 @@ static void release_returned_objects( struct webview *webview, const WCHAR *name
     }
 }
 
+void webview_connection( struct webview *webview, struct host **host, UINT *view )
+{
+    host_add_ref( webview->host );
+    *host = webview->host;
+    *view = webview->view;
+}
+
 /* a host object by the name the page knows it by, for one passed back as an argument */
 IDispatch *webview_find_host_object( struct webview *webview, const WCHAR *name )
 {
@@ -510,7 +517,7 @@ static void host_object_called( struct webview *webview, const struct msg *msg )
     if (!settings_flag( webview->settings, SETTING_HOST_OBJECTS ))
         error = strdup( "host objects are not allowed" );
     else if (found)
-        hr = host_object_call( found, member, args, webview, &result, &error );
+        hr = host_object_call( found, member, args, webview, frame_id, &result, &error );
     else error = strdup( "no such host object" );
     if (found) IDispatch_Release( found );
 done:

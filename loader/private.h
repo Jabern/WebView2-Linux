@@ -391,7 +391,9 @@ void web_resource_response_write( ICoreWebView2WebResourceResponse *response, st
 
 /* host objects, hostobj.c */
 HRESULT host_object_call( IDispatch *object, const char *member, const char *args_json, struct webview *webview,
-                          char **result_json, char **error );
+                          UINT32 frame_id, char **result_json, char **error );
+/* the host connection and view of a WebView, with a reference on the host */
+void webview_connection( struct webview *webview, struct host **host, UINT *view );
 HRESULT webview_register_host_object( struct webview *webview, IDispatch *object, WCHAR **name );
 IDispatch *webview_find_host_object( struct webview *webview, const WCHAR *name );
 

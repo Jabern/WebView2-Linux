@@ -140,6 +140,45 @@ public:
     }
 };
 
+// A host object that keeps a callback from the page: SetCallback(f), or callback = f
+class CallbackHolder : public HostObject {
+public:
+    IDispatch* callback = nullptr;
+    ~CallbackHolder() { if (callback) callback->Release(); }
+    HRESULT STDMETHODCALLTYPE GetIDsOfNames(REFIID, LPOLESTR* names, UINT count, LCID, DISPID* ids) override {
+        if (count != 1 || !names || !names[0]) return E_INVALIDARG;
+        if (!wcscmp(names[0], L"SetCallback")) { ids[0] = 2; return S_OK; }
+        if (!wcscmp(names[0], L"callback")) { ids[0] = 3; return S_OK; }
+        return DISP_E_UNKNOWNNAME;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS* params,
+                                    VARIANT* result, EXCEPINFO*, UINT*) override {
+        if (id != 2 && id != 3) return DISP_E_MEMBERNOTFOUND;
+        if (id == 3 && !(flags & (DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF))) return DISP_E_MEMBERNOTFOUND;
+        if (!params || params->cArgs != 1) return DISP_E_BADPARAMCOUNT;
+        VARIANT* arg = &params->rgvarg[0];
+        if (V_VT(arg) != VT_DISPATCH || !V_DISPATCH(arg)) return E_INVALIDARG;   // "Value cannot be null"
+        if (callback) callback->Release();
+        callback = V_DISPATCH(arg);
+        callback->AddRef();
+        if (result) VariantInit(result);
+        return S_OK;
+    }
+    HRESULT call(const wchar_t* text, int number) {
+        if (!callback) return E_POINTER;
+        VARIANT args[2];
+        VariantInit(&args[0]); V_VT(&args[0]) = VT_I4; V_I4(&args[0]) = number;   // last first
+        VariantInit(&args[1]); V_VT(&args[1]) = VT_BSTR; V_BSTR(&args[1]) = SysAllocString(text);
+        DISPPARAMS dp = {args, nullptr, 2, 0};
+        VARIANT result; VariantInit(&result);
+        HRESULT hr = callback->Invoke(DISPID_VALUE, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp,
+                                      &result, nullptr, nullptr);
+        VariantClear(&args[1]);
+        VariantClear(&result);
+        return hr;
+    }
+};
+
 // ---------------------------------------------------------------------------
 // One WebView and its events
 
@@ -1542,6 +1581,47 @@ static void test_resource_network(View& v)
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
+// As in WebView2, a function the page passes to a host object reaches the application as an
+// object it can call
+
+static DWORD WINAPI call_callback_on_thread(void* p)
+{
+    return (DWORD)((CallbackHolder*)p)->call(L"thread", 2);
+}
+
+static void test_function_arguments(View& v)
+{
+    wprintf(L"== function arguments ==\n");
+    CallbackHolder* holder = new CallbackHolder();
+    VARIANT var; VariantInit(&var); V_VT(&var) = VT_DISPATCH; V_DISPATCH(&var) = holder;
+    v.webview->AddHostObjectToScript(L"holder", &var);
+    check(navigate_to_string(v, L"<html><body>function arguments</body></html>"), L"function arguments: page loads");
+    std::wstring r = exec_async(v, L"chrome.webview.hostObjects.holder.SetCallback((text, n) => {"
+                                   L" window.got = (window.got || '') + text + n + ';'; }).then("
+                                   L"() => window.__r = 'set', (e) => window.__r = 'rejected ' + e.message);");
+    check(r == L"\"set\"" && holder->callback, L"function arguments: a function arrives as an object", r);
+    check(SUCCEEDED(holder->call(L"ui", 1)), L"function arguments: the application calls it");
+    check(wait_until([&]{ return exec(v, L"window.got || ''") == L"\"ui1;\""; }, 5000),
+          L"function arguments: the page's function runs with the arguments", exec(v, L"window.got || ''"));
+    HANDLE thread = CreateThread(nullptr, 0, call_callback_on_thread, holder, 0, nullptr);
+    WaitForSingleObject(thread, 10000);
+    DWORD code = E_FAIL;
+    GetExitCodeThread(thread, &code);
+    CloseHandle(thread);
+    check(SUCCEEDED((HRESULT)code), L"function arguments: it can be called from another thread");
+    check(wait_until([&]{ return exec(v, L"window.got || ''") == L"\"ui1;thread2;\""; }, 5000),
+          L"function arguments: the call from another thread runs", exec(v, L"window.got || ''"));
+    r = exec_async(v, L"chrome.webview.hostObjects.holder.callback = (text, n) => { window.got = 'property ' + text + n; };"
+                      L" setTimeout(() => window.__r = 'assigned', 300);");
+    check(SUCCEEDED(holder->call(L"x", 3)) &&
+          wait_until([&]{ return exec(v, L"window.got || ''") == L"\"property x3\""; }, 5000),
+          L"function arguments: a function assigned to a property arrives too", exec(v, L"window.got || ''"));
+    v.webview->RemoveHostObjectFromScript(L"holder");
+    holder->Release();   // and with it the callback: the page lets go of the function
+    check(navigate_to_string(v, L"<html><body>after</body></html>"), L"function arguments: the page goes on");
+}
+
+// ---------------------------------------------------------------------------
 // As in WebView2, a WebView and its controller are used on their own thread
 
 struct WrongThreadCalls { View* v; HRESULT navigate, bounds, visible, script; ULONG ref; };
@@ -1668,6 +1748,7 @@ int wmain(int argc, wchar_t** argv)
         {L"settings_defaults", test_settings_defaults},
         {L"close_while_waited_on", test_close_while_waited_on},
         {L"release_without_close", test_release_without_close},
+        {L"function_arguments", test_function_arguments},
         {L"wrong_thread", test_wrong_thread},
         {L"reparent", test_reparent},
         {L"host_crash", test_host_crash},

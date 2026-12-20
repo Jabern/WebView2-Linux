@@ -235,9 +235,13 @@ static const IDispatchVtbl js_object_vtbl =
  * the application's stack */
 #define MAX_JSON_DEPTH 100
 
-static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT depth );
+static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT32 frame_id, UINT depth );
+struct buffer;
+static void put_variant( struct buffer *b, VARIANT *v, struct webview *webview );
+static IDispatch *js_function_create( struct webview *webview, UINT32 frame_id, UINT id );
+static const char function_marker[] = "{\"__wv2_js_function__\":";
 
-static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT depth )
+static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT32 frame_id, UINT depth )
 {
     const char *q, *e;
     SAFEARRAY *array;
@@ -254,7 +258,7 @@ static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct w
     {
         VARIANT item;
         e = skip_value( q );
-        if (FAILED(hr = parse_value( q, e, &item, webview, depth + 1 ))) break;
+        if (FAILED(hr = parse_value( q, e, &item, webview, frame_id, depth + 1 ))) break;
         hr = SafeArrayPutElement( array, &i, &item );
         VariantClear( &item );
         if (FAILED(hr)) break;
@@ -271,7 +275,7 @@ static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct w
     return S_OK;
 }
 
-static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT depth )
+static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT32 frame_id, UINT depth )
 {
     struct js_object *object;
     const char *q, *e;
@@ -304,7 +308,7 @@ static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct 
         if (*q != ':') { SysFreeString( object->names[object->count] ); break; }
         q = skip_space( q + 1 );
         e = skip_value( q );
-        if (FAILED(hr = parse_value( q, e, &object->values[object->count], webview, depth + 1 )))
+        if (FAILED(hr = parse_value( q, e, &object->values[object->count], webview, frame_id, depth + 1 )))
         {
             SysFreeString( object->names[object->count] );
             break;
@@ -323,7 +327,7 @@ static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct 
     return S_OK;
 }
 
-static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT depth )
+static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT32 frame_id, UINT depth )
 {
     VariantInit( v );
     if (depth > MAX_JSON_DEPTH) return E_INVALIDARG;
@@ -356,7 +360,7 @@ static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct w
         }
         return S_OK;
     }
-    if (*p == '[') return parse_array( p, end, v, webview, depth );
+    if (*p == '[') return parse_array( p, end, v, webview, frame_id, depth );
     if (*p == '{')
     {
         static const char marker[] = "{\"__wv2_host_object__\":";
@@ -376,7 +380,20 @@ static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct w
                 return S_OK;
             }
         }
-        return parse_object( p, end, v, webview, depth );
+        /* a function of the page: an object the application can call */
+        if (!strncmp( p, function_marker, sizeof(function_marker) - 1 ))
+        {
+            UINT id = strtoul( p + sizeof(function_marker) - 1, NULL, 10 );
+            IDispatch *function;
+
+            if (id && webview && (function = js_function_create( webview, frame_id, id )))
+            {
+                V_VT( v ) = VT_DISPATCH;
+                V_DISPATCH( v ) = function;
+            }
+            return S_OK;
+        }
+        return parse_object( p, end, v, webview, frame_id, depth );
     }
     return S_OK;
 }
@@ -599,8 +616,150 @@ static char *error_text( HRESULT hr, BSTR description )
     return ret;
 }
 
+/* A function of the page, passed to the application: as in WebView2, an object whose Invoke
+ * (DISPID_VALUE) calls the function, with the arguments made JSON. The call goes to the page
+ * and returns at once. It may be called, and released, on any thread: it holds only the host
+ * connection, which is locked. */
+struct js_function
+{
+    IDispatch IDispatch_iface;
+    LONG ref;
+    struct host *host;
+    UINT view;
+    UINT32 frame_id;
+    UINT id;
+};
+
+static inline struct js_function *impl_from_js_function( IDispatch *iface )
+{
+    return CONTAINING_RECORD( iface, struct js_function, IDispatch_iface );
+}
+
+/* runs window.__wv2.<call>(id[, args]) in the function's frame; nobody waits for its result */
+static HRESULT js_function_send( struct js_function *function, const char *call, const char *args )
+{
+    struct msg_writer w;
+    size_t len = strlen( call ) + (args ? strlen( args ) : 0) + 64;
+    char *script = malloc( len );
+
+    if (!script) return E_OUTOFMEMORY;
+    snprintf( script, len, "window.__wv2 && window.__wv2.%s(%u%s%s)", call, function->id,
+              args ? "," : "", args ? args : "" );
+    msg_start( &w, WV2_EXECUTE_SCRIPT, function->view, 0 );
+    msg_add_str( &w, script );
+    msg_add_int( &w, function->frame_id );
+    free( script );
+    return host_send( function->host, &w );
+}
+
+static HRESULT WINAPI js_function_QueryInterface( IDispatch *iface, REFIID iid, void **out )
+{
+    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IDispatch ))
+    {
+        *out = iface;
+        IDispatch_AddRef( iface );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI js_function_AddRef( IDispatch *iface )
+{
+    return InterlockedIncrement( &impl_from_js_function( iface )->ref );
+}
+
+static ULONG WINAPI js_function_Release( IDispatch *iface )
+{
+    struct js_function *function = impl_from_js_function( iface );
+    ULONG ref = InterlockedDecrement( &function->ref );
+
+    if (ref) return ref;
+    js_function_send( function, "releaseFunction", NULL );   /* the page may let it go */
+    host_release( function->host );
+    free( function );
+    return 0;
+}
+
+static HRESULT WINAPI js_function_GetTypeInfoCount( IDispatch *iface, UINT *count )
+{
+    *count = 0;
+    return S_OK;
+}
+
+static HRESULT WINAPI js_function_GetTypeInfo( IDispatch *iface, UINT index, LCID lcid, ITypeInfo **info )
+{
+    *info = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI js_function_GetIDsOfNames( IDispatch *iface, REFIID iid, LPOLESTR *names, UINT count,
+                                                 LCID lcid, DISPID *ids )
+{
+    UINT i;
+    HRESULT hr = S_OK;
+
+    /* the function itself is its default member */
+    for (i = 0; i < count; i++)
+    {
+        if (!i && names[i] && (!names[i][0] || !wcsicmp( names[i], L"call" ))) ids[i] = DISPID_VALUE;
+        else { ids[i] = DISPID_UNKNOWN; hr = DISP_E_UNKNOWNNAME; }
+    }
+    return hr;
+}
+
+static HRESULT WINAPI js_function_Invoke( IDispatch *iface, DISPID id, REFIID iid, LCID lcid, WORD flags,
+                                          DISPPARAMS *params, VARIANT *result, EXCEPINFO *excep, UINT *arg_err )
+{
+    struct js_function *function = impl_from_js_function( iface );
+    struct buffer b = {0};
+    HRESULT hr;
+    UINT i;
+
+    if (id != DISPID_VALUE) return DISP_E_MEMBERNOTFOUND;
+    if (!(flags & DISPATCH_METHOD)) return DISP_E_MEMBERNOTFOUND;
+    put( &b, "[", 1 );
+    /* DISPPARAMS has them last first; objects of the application are not passed on (null),
+     * as this may run on any thread */
+    for (i = params ? params->cArgs : 0; i > 0; i--)
+    {
+        if (b.size > 1) put( &b, ",", 1 );
+        put_variant( &b, &params->rgvarg[i - 1], NULL );
+    }
+    put( &b, "]", 1 );
+    if (!b.data) return E_OUTOFMEMORY;
+    hr = js_function_send( function, "callFunction", b.data );
+    free( b.data );
+    if (result) VariantInit( result );
+    return hr;
+}
+
+static const IDispatchVtbl js_function_vtbl =
+{
+    js_function_QueryInterface,
+    js_function_AddRef,
+    js_function_Release,
+    js_function_GetTypeInfoCount,
+    js_function_GetTypeInfo,
+    js_function_GetIDsOfNames,
+    js_function_Invoke,
+};
+
+static IDispatch *js_function_create( struct webview *webview, UINT32 frame_id, UINT id )
+{
+    struct js_function *function;
+
+    if (!(function = calloc( 1, sizeof(*function) ))) return NULL;
+    function->IDispatch_iface.lpVtbl = &js_function_vtbl;
+    function->ref = 1;
+    function->frame_id = frame_id;
+    function->id = id;
+    webview_connection( webview, &function->host, &function->view );   /* takes a host reference */
+    return &function->IDispatch_iface;
+}
+
 HRESULT host_object_call( IDispatch *object, const char *member, const char *args_json, struct webview *webview,
-                          char **result_json, char **error )
+                          UINT32 frame_id, char **result_json, char **error )
 {
     VARIANT args[16], result;
     DISPPARAMS params = {0};
@@ -637,7 +796,7 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
     while (*p && *p != ']' && count < ARRAY_SIZE(args))
     {
         end = skip_value( p );
-        if (FAILED(hr = parse_value( p, end, &args[count], webview, 0 ))) break;
+        if (FAILED(hr = parse_value( p, end, &args[count], webview, frame_id, 0 ))) break;
         count++;
         p = skip_space( end );
         if (*p == ',') p = skip_space( p + 1 );

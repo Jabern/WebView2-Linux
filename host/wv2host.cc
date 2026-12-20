@@ -2398,11 +2398,26 @@ static std::string bootstrap_script(const View* view) {
   const isLocal = (k) => options.forceLocalProperties.includes(typeof k === 'string' ? k : String(k));
   // host object proxies the page holds, so that passing one back gives the application its object
   const proxyNames = new WeakMap();
+  // functions the application holds: one id per function, counted each time it is sent, so
+  // that it stays until the application has let go of each
+  const functionIds = new WeakMap(), functions = new Map(), functionSent = new Map();
+  let nextFunction = 1;
+  const functionId = (f) => {
+    let id = functionIds.get(f);
+    if (!id) {
+      id = nextFunction++;
+      functionIds.set(f, id);
+      functions.set(id, f);
+    }
+    functionSent.set(id, (functionSent.get(id) || 0) + 1);
+    return id;
+  };
   const toArg = (x, seen) => {
     if (x === null || (typeof x !== 'object' && typeof x !== 'function')) return x;
     const name = proxyNames.get(x);
     if (name !== undefined) return {__wv2_host_object__: name};
-    if (typeof x === 'function') return undefined;
+    // as in WebView2, the application gets a function as an object it can call
+    if (typeof x === 'function') return {__wv2_js_function__: functionId(x)};
     if (x instanceof Date) return options.shouldSerializeDates ? x.toISOString() : x;
     if (ArrayBuffer.isView(x) && !(x instanceof DataView)) {
       if (options.shouldPassTypedArraysAsArrays) return Array.from(x);
@@ -2680,6 +2695,23 @@ static std::string bootstrap_script(const View* view) {
     dispatchWithObjects: (data, descs) => {
       const additionalObjects = descs.map((d) => d ? fsHandle(d.kind, d.name, d.token, '', !!d.rw) : null);
       listeners.forEach((f) => f({data, source: webview, additionalObjects}));
+    },
+    callFunction: (id, args) => {
+      const f = functions.get(id);
+      if (!f) return;
+      try {
+        f(...revive(args, false));
+      } catch (e) {
+        setTimeout(() => { throw e; });   // reported as the page's own error
+      }
+    },
+    releaseFunction: (id) => {
+      const n = (functionSent.get(id) || 1) - 1;
+      if (n > 0) { functionSent.set(id, n); return; }
+      const f = functions.get(id);
+      functions.delete(id);
+      functionSent.delete(id);
+      if (f) functionIds.delete(f);
     },
     resolve: (id, ok, value) => {
       const p = pending.get(id);
