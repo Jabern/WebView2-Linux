@@ -449,6 +449,7 @@ static HRESULT STDMETHODCALLTYPE controller_put_IsVisible( ICoreWebView2Controll
     TRACE( "iface %p, value %d\n", iface, value );
     controller->visible = !!value;
     if (controller->window) ShowWindow( controller->window, value ? SW_SHOWNA : SW_HIDE );
+    if (controller->webview) webview_set_visible( controller->webview, controller->visible );
     return S_OK;
 }
 

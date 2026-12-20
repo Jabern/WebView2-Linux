@@ -1127,6 +1127,20 @@ static void test_open_close(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// IsVisible FALSE hides the page too, as in WebView2: document.visibilityState is "hidden".
+static void test_visibility(View& v)
+{
+    wprintf(L"== visibility ==\n");
+    navigate(v, L"about:blank");
+    auto state = [&]() { return exec(v, L"document.visibilityState"); };
+    check(state() == L"\"visible\"", L"visibility: visible at first", state());
+    v.controller->put_IsVisible(FALSE);
+    check(wait_until([&]{ return state() == L"\"hidden\""; }, 3000), L"visibility: IsVisible FALSE hides the page", state());
+    v.controller->put_IsVisible(TRUE);
+    check(wait_until([&]{ return state() == L"\"visible\""; }, 3000), L"visibility: IsVisible TRUE shows it again", state());
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -1285,6 +1299,7 @@ int wmain(int argc, wchar_t** argv)
         {L"file_source", test_file_source},
         {L"drive_paths", test_drive_paths},
         {L"open_close", test_open_close},
+        {L"visibility", test_visibility},
         {L"host_crash", test_host_crash},
     };
     for (auto& t : tests) {

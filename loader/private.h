@@ -161,6 +161,7 @@ BOOL settings_context_menus( ICoreWebView2Settings *iface );
 BOOL settings_accelerator_keys( ICoreWebView2Settings *iface );
 void webview_settings_changed( struct webview *webview );
 void webview_fail_pending( struct webview *webview );
+void webview_set_visible( struct webview *webview, BOOL visible );
 
 /* event arguments and helper objects, args.c */
 ICoreWebView2NavigationStartingEventArgs *navigation_starting_args_create( const WCHAR *uri, BOOL user, BOOL redirect,

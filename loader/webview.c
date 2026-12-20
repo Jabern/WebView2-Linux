@@ -151,6 +151,7 @@ struct webview
     struct notifications *notifications;
     struct event_list launching_external_uri_scheme;
     BOOL is_suspended, is_muted, playing_audio, download_dialog_open;
+    BOOL hidden;    /* the controller's IsVisible is FALSE */
     COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT dialog_corner;
     POINT dialog_margin;
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL memory_level;
@@ -2303,8 +2304,21 @@ static HRESULT STDMETHODCALLTYPE webview_Resume( ICoreWebView2_29 *iface )
     struct msg_writer w;
     webview->is_suspended = FALSE;
     msg_start( &w, WV2_SET_HIDDEN, webview->view, 0 );
-    msg_add_int( &w, 0 );
+    msg_add_int( &w, webview->hidden );   /* still hidden while IsVisible is FALSE */
     return host_send( webview->host, &w );
+}
+
+/* IsVisible: a WebView that is not visible is hidden for its page too (visibilityState,
+ * timers and rendering slowed down), as in WebView2 */
+void webview_set_visible( struct webview *webview, BOOL visible )
+{
+    struct msg_writer w;
+
+    if (!webview || webview->closed || webview->hidden == !visible) return;
+    webview->hidden = !visible;
+    msg_start( &w, WV2_SET_HIDDEN, webview->view, 0 );
+    msg_add_int( &w, webview->hidden || webview->is_suspended );
+    host_send( webview->host, &w );
 }
 
 static HRESULT STDMETHODCALLTYPE webview_get_IsSuspended( ICoreWebView2_29 *iface, BOOL *value )
