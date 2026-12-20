@@ -131,6 +131,7 @@ jobs:
           cp -a cef/Resources/. "$H/"
           strip --strip-unneeded "$H/libcef.so" "$H/libvk_swiftshader.so" "$H/libvulkan.so.1" "$H/wv2host"
           sed -n 's/^#define CEF_VERSION ".*chromium-\([0-9.]*\)".*/\1/p' cef/include/cef_version.h > "$H/version"
+          echo "$WINE_TAG" > "$H/wine-version"   # the Wine the loader is built for (install.sh checks it)
           test -s "$H/version"
           cp cef/LICENSE.txt "$H/LICENSE.CEF.txt"
           cp scripts/install.sh LICENSE THIRD-PARTY-NOTICES.md "dist/$A/"
