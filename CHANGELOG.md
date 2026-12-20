@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.1.4
+
+- A page's functions given to host objects arrive as `IDispatch` objects that call the
+  function, as in WebView2, instead of null.
+- Controllers and WebViews are freed when the application releases them without `Close`.
+- Objects a host object returns to a page are released when the page lets them go, or when
+  it navigates.
+- `PostWebMessageAsJson` and host object results are checked as JSON first; host object
+  calls take at most 16 arguments.
+- A browser that does not start in 60 seconds is stopped, and so is one that does not exit.
+- Calls to a WebView or controller from another thread fail with `RPC_E_WRONG_THREAD`.
+- Save As keeps its operation while the file dialog is open; client certificate requests
+  keep their host until their arguments are released; every request the browser waits on is
+  answered when a view closes.
+- Wine: a WebView's window follows its parent when the application moves it to another
+  window (docking and floating panels).
+- `install.sh` checks that the Wine it installs into is the one it was built for.
+
 ## v0.1.3
 
 - Messages from a page (`postMessage`, host object calls, extension calls) carry the frame
