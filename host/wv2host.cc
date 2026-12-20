@@ -2400,12 +2400,16 @@ static std::string bootstrap_script(const View* view) {
   const proxyNames = new WeakMap();
   // functions the application holds: one id per function, counted each time it is sent, so
   // that it stays until the application has let go of each
+  // Ids start with a random key for this document: an application may still hold an earlier
+  // document's function, and calling or releasing it must not reach one of this document's.
   const functionIds = new WeakMap(), functions = new Map(), functionSent = new Map();
+  const functionKey = Array.from(crypto.getRandomValues(new Uint32Array(2)),
+                                 (n) => n.toString(16).padStart(8, '0')).join('');
   let nextFunction = 1;
   const functionId = (f) => {
     let id = functionIds.get(f);
     if (!id) {
-      id = nextFunction++;
+      id = functionKey + '-' + (nextFunction++);
       functionIds.set(f, id);
       functions.set(id, f);
     }

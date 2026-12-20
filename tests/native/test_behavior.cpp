@@ -759,6 +759,14 @@ static void test_json_limits(View& v)
     check(r == L"\"rejected\"" && obj->calls == calls, L"host objects: more than 16 arguments are refused", r);
     r = call(L"...Array(16).fill(1)");
     check(r == L"\"answered 42\"", L"host objects: 16 arguments are passed", r);
+    // the synchronous proxy sends what the page's JSON.stringify gives; text that is not JSON
+    // must be refused, not loop the application's thread
+    calls = obj->calls;
+    r = exec(v, L"(() => { const s = JSON.stringify; JSON.stringify = () => '[[}]';"
+                L" try { chrome.webview.hostObjects.sync.limits.Answer = 1; return 'answered'; }"
+                L" catch (e) { return 'threw ' + e.message; } finally { JSON.stringify = s; } })()");
+    check(r.rfind(L"\"threw", 0) == 0 && obj->calls == calls, L"host objects: arguments that are not JSON are refused",
+          r + L" calls " + std::to_wstring(obj->calls - calls));
     v.webview->RemoveHostObjectFromScript(L"limits");
     obj->Release();
 }
@@ -1595,7 +1603,18 @@ static void test_function_arguments(View& v)
     CallbackHolder* holder = new CallbackHolder();
     VARIANT var; VariantInit(&var); V_VT(&var) = VT_DISPATCH; V_DISPATCH(&var) = holder;
     v.webview->AddHostObjectToScript(L"holder", &var);
-    check(navigate_to_string(v, L"<html><body>function arguments</body></html>"), L"function arguments: page loads");
+    // two pages of one site, so that the second can be in the first's process and frame
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring dir = std::wstring(temp) + L"wv2_behavior_files";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    write_temp_file(dir + L"\\first.html", "<p>function arguments</p>");
+    write_temp_file(dir + L"\\second.html", "<p>second document</p>");
+    ICoreWebView2_3* wv3 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_3, (void**)&wv3);
+    if (wv3) wv3->SetVirtualHostNameToFolderMapping(L"functions.test", dir.c_str(),
+                                                     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+    check(navigate(v, L"https://functions.test/first.html"), L"function arguments: page loads");
     std::wstring r = exec_async(v, L"chrome.webview.hostObjects.holder.SetCallback((text, n) => {"
                                    L" window.got = (window.got || '') + text + n + ';'; }).then("
                                    L"() => window.__r = 'set', (e) => window.__r = 'rejected ' + e.message);");
@@ -1616,8 +1635,38 @@ static void test_function_arguments(View& v)
     check(SUCCEEDED(holder->call(L"x", 3)) &&
           wait_until([&]{ return exec(v, L"window.got || ''") == L"\"property x3\""; }, 5000),
           L"function arguments: a function assigned to a property arrives too", exec(v, L"window.got || ''"));
+
+    // an application may keep a function of an earlier document: calling or releasing it must
+    // not reach the next document's functions, whose ids that document also counts from 1
+    IDispatch* old = holder->callback;
+    old->AddRef();
+    check(navigate(v, L"https://functions.test/second.html"), L"function arguments: the next document loads");
+    r = exec_async(v, L"chrome.webview.hostObjects.holder.SetCallback((text, n) => {"
+                      L" window.got = (window.got || '') + text + n + ';'; }).then("
+                      L"() => window.__r = 'set', (e) => window.__r = 'rejected ' + e.message);");
+    check(r == L"\"set\"" && holder->callback && holder->callback != old,
+          L"function arguments: the next document's function arrives", r);
+    VARIANT arg; VariantInit(&arg); V_VT(&arg) = VT_BSTR; V_BSTR(&arg) = SysAllocString(L"stale");
+    DISPPARAMS dp = {&arg, nullptr, 1, 0};
+    old->Invoke(DISPID_VALUE, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, nullptr, nullptr, nullptr);
+    VariantClear(&arg);
+    pump_ms(1000);
+    check(exec(v, L"window.got || ''") == L"\"\"",
+          L"function arguments: an earlier document's function does not call this one's",
+          exec(v, L"window.got || ''"));
+    old->Release();   // the last reference: the page is told to let go of the earlier function
+    pump_ms(500);
+    check(SUCCEEDED(holder->call(L"new", 4)) &&
+          wait_until([&]{ return exec(v, L"window.got || ''") == L"\"new4;\""; }, 5000),
+          L"function arguments: releasing it leaves this document's function",
+          exec(v, L"window.got || ''"));
+
     v.webview->RemoveHostObjectFromScript(L"holder");
     holder->Release();   // and with it the callback: the page lets go of the function
+    if (wv3) {
+        wv3->ClearVirtualHostNameToFolderMapping(L"functions.test");
+        wv3->Release();
+    }
     check(navigate_to_string(v, L"<html><body>after</body></html>"), L"function arguments: the page goes on");
 }
 

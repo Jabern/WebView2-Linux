@@ -238,8 +238,9 @@ static const IDispatchVtbl js_object_vtbl =
 static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT32 frame_id, UINT depth );
 struct buffer;
 static void put_variant( struct buffer *b, VARIANT *v, struct webview *webview );
-static IDispatch *js_function_create( struct webview *webview, UINT32 frame_id, UINT id );
-static const char function_marker[] = "{\"__wv2_js_function__\":";
+static IDispatch *js_function_create( struct webview *webview, UINT32 frame_id, const char *id );
+static const char function_marker[] = "{\"__wv2_js_function__\":\"";
+#define MAX_FUNCTION_ID 40
 
 static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT32 frame_id, UINT depth )
 {
@@ -250,7 +251,8 @@ static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct w
 
     for (q = skip_space( p + 1 ); q < end && *q && *q != ']'; count++)
     {
-        q = skip_space( skip_value( q ) );
+        if ((e = skip_value( q )) == q) return E_INVALIDARG;   /* a '}' or ',' where a value goes */
+        q = skip_space( e );
         if (*q == ',') q = skip_space( q + 1 );
     }
     if (!(array = SafeArrayCreateVector( VT_VARIANT, 0, count ))) return E_OUTOFMEMORY;
@@ -383,10 +385,20 @@ static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct w
         /* a function of the page: an object the application can call */
         if (!strncmp( p, function_marker, sizeof(function_marker) - 1 ))
         {
-            UINT id = strtoul( p + sizeof(function_marker) - 1, NULL, 10 );
+            /* the page's id for the function: a key for its document, '-' and a number. It goes
+             * into script run in that page, so nothing but those characters is taken. */
+            const char *q = p + sizeof(function_marker) - 1;
+            char id[MAX_FUNCTION_ID + 1];
             IDispatch *function;
+            size_t len = 0;
 
-            if (id && webview && (function = js_function_create( webview, frame_id, id )))
+            while (len < MAX_FUNCTION_ID && ((q[len] >= '0' && q[len] <= '9') ||
+                   (q[len] >= 'a' && q[len] <= 'f') || q[len] == '-'))
+                len++;
+            if (!len || q[len] != '"') return E_INVALIDARG;
+            memcpy( id, q, len );
+            id[len] = 0;
+            if (webview && (function = js_function_create( webview, frame_id, id )))
             {
                 V_VT( v ) = VT_DISPATCH;
                 V_DISPATCH( v ) = function;
@@ -627,7 +639,7 @@ struct js_function
     struct host *host;
     UINT view;
     UINT32 frame_id;
-    UINT id;
+    char id[MAX_FUNCTION_ID + 1];
 };
 
 static inline struct js_function *impl_from_js_function( IDispatch *iface )
@@ -639,11 +651,11 @@ static inline struct js_function *impl_from_js_function( IDispatch *iface )
 static HRESULT js_function_send( struct js_function *function, const char *call, const char *args )
 {
     struct msg_writer w;
-    size_t len = strlen( call ) + (args ? strlen( args ) : 0) + 64;
+    size_t len = strlen( call ) + (args ? strlen( args ) : 0) + MAX_FUNCTION_ID + 64;
     char *script = malloc( len );
 
     if (!script) return E_OUTOFMEMORY;
-    snprintf( script, len, "window.__wv2 && window.__wv2.%s(%u%s%s)", call, function->id,
+    snprintf( script, len, "window.__wv2 && window.__wv2.%s(\"%s\"%s%s)", call, function->id,
               args ? "," : "", args ? args : "" );
     msg_start( &w, WV2_EXECUTE_SCRIPT, function->view, 0 );
     msg_add_str( &w, script );
@@ -745,7 +757,7 @@ static const IDispatchVtbl js_function_vtbl =
     js_function_Invoke,
 };
 
-static IDispatch *js_function_create( struct webview *webview, UINT32 frame_id, UINT id )
+static IDispatch *js_function_create( struct webview *webview, UINT32 frame_id, const char *id )
 {
     struct js_function *function;
 
@@ -753,7 +765,7 @@ static IDispatch *js_function_create( struct webview *webview, UINT32 frame_id, 
     function->IDispatch_iface.lpVtbl = &js_function_vtbl;
     function->ref = 1;
     function->frame_id = frame_id;
-    function->id = id;
+    strcpy( function->id, id );
     webview_connection( webview, &function->host, &function->view );   /* takes a host reference */
     return &function->IDispatch_iface;
 }
