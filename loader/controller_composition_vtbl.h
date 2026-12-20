@@ -13,28 +13,142 @@ static HRESULT STDMETHODCALLTYPE composition_remove_DragStarting(ICoreWebView2Co
     return S_OK;
 }
 
+static HRESULT STDMETHODCALLTYPE composition_checked_get_RootVisualTarget(ICoreWebView2CompositionController5 *This, IUnknown **target)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_get_RootVisualTarget(This, target);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_put_RootVisualTarget(ICoreWebView2CompositionController5 *This, IUnknown *target)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_put_RootVisualTarget(This, target);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_SendMouseInput(ICoreWebView2CompositionController5 *This, COREWEBVIEW2_MOUSE_EVENT_KIND eventKind, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS virtualKeys, UINT32 mouseData, POINT point)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_SendMouseInput(This, eventKind, virtualKeys, mouseData, point);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_SendPointerInput(ICoreWebView2CompositionController5 *This, COREWEBVIEW2_POINTER_EVENT_KIND eventKind, ICoreWebView2PointerInfo *pointerInfo)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_SendPointerInput(This, eventKind, pointerInfo);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_get_Cursor(ICoreWebView2CompositionController5 *This, HCURSOR *cursor)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_get_Cursor(This, cursor);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_get_SystemCursorId(ICoreWebView2CompositionController5 *This, UINT32 *systemCursorId)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_get_SystemCursorId(This, systemCursorId);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_add_CursorChanged(ICoreWebView2CompositionController5 *This, ICoreWebView2CursorChangedEventHandler *eventHandler, EventRegistrationToken *token)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_add_CursorChanged(This, eventHandler, token);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_remove_CursorChanged(ICoreWebView2CompositionController5 *This, EventRegistrationToken token)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_remove_CursorChanged(This, token);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_get_AutomationProvider(ICoreWebView2CompositionController5 *This, IUnknown **value)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_get_AutomationProvider(This, value);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_DragEnter(ICoreWebView2CompositionController5 *This, IDataObject *dataObject, DWORD keyState, POINT point, DWORD *effect)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_DragEnter(This, dataObject, keyState, point, effect);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_DragLeave(ICoreWebView2CompositionController5 *This)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_DragLeave(This);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_DragOver(ICoreWebView2CompositionController5 *This, DWORD keyState, POINT point, DWORD *effect)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_DragOver(This, keyState, point, effect);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_Drop(ICoreWebView2CompositionController5 *This, IDataObject *dataObject, DWORD keyState, POINT point, DWORD *effect)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_Drop(This, dataObject, keyState, point, effect);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_GetNonClientRegionAtPoint(ICoreWebView2CompositionController5 *This, POINT point, COREWEBVIEW2_NON_CLIENT_REGION_KIND *value)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_GetNonClientRegionAtPoint(This, point, value);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_QueryNonClientRegion(ICoreWebView2CompositionController5 *This, COREWEBVIEW2_NON_CLIENT_REGION_KIND kind, ICoreWebView2RegionRectCollectionView **rects)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_QueryNonClientRegion(This, kind, rects);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_add_NonClientRegionChanged(ICoreWebView2CompositionController5 *This, ICoreWebView2NonClientRegionChangedEventHandler *eventHandler, EventRegistrationToken *token)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_add_NonClientRegionChanged(This, eventHandler, token);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_remove_NonClientRegionChanged(ICoreWebView2CompositionController5 *This, EventRegistrationToken token)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_remove_NonClientRegionChanged(This, token);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_add_DragStarting(ICoreWebView2CompositionController5 *This, ICoreWebView2DragStartingEventHandler *eventHandler, EventRegistrationToken *token)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_add_DragStarting(This, eventHandler, token);
+}
+
+static HRESULT STDMETHODCALLTYPE composition_checked_remove_DragStarting(ICoreWebView2CompositionController5 *This, EventRegistrationToken token)
+{
+    if (composition_wrong_thread( This )) return RPC_E_WRONG_THREAD;
+    return composition_remove_DragStarting(This, token);
+}
+
 static const ICoreWebView2CompositionController5Vtbl composition_vtbl =
 {
     composition_QueryInterface,
     composition_AddRef,
     composition_Release,
-    composition_get_RootVisualTarget,
-    composition_put_RootVisualTarget,
-    composition_SendMouseInput,
-    composition_SendPointerInput,
-    composition_get_Cursor,
-    composition_get_SystemCursorId,
-    composition_add_CursorChanged,
-    composition_remove_CursorChanged,
-    composition_get_AutomationProvider,
-    composition_DragEnter,
-    composition_DragLeave,
-    composition_DragOver,
-    composition_Drop,
-    composition_GetNonClientRegionAtPoint,
-    composition_QueryNonClientRegion,
-    composition_add_NonClientRegionChanged,
-    composition_remove_NonClientRegionChanged,
-    composition_add_DragStarting,
-    composition_remove_DragStarting,
+    composition_checked_get_RootVisualTarget,
+    composition_checked_put_RootVisualTarget,
+    composition_checked_SendMouseInput,
+    composition_checked_SendPointerInput,
+    composition_checked_get_Cursor,
+    composition_checked_get_SystemCursorId,
+    composition_checked_add_CursorChanged,
+    composition_checked_remove_CursorChanged,
+    composition_checked_get_AutomationProvider,
+    composition_checked_DragEnter,
+    composition_checked_DragLeave,
+    composition_checked_DragOver,
+    composition_checked_Drop,
+    composition_checked_GetNonClientRegionAtPoint,
+    composition_checked_QueryNonClientRegion,
+    composition_checked_add_NonClientRegionChanged,
+    composition_checked_remove_NonClientRegionChanged,
+    composition_checked_add_DragStarting,
+    composition_checked_remove_DragStarting,
 };

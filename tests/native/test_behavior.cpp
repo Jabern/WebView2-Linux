@@ -1542,6 +1542,40 @@ static void test_resource_network(View& v)
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
+// As in WebView2, a WebView and its controller are used on their own thread
+
+struct WrongThreadCalls { View* v; HRESULT navigate, bounds, visible, script; ULONG ref; };
+
+static DWORD WINAPI wrong_thread_calls(void* p)
+{
+    WrongThreadCalls* c = (WrongThreadCalls*)p;
+    c->navigate = c->v->webview->Navigate(L"about:blank");
+    RECT rc = {0, 0, 100, 100};
+    c->bounds = c->v->controller->put_Bounds(rc);
+    BOOL visible;
+    c->visible = c->v->controller->get_IsVisible(&visible);
+    c->script = c->v->webview->ExecuteScript(L"1", nullptr);
+    c->v->webview->AddRef();
+    c->ref = c->v->webview->Release();
+    return 0;
+}
+
+static void test_wrong_thread(View& v)
+{
+    wprintf(L"== wrong thread ==\n");
+    WrongThreadCalls calls = {&v};
+    HANDLE thread = CreateThread(nullptr, 0, wrong_thread_calls, &calls, 0, nullptr);
+    while (MsgWaitForMultipleObjects(1, &thread, FALSE, 10000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) pump_ms(10);
+    CloseHandle(thread);
+    check(calls.navigate == RPC_E_WRONG_THREAD, L"wrong thread: Navigate fails", std::to_wstring(calls.navigate));
+    check(calls.bounds == RPC_E_WRONG_THREAD, L"wrong thread: put_Bounds fails", std::to_wstring(calls.bounds));
+    check(calls.visible == RPC_E_WRONG_THREAD, L"wrong thread: get_IsVisible fails", std::to_wstring(calls.visible));
+    check(calls.script == RPC_E_WRONG_THREAD, L"wrong thread: ExecuteScript fails", std::to_wstring(calls.script));
+    check(calls.ref > 0, L"wrong thread: AddRef and Release work");
+    check(navigate_to_string(v, L"<html><body>own thread</body></html>"), L"wrong thread: its own thread still works");
+}
+
+// ---------------------------------------------------------------------------
 // A WebView moved to another parent window, and its window docked into another and floated
 // again, keeps its browser window. With WV2_REPARENT_FILE set, each step is written there
 // and held for verify_reparent.py, which checks the X windows.
@@ -1634,6 +1668,7 @@ int wmain(int argc, wchar_t** argv)
         {L"settings_defaults", test_settings_defaults},
         {L"close_while_waited_on", test_close_while_waited_on},
         {L"release_without_close", test_release_without_close},
+        {L"wrong_thread", test_wrong_thread},
         {L"reparent", test_reparent},
         {L"host_crash", test_host_crash},
     };

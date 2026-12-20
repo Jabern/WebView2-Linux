@@ -29,6 +29,7 @@ struct controller
     ICoreWebView2Controller4 ICoreWebView2Controller4_iface;
     ICoreWebView2CompositionController5 composition_iface;
     LONG ref;
+    DWORD thread;       /* the thread it is used on: the one that created it */
     ICoreWebView2Environment *env;
     struct host *host;
     UINT view;
@@ -753,6 +754,17 @@ static HRESULT STDMETHODCALLTYPE controller_put_AllowExternalDrop( ICoreWebView2
     return S_OK;
 }
 
+/* As in WebView2, a controller is used on the thread that created it */
+static BOOL controller_wrong_thread( ICoreWebView2Controller4 *iface )
+{
+    return impl_from_ICoreWebView2Controller4( iface )->thread != GetCurrentThreadId();
+}
+
+static BOOL composition_wrong_thread( ICoreWebView2CompositionController5 *iface )
+{
+    return impl_from_ICoreWebView2CompositionController4( iface )->thread != GetCurrentThreadId();
+}
+
 #include "controller_vtbl.h"
 
 /* ICoreWebView2CompositionController5 */
@@ -1073,6 +1085,7 @@ static HRESULT controller_create_internal( struct environment *env, HWND parent,
     if (!(controller = calloc( 1, sizeof(*controller) ))) return E_OUTOFMEMORY;
     controller->ICoreWebView2Controller4_iface.lpVtbl = &controller_vtbl;
     controller->composition_iface.lpVtbl = &composition_vtbl;
+    controller->thread = GetCurrentThreadId();
     controller->ref = 1;    /* ours, held until the browser is created: the completed handler
                                takes its own reference if it keeps the controller */
     controller->background = controller_default_background();

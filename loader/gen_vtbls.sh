@@ -6,9 +6,9 @@ cd "$(dirname "$0")"
 h="$1"
 gen() { python3 -I gen_vtbl.py "$h" "$@"; }
 gen main_vtbl.h main.c env ICoreWebView2Environment15
-gen controller_vtbl.h controller.c controller ICoreWebView2Controller4
-gen controller_composition_vtbl.h controller.c composition ICoreWebView2CompositionController5
-gen webview_vtbl.h webview.c webview ICoreWebView2_29
+gen controller_vtbl.h controller.c controller ICoreWebView2Controller4:controller_wrong_thread
+gen controller_composition_vtbl.h controller.c composition ICoreWebView2CompositionController5:composition_wrong_thread
+gen webview_vtbl.h webview.c webview ICoreWebView2_29:webview_wrong_thread
 gen settings_vtbl.h webview.c settings ICoreWebView2Settings9
 gen args_deferral_vtbl.h args.c deferral ICoreWebView2Deferral
 gen args_nav_start_vtbl.h args.c nav_start ICoreWebView2NavigationStartingEventArgs3

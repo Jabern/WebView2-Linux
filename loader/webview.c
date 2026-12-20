@@ -92,6 +92,7 @@ struct webview
 {
     ICoreWebView2_29 ICoreWebView2_19_iface;
     LONG ref;
+    DWORD thread;       /* the thread it is used on: its controller's */
     struct controller *controller;  /* NULL once the controller is gone */
     WCHAR *profile_name;            /* the controller's profile options, for get_Profile */
     BOOL in_private;
@@ -3031,6 +3032,12 @@ static HRESULT STDMETHODCALLTYPE webview_PostSharedBufferToScript( ICoreWebView2
                                          additional_data_as_json );
 }
 
+/* As in WebView2, a WebView is used on the thread that created it */
+static BOOL webview_wrong_thread( ICoreWebView2_29 *iface )
+{
+    return impl_from_ICoreWebView2_19( iface )->thread != GetCurrentThreadId();
+}
+
 #include "webview_vtbl.h"
 
 void webview_update_event_flags( struct webview *webview )
@@ -3045,6 +3052,7 @@ struct webview *webview_create( struct controller *controller, ICoreWebView2Envi
 
     if (!(webview = calloc( 1, sizeof(*webview) ))) return NULL;
     webview->ICoreWebView2_19_iface.lpVtbl = &webview_vtbl;
+    webview->thread = GetCurrentThreadId();
     webview->ref = 1;
     webview->controller = controller;   /* cleared by webview_detach_controller */
     webview->env = env;
