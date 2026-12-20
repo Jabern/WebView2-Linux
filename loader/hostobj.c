@@ -802,6 +802,13 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
         return hr;
     }
 
+    /* checked whole first, in one pass: the page may send any text (its JSON.stringify is
+     * its own), and the parser below trusts its brackets */
+    if (args_json && !json_valid( args_json ))
+    {
+        *error = strdup( "the arguments are not JSON" );
+        return E_INVALIDARG;
+    }
     /* the arguments, last first as DISPPARAMS has them */
     p = skip_space( args_json ? args_json : "[]" );
     if (*p == '[') p = skip_space( p + 1 );

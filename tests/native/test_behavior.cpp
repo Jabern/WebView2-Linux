@@ -1683,8 +1683,10 @@ static void test_function_arguments(View& v)
     IDispatch* old = holder->callback;
     old->AddRef();
     check(navigate(v, L"https://functions.test/second.html"), L"function arguments: the next document loads");
-    r = exec_async(v, L"chrome.webview.hostObjects.holder.SetCallback((text, n) => {"
-                      L" window.got = (window.got || '') + text + n + ';'; }).then("
+    // as many functions as the first document sent, so that with ids counted per document the
+    // last would have the same id as the kept one (on CEF 156 the frame id changes too)
+    r = exec_async(v, L"chrome.webview.hostObjects.holder.SetCallback(() => {}).then(() =>"
+                      L" chrome.webview.hostObjects.holder.SetCallback((text, n) => { window.got = (window.got || '') + text + n + ';'; })).then("
                       L"() => window.__r = 'set', (e) => window.__r = 'rejected ' + e.message);");
     check(r == L"\"set\"" && holder->callback && holder->callback != old,
           L"function arguments: the next document's function arrives", r);
