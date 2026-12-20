@@ -61,6 +61,10 @@ class X:
         a = Attr()
         return bool(self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a))) and a.map_state == 2
 
+    def event_masks(self, w):
+        a = Attr()
+        return a.all_event_masks if self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)) else 0
+
     def ancestors(self, w):
         out = []
         while w:
@@ -125,6 +129,12 @@ def main() -> int:
             check(up is not None and top in up, f"{name}: the WebView's X window is in its top-level window",
                   line)
             check(child and x.viewable(child), f"{name}: the WebView's X window is shown")
+            # Wine selects key and button events on its top-level windows; watching it as a host
+            # window instead would cut them to StructureNotify, and the window would stop answering
+            wanted = 0x1 | 0x4  # KeyPressMask | ButtonPressMask
+            check(top and x.event_masks(top) & wanted == wanted,
+                  f"{name}: its top-level window still gets key and mouse events",
+                  hex(x.event_masks(top)) if top else "")
             _, inside = x.tree(child) if child else (None, [])
             if browser is None and inside:
                 browser = inside[0]
