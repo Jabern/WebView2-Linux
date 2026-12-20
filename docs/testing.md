@@ -32,7 +32,9 @@ WINE=/path/to/wine/bin/wine tests/native/run_headless.sh
 It runs the suite in a headless mutter (with Xwayland), on a new D-Bus session with a small
 notification service (`tests/native/notify_service.py`), and passes
 `--password-store=basic` to the browser: a new D-Bus session starts a desktop wallet that
-nobody can unlock, and Chromium would wait on it before loading cookies. Keys typed on a
+nobody can unlock, and Chromium would wait on it before loading cookies. It also passes
+`--use-fake-device-for-media-stream`: on a machine with no camera or microphone, such as a CI
+runner, Chromium refuses media requests without asking for permission. Keys typed on a
 headless screen are lost and its image cannot be read, so the input and resize test and the
 rendering smoke test are skipped there (`WV2_HEADLESS`).
 It needs mutter, Xwayland, `xdpyinfo`, `xdotool` and Python's `gi` and `PIL`.

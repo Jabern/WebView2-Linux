@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 #
 # Run the native test suite, or another command, on a screen of its own with no desktop:
-# headless mutter with Xwayland, a session bus with a notification service, and no keyring.
+# headless mutter with Xwayland, a session bus with a notification service, no keyring, and
+# Chromium's fake camera and microphone (a machine with none gets no permission requests).
 #   WINE=/path/to/runtime/bin/wine tests/native/run_headless.sh [command...]
 # The screen's image cannot be read and typed keys are lost there, so the rendering smoke test
 # and the input test are skipped (WV2_HEADLESS).
@@ -27,7 +28,7 @@ INNER_EOF
 chmod +x "$INNER"
 set +e
 env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY WV2_HERE="$HERE" WV2_HEADLESS=1 \
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--password-store=basic \
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--password-store=basic --use-fake-device-for-media-stream" \
     dbus-run-session -- mutter --wayland --headless --virtual-monitor 1920x1080 \
     --wayland-display "wv2-test-$$" -- "$INNER" "$@"
 rc=$?
