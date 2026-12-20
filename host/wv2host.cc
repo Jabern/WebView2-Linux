@@ -2479,6 +2479,25 @@ static std::string bootstrap_script(const View* view) {
     return (...a) => syncInvoke(o, m, a);
   };
   const remember = (o, p) => { proxyNames.set(p, o); return p; };
+  // an object the application returned ("@" name) stays alive in the application while the
+  // page holds a proxy of it: once the page holds none, it is let go, with the times its name
+  // came, so that a name on its way meanwhile keeps the object
+  const received = new Map(), live = new Map();
+  const letGo = new FinalizationRegistry((o) => {
+    const n = (live.get(o) || 1) - 1;
+    if (n > 0) { live.set(o, n); return; }
+    live.delete(o);
+    const count = received.get(o) || 0;
+    received.delete(o);
+    if (count) binding(JSON.stringify({t: 'call', id: 0, o, m: '\u0001r', a: [count], fid: window.__wv2_frame_id || 0}));
+  });
+  const returned = (o, p) => {
+    if (o[0] !== '@') return p;
+    received.set(o, (received.get(o) || 0) + 1);
+    live.set(o, (live.get(o) || 0) + 1);
+    letGo.register(p, o);
+    return p;
+  };
   const syncProxyFor = (o) => remember(o, new Proxy(function() {}, {
     get: (t, m) => (m === 'then' || typeof m !== 'string') ? undefined
                  : isLocal(m) ? Reflect.get(t, m) : syncMember(o, m),
@@ -2488,7 +2507,8 @@ static std::string bootstrap_script(const View* view) {
     if (Array.isArray(v)) return v.map((x) => revive(x, sync));
     if (v && typeof v === 'object') {
       if (typeof v.__wv2_host_object__ === 'string')
-        return sync ? syncProxyFor(v.__wv2_host_object__) : proxyFor(v.__wv2_host_object__);
+        return returned(v.__wv2_host_object__,
+                        sync ? syncProxyFor(v.__wv2_host_object__) : proxyFor(v.__wv2_host_object__));
       for (const k of Object.keys(v)) v[k] = revive(v[k], sync);
     }
     return v;

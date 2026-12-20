@@ -78,6 +78,7 @@ struct host_object
     struct list entry;
     WCHAR *name;
     VARIANT object;
+    LONG handed_out;    /* for an object returned to script ("@"): times its name was sent */
 };
 
 struct resource_filter
@@ -220,7 +221,11 @@ HRESULT webview_register_host_object( struct webview *webview, IDispatch *object
     LIST_FOR_EACH_ENTRY( entry, &webview->host_objects, struct host_object, entry )
     {
         if (entry->name[0] == '@' && V_VT( &entry->object ) == VT_DISPATCH && V_DISPATCH( &entry->object ) == object)
-            return (*name = wcsdup( entry->name )) ? S_OK : E_OUTOFMEMORY;
+        {
+            if (!(*name = wcsdup( entry->name ))) return E_OUTOFMEMORY;
+            entry->handed_out++;
+            return S_OK;
+        }
     }
     /* a name script cannot guess, so that it reaches only what it was given */
     {
@@ -238,9 +243,34 @@ HRESULT webview_register_host_object( struct webview *webview, IDispatch *object
     V_VT( &entry->object ) = VT_DISPATCH;
     V_DISPATCH( &entry->object ) = object;
     IDispatch_AddRef( object );
+    entry->handed_out = 1;
     list_add_tail( &webview->host_objects, &entry->entry );
     if (!(*name = wcsdup( buf ))) return E_OUTOFMEMORY;
     return S_OK;
+}
+
+static void host_object_free( struct host_object *object )
+{
+    list_remove( &object->entry );
+    VariantClear( &object->object );
+    free( object->name );
+    free( object );
+}
+
+/* The page let go of the proxies of an object returned to it (name NULL: a new top-level
+ * document, which has none of them): the object is released once the page holds none of the
+ * names sent. A name sent meanwhile keeps it. */
+static void release_returned_objects( struct webview *webview, const WCHAR *name, LONG count )
+{
+    struct host_object *object, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( object, next, &webview->host_objects, struct host_object, entry )
+    {
+        if (object->name[0] != '@' || (name && wcscmp( object->name, name ))) continue;
+        if (name && (object->handed_out -= count) > 0) continue;
+        TRACE( "releasing %s\n", debugstr_w( object->name ) );
+        host_object_free( object );
+    }
 }
 
 /* a host object by the name the page knows it by, for one passed back as an argument */
@@ -454,6 +484,16 @@ static void host_object_called( struct webview *webview, const struct msg *msg )
     WCHAR *wname;
     HRESULT hr = E_FAIL;
 
+    /* "\1r": the page let go of an object returned to it, [the times it received it] */
+    if (name && member && !strcmp( member, "\1r" ) && (wname = utf8_to_wstr( name, -1 )))
+    {
+        LONG count = args && args[0] == '[' ? strtol( args + 1, NULL, 10 ) : 0;
+        if (wname[0] == '@' && count > 0) release_returned_objects( webview, wname, count );
+        free( wname );
+        hr = S_OK;
+        result = strdup( "null" );
+        goto done;
+    }
     if (name && (wname = utf8_to_wstr( name, -1 )))
     {
         if (!frame_id || wname[0] == '@')
@@ -472,6 +512,7 @@ static void host_object_called( struct webview *webview, const struct msg *msg )
         hr = host_object_call( found, member, args, webview, &result, &error );
     else error = strdup( "no such host object" );
     if (found) IDispatch_Release( found );
+done:
     free( origin );
 
     TRACE( "%s.%s(%s) -> %#lx %s\n", debugstr_a( name ), debugstr_a( member ), debugstr_a( args ), hr,
@@ -1312,6 +1353,7 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         }
         break;
     case WV2_CONTENT_LOADING:
+        release_returned_objects( webview, NULL, 0 );   /* the old document's are gone */
         if ((args = (IUnknown *)content_loading_args_create( msg_navigation_id( webview, msg, 1 ),
                 msg->count > 0 && msg_int( msg, 0 ) != 0 )))
         {
@@ -1767,11 +1809,7 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
         list_remove( &receiver->entry );
     }
     LIST_FOR_EACH_ENTRY_SAFE( object, next_object, &webview->host_objects, struct host_object, entry )
-    {
-        VariantClear( &object->object );
-        free( object->name );
-        free( object );
-    }
+        host_object_free( object );
     LIST_FOR_EACH_ENTRY_SAFE( filter, next_filter, &webview->resource_filters, struct resource_filter, entry )
     {
         free( filter->uri );

@@ -77,6 +77,7 @@ static I* Handler(F f)
 // Minimal IDispatch host object: Answer() -> 42
 class HostObject : public IDispatch {
 public:
+    virtual ~HostObject() {}
     LONG ref_ = 1;
     int calls = 0;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
@@ -102,6 +103,39 @@ public:
         if (id != 1) return DISP_E_MEMBERNOTFOUND;
         calls++;
         if (result) { VariantInit(result); V_VT(result) = VT_I4; V_I4(result) = 42; }
+        return S_OK;
+    }
+};
+
+// A host object whose Make returns a new object, and Kept the same one each time
+static LONG g_children_alive;
+class ChildObject : public HostObject {
+public:
+    ChildObject() { InterlockedIncrement(&g_children_alive); }
+    ~ChildObject() { InterlockedDecrement(&g_children_alive); }
+};
+class FactoryObject : public HostObject {
+public:
+    ChildObject* kept = nullptr;
+    ~FactoryObject() { if (kept) kept->Release(); }
+    HRESULT STDMETHODCALLTYPE GetIDsOfNames(REFIID, LPOLESTR* names, UINT count, LCID, DISPID* ids) override {
+        if (count != 1 || !names || !names[0]) return E_INVALIDARG;
+        if (!wcscmp(names[0], L"Make")) { ids[0] = 2; return S_OK; }
+        if (!wcscmp(names[0], L"Kept")) { ids[0] = 3; return S_OK; }
+        return DISP_E_UNKNOWNNAME;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD, DISPPARAMS*,
+                                    VARIANT* result, EXCEPINFO*, UINT*) override {
+        if (id != 2 && id != 3) return DISP_E_MEMBERNOTFOUND;
+        if (!result) return S_OK;
+        VariantInit(result);
+        V_VT(result) = VT_DISPATCH;
+        if (id == 2) V_DISPATCH(result) = new ChildObject();
+        else {
+            if (!kept) kept = new ChildObject();
+            kept->AddRef();
+            V_DISPATCH(result) = kept;
+        }
         return S_OK;
     }
 };
@@ -688,6 +722,49 @@ static void test_json_limits(View& v)
     check(r == L"\"answered 42\"", L"host objects: 16 arguments are passed", r);
     v.webview->RemoveHostObjectFromScript(L"limits");
     obj->Release();
+}
+
+// Objects returned to a page are released once the page lets go of them, or leaves
+
+static void test_returned_objects(View& v)
+{
+    wprintf(L"== returned objects ==\n");
+    FactoryObject* factory = new FactoryObject();
+    VARIANT var; VariantInit(&var); V_VT(&var) = VT_DISPATCH; V_DISPATCH(&var) = factory;
+    v.webview->AddHostObjectToScript(L"factory", &var);
+    check(navigate_to_string(v, L"<html><body>returned objects</body></html>"), L"returned objects: page loads");
+    LONG before = g_children_alive;
+    std::wstring r = exec_async(v, L"(async () => { window.keep = await chrome.webview.hostObjects.factory.Make();"
+                                   L" for (let i = 0; i < 20; i++) await chrome.webview.hostObjects.factory.Make();"
+                                   L" for (let i = 0; i < 5; i++) window['k' + i] = await chrome.webview.hostObjects.factory.Kept();"
+                                   L" window.__r = 'made'; })()");
+    check(r == L"\"made\"" && g_children_alive == before + 22, L"returned objects: the page has its objects",
+          r + L" alive " + std::to_wstring(g_children_alive - before));
+    // the page lets go of the 20 it dropped: a garbage collection releases their proxies
+    bool released = false;
+    for (int i = 0; i < 20 && !released; i++) {
+        exec(v, L"(() => { let a = []; for (let i = 0; i < 200000; i++) a.push({i}); return a.length; })()");
+        pump_ms(500);
+        released = g_children_alive == before + 2;
+    }
+    check(released, L"returned objects: those the page let go of are released",
+          L"alive " + std::to_wstring(g_children_alive - before));
+    r = exec_async(v, L"window.keep.Answer().then((x) => window.__r = 'kept ' + x, (e) => window.__r = 'failed ' + e.message);");
+    check(r == L"\"kept 42\"",
+          L"returned objects: one the page holds still works", r);
+    r = exec_async(v, L"(async () => { delete window.k0; delete window.k1; delete window.k2; delete window.k3;"
+                      L" let a = []; for (let i = 0; i < 200000; i++) a.push({i}); a = null;"
+                      L" await new Promise((f) => setTimeout(f, 500));"
+                      L" const k = await chrome.webview.hostObjects.factory.Kept();"
+                      L" window.__r = 'ok ' + (await window.k4.Answer()) + ' ' + (await k.Answer()); })()");
+    check(r == L"\"ok 42 42\"", L"returned objects: an object returned again while let go still works", r);
+    // a new document holds none of them
+    check(navigate_to_string(v, L"<html><body>next document</body></html>"), L"returned objects: next page loads");
+    check(wait_until([&]{ return g_children_alive == before + 1; }, 5000),
+          L"returned objects: a new document releases all of them",
+          L"alive " + std::to_wstring(g_children_alive - before));   // factory->kept is the one left
+    v.webview->RemoveHostObjectFromScript(L"factory");
+    factory->Release();
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,6 +1570,7 @@ int wmain(int argc, wchar_t** argv)
         {L"host_objects", test_host_objects},
         {L"json", test_json},
         {L"json_limits", test_json_limits},
+        {L"returned_objects", test_returned_objects},
         {L"script_dialogs", test_script_dialogs},
         {L"close", test_close},
         {L"print", test_print},
