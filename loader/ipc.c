@@ -406,6 +406,15 @@ void host_add_ref( struct host *host )
     InterlockedIncrement( &host->ref );
 }
 
+/* Ends a host that does not answer: its reader then sees it go, as for a crash */
+void host_kill( struct host *host )
+{
+    struct host_close_params params;
+
+    params.handle = host->handle;
+    WINE_UNIX_CALL( unix_host_kill, &params );
+}
+
 void host_release( struct host *host )
 {
     EnterCriticalSection( &hosts_cs );

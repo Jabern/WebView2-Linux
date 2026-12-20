@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -266,12 +267,40 @@ static NTSTATUS host_shutdown( void *args )
     return STATUS_SUCCESS;
 }
 
-/* waits for a host that is leaving, so that it does not stay behind as a zombie */
+/* whether the host has gone within ms milliseconds (and is reaped) */
+static BOOL host_gone_within( pid_t pid, int ms )
+{
+    for (; ms > 0; ms -= 100)
+    {
+        pid_t ret = waitpid( pid, NULL, WNOHANG );
+        if (ret == pid || (ret < 0 && errno != EINTR)) return TRUE;
+        usleep( 100000 );
+    }
+    return FALSE;
+}
+
+/* waits for a host that is leaving, so that it does not stay behind as a zombie; one that
+ * does not leave (a hung shutdown) is ended: it would keep the profile locked */
 static void *reap_host( void *arg )
 {
     pid_t pid = (pid_t)(UINT_PTR)arg;
+    if (host_gone_within( pid, 20000 )) return NULL;
+    ERR( "wv2host %d did not exit; ending it\n", (int)pid );
+    kill( pid, SIGTERM );
+    if (host_gone_within( pid, 5000 )) return NULL;
+    kill( pid, SIGKILL );
     while (waitpid( pid, NULL, 0 ) < 0 && errno == EINTR) ;
     return NULL;
+}
+
+/* ends a host that does not answer (it never became ready): its socket then closes */
+static NTSTATUS host_kill( void *args )
+{
+    const struct host_close_params *params = args;
+    struct connection *conn = (struct connection *)(UINT_PTR)params->handle;
+
+    if (conn->pid > 0) kill( conn->pid, SIGKILL );
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS host_close( void *args )
@@ -297,6 +326,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     host_shutdown,
     host_close,
     host_version,
+    host_kill,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
@@ -378,6 +408,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     host_shutdown,  /* only a 64-bit handle */
     host_close,
     wow64_host_version,
+    host_kill,      /* only a 64-bit handle */
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );

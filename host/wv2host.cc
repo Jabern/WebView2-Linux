@@ -14747,6 +14747,12 @@ static void read_ipc() {
   ipc_closed = true;
   wait_cond.notify_all();
   CefPostTask(TID_UI, base::BindOnce(&ipc_closed_task));
+  // the loader is gone: a shutdown that hangs must not keep the profile locked
+  std::thread([] {
+    std::this_thread::sleep_for(std::chrono::seconds(15));
+    hlog("shutdown did not finish in 15 s; exiting");
+    _exit(0);
+  }).detach();
 }
 
 // Shared buffer files the browser process sent to this renderer, by one-time token: pages can

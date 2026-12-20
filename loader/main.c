@@ -408,6 +408,22 @@ struct host *environment_host( ICoreWebView2Environment *iface )
 
 static void environment_message_dispatch( struct environment *env, struct msg *msg );
 
+/* A browser that is not ready within a minute does not start: end it, and the environment
+ * fails as for a browser that exits while starting */
+#define START_TIMER   1
+#define START_TIMEOUT 60000
+
+static void CALLBACK env_start_timeout( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
+{
+    struct message_target *target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
+    struct environment *env = target ? target->context : NULL;
+
+    KillTimer( hwnd, id );
+    if (!env || !env->created_handler || !env->host) return;
+    ERR( "the browser did not start within %u seconds; ending it\n", START_TIMEOUT / 1000 );
+    host_kill( env->host );
+}
+
 /* The environment stays while its message is handled, whatever its handlers release */
 static void environment_message( void *context, struct msg *msg )
 {
@@ -423,6 +439,7 @@ static void environment_message_dispatch( struct environment *env, struct msg *m
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler = env->created_handler;
 
     if (msg->type != WV2_READY && msg->type != WV2_PROCESS_FAILED) return;
+    KillTimer( env->window, START_TIMER );
     if (msg->type == WV2_READY)
     {
         if (!handler) return;
@@ -505,6 +522,7 @@ HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args
     }
     env->created_handler = handler;
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_AddRef( handler );
+    SetTimer( env->window, START_TIMER, START_TIMEOUT, env_start_timeout );
     TRACE( "environment %p, user data %s\n", env, debugstr_w( env->user_data_folder ) );
     return S_OK;   /* our reference is given to the handler when the host is ready */
 }

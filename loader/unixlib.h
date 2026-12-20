@@ -67,6 +67,7 @@ enum webview2loader_funcs
     unix_host_shutdown,
     unix_host_close,
     unix_host_version,
+    unix_host_kill,
     unix_funcs_count,
 };
 
