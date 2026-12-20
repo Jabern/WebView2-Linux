@@ -435,6 +435,7 @@ static ULONG STDMETHODCALLTYPE controller_Release( ICoreWebView2Controller4 *ifa
             ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler_Release( controller->composition_created_handler );
         if (controller->root_visual) IUnknown_Release( controller->root_visual );
         webview_fail_pending( controller->webview );
+        webview_detach_controller( controller->webview );
         if (controller->webview) ICoreWebView2_Release( webview_iface( controller->webview ) );
         message_window_destroy( controller->message_window, controller->host );
         controller_clear_events( controller );
@@ -1072,7 +1073,8 @@ static HRESULT controller_create_internal( struct environment *env, HWND parent,
     if (!(controller = calloc( 1, sizeof(*controller) ))) return E_OUTOFMEMORY;
     controller->ICoreWebView2Controller4_iface.lpVtbl = &controller_vtbl;
     controller->composition_iface.lpVtbl = &composition_vtbl;
-    controller->ref = 2;    /* ours is held until the browser is created */
+    controller->ref = 1;    /* ours, held until the browser is created: the completed handler
+                               takes its own reference if it keeps the controller */
     controller->background = controller_default_background();
     if (FAILED(hr = controller_apply_options( controller, options )))
     {

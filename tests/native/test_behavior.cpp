@@ -1250,6 +1250,59 @@ static void test_close_while_waited_on(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// An application that releases its controller without Close(): as in WebView2 the WebView
+// closes, and what the application still holds (the ICoreWebView2, its settings) stays
+// usable.
+static void test_release_without_close(View& v)
+{
+    wprintf(L"== release without close ==\n");
+    View c;
+    if (!create_view(c, L"release without close")) { check(false, L"release without close: controller"); return; }
+    int completed = 0;
+    EventRegistrationToken token;
+    c.webview->add_NavigationCompleted(Handler<ICoreWebView2NavigationCompletedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) { completed++; return S_OK; }), &token);
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring dir = std::wstring(temp) + L"wv2_behavior_files";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    write_temp_file(dir + L"\\reload.html", "<p>again</p><script>setTimeout(() => location.reload(), 250)</script>");
+    ICoreWebView2_3* wv3 = nullptr;
+    c.webview->QueryInterface(IID_ICoreWebView2_3, (void**)&wv3);
+    if (wv3) {
+        wv3->SetVirtualHostNameToFolderMapping(L"reload.test", dir.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+        wv3->Release();
+    }
+    c.webview->Navigate(L"https://reload.test/reload.html");
+    check(wait_until([&]{ return completed >= 3; }, 15000), L"release without close: the page reloads itself",
+          std::to_wstring(completed));
+    ULONG left = c.controller->Release();   // no Close()
+    c.controller = nullptr;
+    check(left == 0, L"release without close: the application held the last reference", std::to_wstring(left));
+    pump_ms(1000);
+    int after = completed;
+    pump_ms(2000);
+    check(completed == after, L"release without close: the WebView closed", std::to_wstring(completed - after));
+    ICoreWebView2_2* wv2 = nullptr;
+    ICoreWebView2Environment* env = nullptr;
+    c.webview->QueryInterface(IID_ICoreWebView2_2, (void**)&wv2);
+    if (wv2) { wv2->get_Environment(&env); wv2->Release(); }
+    check(env != nullptr, L"release without close: the WebView still has its environment");
+    if (env) env->Release();
+    check(SUCCEEDED(c.settings->put_IsScriptEnabled(FALSE)), L"release without close: its settings can still be set");
+    ICoreWebView2_13* wv13 = nullptr;
+    ICoreWebView2Profile* profile = nullptr;
+    c.webview->QueryInterface(IID_ICoreWebView2_13, (void**)&wv13);
+    if (wv13) { wv13->get_Profile(&profile); wv13->Release(); }
+    LPWSTR name = nullptr;
+    if (profile) { profile->get_ProfileName(&name); profile->Release(); }
+    check(name && !wcscmp(name, L"Default"), L"release without close: its profile is still known", name ? name : L"");
+    CoTaskMemFree(name);
+    close_view(c);
+    check(exec(v, L"1 + 1") == L"2", L"release without close: the loader still works");
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -1412,6 +1465,7 @@ int wmain(int argc, wchar_t** argv)
         {L"release_in_handler", test_release_in_handler},
         {L"settings_defaults", test_settings_defaults},
         {L"close_while_waited_on", test_close_while_waited_on},
+        {L"release_without_close", test_release_without_close},
         {L"host_crash", test_host_crash},
     };
     for (auto& t : tests) {

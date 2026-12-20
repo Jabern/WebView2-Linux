@@ -771,6 +771,8 @@ void download_starting_args_complete( ICoreWebView2DownloadStartingEventArgs *if
     completion_done( &args->completion );
 }
 
+/* The WebView's list only points at its operations (each leaves it when it goes): forget
+ * them, without a reference to release */
 void download_operations_clear( struct list *downloads )
 {
     struct download_operation *op, *next;
@@ -780,7 +782,6 @@ void download_operations_clear( struct list *downloads )
         list_remove( &op->entry );
         op->registered = FALSE;
         op->owner_list = NULL;
-        ICoreWebView2DownloadOperation_Release( &op->iface );
     }
 }
 
@@ -806,8 +807,11 @@ void download_operation_update( struct list *downloads, INT64 id, COREWEBVIEW2_D
             free( op->result_path );
             op->result_path = wcsdup( path );
         }
+        /* a handler may release the application's last reference */
+        ICoreWebView2DownloadOperation_AddRef( &op->iface );
         if (bytes_changed) event_invoke( &op->bytes_received_changed, (IUnknown *)&op->iface, NULL );
         if (state_changed) event_invoke( &op->state_changed, (IUnknown *)&op->iface, NULL );
+        ICoreWebView2DownloadOperation_Release( &op->iface );
         break;
     }
 }

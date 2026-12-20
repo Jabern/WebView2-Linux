@@ -161,7 +161,7 @@ static ULONG STDMETHODCALLTYPE env_Release( ICoreWebView2Environment15 *iface )
         event_list_clear( &env->new_version_available );
         event_list_clear( &env->process_infos_changed );
         event_list_clear( &env->browser_process_exited );
-        if (env->host) host_detach( env->host, env->window );
+        if (env->host) host_detach( env->host, env->window );   /* and releases it */
         DestroyWindow( env->window );
         free( env->user_data_folder );
         free( env );

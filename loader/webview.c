@@ -91,7 +91,9 @@ struct webview
 {
     ICoreWebView2_29 ICoreWebView2_19_iface;
     LONG ref;
-    struct controller *controller;
+    struct controller *controller;  /* NULL once the controller is gone */
+    WCHAR *profile_name;            /* the controller's profile options, for get_Profile */
+    BOOL in_private;
     ICoreWebView2Environment *env;
     struct host *host;
     UINT view;
@@ -1646,6 +1648,12 @@ void webview_fail_pending( struct webview *webview )
     }
 }
 
+/* The controller goes; the application may keep the WebView */
+void webview_detach_controller( struct webview *webview )
+{
+    if (webview) webview->controller = NULL;
+}
+
 void webview_close( struct webview *webview )
 {
     webview->closed = TRUE;
@@ -1775,8 +1783,14 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     workers_clear( &webview->workers );
     if (webview->profile) ICoreWebView2Profile_Release( webview->profile );
     if (webview->cookie_manager) ICoreWebView2CookieManager_Release( webview->cookie_manager );
-    if (webview->settings) ICoreWebView2Settings_Release( webview->settings );
+    if (webview->settings)
+    {
+        settings_detach( webview->settings );
+        ICoreWebView2Settings_Release( webview->settings );
+    }
     if (webview->find) find_detach( webview->find );
+    ICoreWebView2Environment_Release( webview->env );
+    free( webview->profile_name );
     free( webview->source );
     free( webview->title );
     free( webview->status_bar_text );
@@ -2483,7 +2497,9 @@ static HRESULT STDMETHODCALLTYPE webview_get_Profile( ICoreWebView2_29 *iface, I
         BOOL in_private = FALSE;
         size_t len;
         HRESULT hr;
-        controller_get_profile_options( webview->controller, &profile_name, &locale, &in_private );
+        (void)locale;
+        if (webview->profile_name) profile_name = webview->profile_name;
+        in_private = webview->in_private;
         ICoreWebView2Environment7_get_UserDataFolder( (ICoreWebView2Environment7 *)webview->env, &folder );
         if (!in_private && folder)
         {
@@ -2992,8 +3008,14 @@ struct webview *webview_create( struct controller *controller, ICoreWebView2Envi
     if (!(webview = calloc( 1, sizeof(*webview) ))) return NULL;
     webview->ICoreWebView2_19_iface.lpVtbl = &webview_vtbl;
     webview->ref = 1;
-    webview->controller = controller;
-    webview->env = env;     /* the controller holds it */
+    webview->controller = controller;   /* cleared by webview_detach_controller */
+    webview->env = env;
+    ICoreWebView2Environment_AddRef( env );   /* the application may keep us longer than the controller */
+    {
+        const WCHAR *name, *locale;
+        controller_get_profile_options( controller, &name, &locale, &webview->in_private );
+        webview->profile_name = wcsdup( name );
+    }
     webview->host = host;
     host_add_ref( host );
     webview->view = view;
@@ -3155,7 +3177,7 @@ static HRESULT STDMETHODCALLTYPE settings_put_##name( ICoreWebView2Settings9 *if
     struct settings *settings = impl_from_ICoreWebView2Settings8( iface ); \
     TRACE( "iface %p, " #name " %d\n", iface, value ); \
     settings->field = !!value; \
-    if (notify) webview_settings_changed( settings->webview ); \
+    if (notify && settings->webview) webview_settings_changed( settings->webview ); \
     return S_OK; \
 }
 
@@ -3235,6 +3257,12 @@ static HRESULT STDMETHODCALLTYPE settings_put_HiddenPdfToolbarItems( ICoreWebVie
 }
 
 #include "settings_vtbl.h"
+
+/* The WebView goes; the application may keep its settings */
+void settings_detach( ICoreWebView2Settings *iface )
+{
+    if (iface) impl_from_ICoreWebView2Settings8( (ICoreWebView2Settings9 *)iface )->webview = NULL;
+}
 
 HRESULT settings_create( struct webview *webview, ICoreWebView2Settings **out )
 {
