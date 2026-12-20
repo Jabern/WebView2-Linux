@@ -548,27 +548,64 @@ static std::string map_file_url(const std::string& url) {
   return url;
 }
 
-// The Linux path of a file:///C:/ address, or "" for any other address
+// The Linux folder of a Wine drive: drive_c, or where the prefix's dosdevices link points
+static std::string drive_root(char letter) {
+  letter = static_cast<char>(tolower(static_cast<unsigned char>(letter)));
+  if (g_drive_c.empty() || letter < 'a' || letter > 'z') return "";
+  if (letter == 'c') return g_drive_c;
+  std::string link = g_drive_c.substr(0, g_drive_c.rfind('/')) + "/dosdevices/" + letter + ":";
+  char buf[PATH_MAX];
+  if (!realpath(link.c_str(), buf)) return "";
+  return buf;
+}
+
+// A path under root as Windows finds it: a part with no file of that exact name matches one
+// whose name differs only in case
+static std::string resolve_path_case(std::string out, const std::vector<std::string>& parts) {
+  for (const auto& part : parts) {
+    std::string dir = out.empty() ? "/" : out;
+    std::string exact = (out.empty() || out.back() != '/' ? out + "/" : out) + part;
+    struct stat st;
+    if (lstat(exact.c_str(), &st) != 0) {
+      if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+          if (!strcasecmp(e->d_name, part.c_str())) {
+            exact = (out.empty() || out.back() != '/' ? out + "/" : out) + e->d_name;
+            break;
+          }
+        }
+        closedir(d);
+      }
+    }
+    out = exact;
+  }
+  return out;
+}
+
+// The Linux file of a file:///X:/ address on a Wine drive, "" for any other address
 static std::string drive_file_path(const std::string& url) {
-  static const char win_prefix[] = "file:///C:/";
-  if (g_drive_c.empty() || url.size() < sizeof(win_prefix) - 1 ||
-      strncasecmp(url.c_str(), win_prefix, sizeof(win_prefix) - 1))
+  static const char prefix[] = "file:///";
+  const size_t n = sizeof(prefix) - 1;
+  if (url.size() < n + 3 || strncasecmp(url.c_str(), prefix, n) || !isalpha(static_cast<unsigned char>(url[n])) ||
+      url[n + 1] != ':' || url[n + 2] != '/')
     return "";
-  std::string path = url.substr(sizeof(win_prefix) - 1);
+  std::string root = drive_root(url[n]);
+  if (root.empty()) return "";
+  std::string path = url.substr(n + 3);
   size_t mark = path.find_first_of("?#");
   if (mark != std::string::npos) path.resize(mark);
-  std::string out = g_drive_c;
   path = url_decode_path(path);
+  std::vector<std::string> parts;
   size_t pos = 0;
   while (pos <= path.size()) {
     size_t next = path.find('/', pos);
     if (next == std::string::npos) next = path.size();
     std::string part = path.substr(pos, next - pos);
     if (part == "..") return "";
-    if (!part.empty() && part != ".") out += "/" + part;
+    if (!part.empty() && part != ".") parts.push_back(part);
     pos = next + 1;
   }
-  return out;
+  return resolve_path_case(root, parts);
 }
 
 static std::string unmap_file_url(const std::string& url) {
@@ -8908,9 +8945,8 @@ class VirtualHostResourceRequestHandler : public CefResourceRequestHandler {
       if (next == path.size()) break;
       pos = next + 1;
     }
-    std::string full = root_;
     bool bad = parts.empty() || path.find("..") != std::string::npos;
-    for (const auto& part : parts) full += "/" + part;
+    std::string full = bad ? root_ : resolve_path_case(root_, parts);
     CefRefPtr<CefStreamReader> stream = bad ? nullptr : CefStreamReader::CreateForFile(full);
     if (!stream) {
       static const std::string not_found = "Not Found";
@@ -8998,11 +9034,12 @@ static std::string html_text(const std::string& s) {
   return out;
 }
 
-// The listing of a folder at a file:///C:/ address, as a page at that address
+// The listing of a folder at a file:///X:/ address, as a page at that address
 static std::string drive_folder_listing(const std::string& url, const std::string& folder) {
   std::string base = url.substr(0, url.find_first_of("?#"));
   if (base.empty() || base.back() != '/') base += '/';
-  std::string shown = "C:\\" + url_decode_path(base.substr(sizeof("file:///C:/") - 1));
+  std::string shown = std::string(1, static_cast<char>(toupper(static_cast<unsigned char>(base[8])))) + ":\\" +
+                      url_decode_path(base.substr(sizeof("file:///C:/") - 1));
   for (char& c : shown) if (c == '/') c = '\\';
   std::vector<std::pair<bool, std::string>> entries;  // (is a file, name)
   if (DIR* d = opendir(folder.c_str())) {
@@ -9030,8 +9067,8 @@ static std::string drive_folder_listing(const std::string& url, const std::strin
   return html + "</ul></body></html>";
 }
 
-// Pages at file:///C:/ addresses keep them, as on Windows: Chromium has no C: drive, so
-// this serves their files from the prefix's drive_c
+// Pages at file:///C:/ addresses keep them, as on Windows: Chromium has no Windows drives,
+// so this serves their files from the prefix's drives (drive_c, and dosdevices for the others)
 class DriveFileSchemeFactory : public CefSchemeHandlerFactory {
  public:
   CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&,

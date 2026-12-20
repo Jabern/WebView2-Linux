@@ -1042,6 +1042,53 @@ static void test_host_objects(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// Local files as Windows finds them: names in any case, on any Wine drive, and through a
+// virtual host mapping.
+static void test_drive_paths(View& v)
+{
+    wprintf(L"== drive paths ==\n");
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring dir = std::wstring(temp) + L"wv2_behavior_files";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring path = dir + L"\\CaseTest.html";
+    write_temp_file(path, "<html><head><title>CASE_OK</title></head><body>case</body></html>");
+    auto title = [&]() { return exec(v, L"document.title"); };
+
+    std::wstring url = L"file:///" + dir + L"\\casetest.HTML";
+    for (auto& c : url) if (c == L'\\') c = L'/';
+    std::wstring upper = url;
+    for (auto& c : upper) c = towupper(c);
+    check(navigate(v, url) && title() == L"\"CASE_OK\"", L"drive paths: a file name in another case", title());
+    check(navigate(v, upper) && title() == L"\"CASE_OK\"", L"drive paths: the whole path in upper case", title());
+
+    typedef char* (CDECL *unix_name_fn)(LPCWSTR);
+    unix_name_fn unix_name = (unix_name_fn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "wine_get_unix_file_name");
+    char* unix_path = unix_name ? unix_name(path.c_str()) : nullptr;
+    if (unix_path) {
+        std::wstring z = L"file:///Z:";
+        for (const char* p = unix_path; *p; p++) z += (wchar_t)(unsigned char)*p;
+        HeapFree(GetProcessHeap(), 0, unix_path);
+        check(navigate(v, z) && title() == L"\"CASE_OK\"", L"drive paths: a file on drive Z:", z);
+        LPWSTR src = nullptr; v.webview->get_Source(&src);
+        std::wstring source = take_str(src);
+        check(source.rfind(L"file:///Z:/", 0) == 0, L"drive paths: the page keeps its Z: address", source);
+    } else {
+        check(false, L"drive paths: wine_get_unix_file_name");
+    }
+
+    ICoreWebView2_3* wv3 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_3, (void**)&wv3);
+    if (wv3) {
+        wv3->SetVirtualHostNameToFolderMapping(L"case.test", dir.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+        check(navigate(v, L"https://case.test/CASETEST.html") && title() == L"\"CASE_OK\"",
+              L"drive paths: a virtual host file name in another case", title());
+        wv3->ClearVirtualHostNameToFolderMapping(L"case.test");
+        wv3->Release();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -1198,6 +1245,7 @@ int wmain(int argc, wchar_t** argv)
         {L"close", test_close},
         {L"print", test_print},
         {L"file_source", test_file_source},
+        {L"drive_paths", test_drive_paths},
         {L"host_crash", test_host_crash},
     };
     for (auto& t : tests) {
