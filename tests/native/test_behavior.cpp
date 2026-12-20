@@ -1089,6 +1089,44 @@ static void test_drive_paths(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// WebViews opened and closed while their pages still load: the host keeps working.
+static void test_open_close(View& v)
+{
+    wprintf(L"== open and close ==\n");
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring dir = std::wstring(temp) + L"wv2_behavior_files";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::string page = "<html><body>";
+    for (int i = 0; i < 40; i++) page += "<img src=\"img" + std::to_string(i) + ".png\">";
+    page += "<script>for (let i = 0; i < 40; i++) fetch('data' + i + '.txt').catch(() => {});</script></body></html>";
+    write_temp_file(dir + L"\\busy.html", page.c_str());
+    int opened = 0;
+    for (int round = 0; round < 8; round++) {
+        View c;
+        if (!create_view(c, L"open and close")) continue;
+        opened++;
+        ICoreWebView2_3* wv3 = nullptr;
+        c.webview->QueryInterface(IID_ICoreWebView2_3, (void**)&wv3);
+        if (wv3) {
+            wv3->SetVirtualHostNameToFolderMapping(L"busy.test", dir.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+            wv3->Release();
+        }
+        c.webview->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        c.webview->Navigate(L"https://busy.test/busy.html");
+        pump_ms(40 + round * 30);
+        close_view(c);
+    }
+    check(opened == 8, L"open and close: eight WebViews opened", std::to_wstring(opened));
+    pump_ms(500);
+    check(exec(v, L"1 + 1") == L"2", L"open and close: the host still answers");
+    View after;
+    bool ok = create_view(after, L"after open and close");
+    check(ok, L"open and close: a new WebView opens");
+    if (ok) close_view(after);
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -1246,6 +1284,7 @@ int wmain(int argc, wchar_t** argv)
         {L"print", test_print},
         {L"file_source", test_file_source},
         {L"drive_paths", test_drive_paths},
+        {L"open_close", test_open_close},
         {L"host_crash", test_host_crash},
     };
     for (auto& t : tests) {

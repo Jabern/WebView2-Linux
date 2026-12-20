@@ -55,6 +55,7 @@
 #include "include/cef_client.h"
 #include "include/cef_devtools_message_observer.h"
 #include "include/cef_jsdialog_handler.h"
+#include "include/wrapper/cef_helpers.h"
 #include "include/cef_permission_handler.h"
 #include "include/cef_scheme.h"
 #include "include/cef_download_handler.h"
@@ -386,6 +387,10 @@ static void stop_sync_server() {
 
 struct View;
 static std::map<uint32_t, View*> views;  // UI thread
+// The UI thread's state that code on the IO thread reads: the views (the map and its View
+// objects) and the extensions' state. The UI thread holds it while it handles a message that
+// may change them and while it removes a view; the IO thread holds it while it reads them.
+static std::recursive_mutex state_lock;
 static std::mutex filters_lock;          // View::filters is read on the IO thread
 static std::mutex virtual_hosts_lock;    // View::virtual_hosts is read on the IO thread
 
@@ -5301,6 +5306,8 @@ class BackgroundClient : public CefClient,
                             json_quote(rt->id) + ");", "", 0);
   }
   void OnDevToolsEvent(CefRefPtr<CefBrowser>, const CefString& method, const void* params, size_t size) override {
+    CEF_REQUIRE_UI_THREAD();
+    std::lock_guard<std::recursive_mutex> state(state_lock);
     std::string m = method.ToString();
     std::string text(static_cast<const char*>(params), size);
     if (m == "Runtime.bindingCalled") {
@@ -8832,6 +8839,8 @@ class ResourceRequestHandler : public CefResourceRequestHandler {
   void OnResourceLoadComplete(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                               CefRefPtr<CefRequest> request, CefRefPtr<CefResponse> response,
                               URLRequestStatus, int64_t) override {
+    CEF_REQUIRE_IO_THREAD();
+    std::lock_guard<std::recursive_mutex> state(state_lock);
     View* v = view();
     if (!v || !request || !(v->event_flags & 128)) return;
     CefRequest::HeaderMap req_hm;
@@ -8890,7 +8899,11 @@ class ResourceRequestHandler : public CefResourceRequestHandler {
   uint32_t view_;
   bool intercept_;
   std::shared_ptr<ResourceAnswer> answer_;
-  View* view() { return views.count(view_) ? views[view_] : nullptr; }
+  // on the IO thread, with state_lock held
+  View* view() {
+    auto it = views.find(view_);
+    return it != views.end() ? it->second : nullptr;
+  }
   IMPLEMENT_REFCOUNTING(ResourceRequestHandler);
 };
 
@@ -8901,7 +8914,10 @@ class VirtualHostResourceRequestHandler : public CefResourceRequestHandler {
                               CefRefPtr<CefRequest> request, CefRefPtr<CefResponse> response,
                               URLRequestStatus, int64_t) override {
     if (!request) return;
-    View* v = views.count(view_) ? views[view_] : nullptr;
+    CEF_REQUIRE_IO_THREAD();
+    std::lock_guard<std::recursive_mutex> state(state_lock);
+    auto vit = views.find(view_);
+    View* v = vit != views.end() ? vit->second : nullptr;
     if (!v || !(v->event_flags & 128)) return;
     CefRequest::HeaderMap req_hm;
     request->GetHeaderMap(req_hm);
@@ -8982,6 +8998,7 @@ class VirtualHostSchemeFactory : public CefSchemeHandlerFactory {
     for (char& c : host) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     std::string folder;
     {
+      std::lock_guard<std::recursive_mutex> state(state_lock);
       std::lock_guard<std::mutex> vlock(virtual_hosts_lock);
       for (auto& kv : views) {
         auto hit = kv.second->virtual_hosts.find(host);
@@ -9279,6 +9296,7 @@ static std::vector<DnrRule> extension_collect_dnr_rules(View* v, const std::stri
 static CefRefPtr<CefResourceRequestHandler> create_view_resource_request_handler(uint32_t view_id,
                                                                                 const std::string& url,
                                                                                 int context) {
+  std::lock_guard<std::recursive_mutex> state(state_lock);
   {
     std::string host;
     size_t scheme = url.find("://");
@@ -11090,7 +11108,9 @@ class DnrResourceRequestHandler : public CefResourceRequestHandler {
     std::string url = request->GetURL().ToString();
     std::string method = request->GetMethod().ToString();
     std::string resource_type = dnr_resource_type_name(request->GetResourceType());
-    View* v = views.count(view_) ? views[view_] : nullptr;
+    std::lock_guard<std::recursive_mutex> state(state_lock);
+    auto vit = views.find(view_);
+    View* v = vit != views.end() ? vit->second : nullptr;
     uint32_t frame_id = extension_frame_id_for(v, frame);
     if (!wr_started_) {
       wr_started_ = true;
@@ -11242,7 +11262,9 @@ class DnrResourceRequestHandler : public CefResourceRequestHandler {
       if (!wr_started_) {
         wr_started_ = true;
         wr_id_ = std::to_string(next_webrequest_id.fetch_add(1));
-        wr_frame_id_ = extension_frame_id_for(views.count(view_) ? views[view_] : nullptr, frame);
+        std::lock_guard<std::recursive_mutex> state(state_lock);
+        auto vit = views.find(view_);
+        wr_frame_id_ = extension_frame_id_for(vit != views.end() ? vit->second : nullptr, frame);
       }
       std::string base = webrequest_base_details(view_, wr_frame_id_, wr_id_, url, method, rtype, initiator_);
       if (status == UR_FAILED || status == UR_CANCELED) {
@@ -12288,8 +12310,11 @@ class Client : public CefClient,
       }
       os_notification_close(n.second.os_id);
     }
-    views.erase(view_);
-    delete v;
+    {
+      std::lock_guard<std::recursive_mutex> state(state_lock);
+      views.erase(view_);
+      delete v;
+    }
     if (views.empty() && ipc_closed) CefQuitMessageLoop();
   }
 
@@ -12602,6 +12627,8 @@ class Client : public CefClient,
                                            frame ? frame->GetURL().ToString() : "", is_navigation, false);
     }
     hlog("resource_request view=%u url=%s", view_, url.c_str());
+    CEF_REQUIRE_IO_THREAD();
+    std::lock_guard<std::recursive_mutex> state(state_lock);
     View* v = view();
     if (v) {
       std::vector<DnrRule> dnr_rules = extension_collect_dnr_rules(v, url);
@@ -12885,6 +12912,8 @@ class Client : public CefClient,
   }
 
   void OnDevToolsEvent(CefRefPtr<CefBrowser>, const CefString& method, const void* params, size_t size) override {
+    CEF_REQUIRE_UI_THREAD();
+    std::lock_guard<std::recursive_mutex> state(state_lock);
     std::string m = method.ToString();
     std::string params_text(static_cast<const char*>(params), size);
     send_msg(make_msg(WV2_CDP_EVENT, view_, 0, {m, params_text, ""}));
@@ -14044,6 +14073,8 @@ static void open_default_popup(uint32_t opener, std::string url, int width, int 
 }
 
 static void handle_msg(Msg m) {
+  CEF_REQUIRE_UI_THREAD();
+  std::lock_guard<std::recursive_mutex> state(state_lock);
   if (m.type == WV2_CREATE) {
     hlog("create view=%u parent=%s w=%s h=%s", m.view, m.str(0).c_str(), m.str(1).c_str(), m.str(2).c_str());
     View* v = new View;
