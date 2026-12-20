@@ -230,9 +230,22 @@ BOOL controller_accelerator_key( struct controller *controller, const struct msg
     return FALSE;
 }
 
+static void controller_message_dispatch( struct controller *controller, struct msg *msg );
+
+/* A message for the controller or its WebView. The application may release its last
+ * reference in an event handler: the controller (and the WebView it holds) stays until the
+ * message is handled. */
 static void controller_message( void *context, struct msg *msg )
 {
     struct controller *controller = context;
+
+    ICoreWebView2Controller4_AddRef( &controller->ICoreWebView2Controller4_iface );
+    controller_message_dispatch( controller, msg );
+    ICoreWebView2Controller4_Release( &controller->ICoreWebView2Controller4_iface );
+}
+
+static void controller_message_dispatch( struct controller *controller, struct msg *msg )
+{
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *handler;
     struct msg_writer w;
 

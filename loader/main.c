@@ -389,9 +389,20 @@ struct host *environment_host( ICoreWebView2Environment *iface )
     return impl_from_ICoreWebView2Environment12( (ICoreWebView2Environment15 *)iface )->host;
 }
 
+static void environment_message_dispatch( struct environment *env, struct msg *msg );
+
+/* The environment stays while its message is handled, whatever its handlers release */
 static void environment_message( void *context, struct msg *msg )
 {
     struct environment *env = context;
+
+    ICoreWebView2Environment15_AddRef( &env->ICoreWebView2Environment12_iface );
+    environment_message_dispatch( env, msg );
+    ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );
+}
+
+static void environment_message_dispatch( struct environment *env, struct msg *msg )
+{
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler = env->created_handler;
 
     if (msg->type != WV2_READY && msg->type != WV2_PROCESS_FAILED) return;

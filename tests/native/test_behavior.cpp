@@ -1141,6 +1141,39 @@ static void test_visibility(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// An application that releases its last references to a WebView in an event handler, as
+// apps do when a page they show finishes: the loader must not use it after that.
+static void test_release_in_handler(View& v)
+{
+    wprintf(L"== release in handler ==\n");
+    int done = 0;
+    for (int round = 0; round < 4; round++) {
+        View c;
+        if (!create_view(c, L"release in handler")) continue;
+        EventRegistrationToken token;
+        bool released = false;
+        c.webview->add_NavigationCompleted(
+            Handler<ICoreWebView2NavigationCompletedEventHandler>(
+                [&](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) {
+                    if (released) return S_OK;
+                    released = true;
+                    if (c.settings) c.settings->Release();
+                    c.webview->Release();
+                    c.controller->Close();
+                    c.controller->Release();
+                    c.settings = nullptr; c.webview = nullptr; c.controller = nullptr;
+                    return S_OK;
+                }), &token);
+        c.webview->NavigateToString(L"<html><body>release</body></html>");
+        if (wait_until([&]{ return released; }, 15000)) done++;
+        pump_ms(300);
+        close_view(c);
+    }
+    check(done == 4, L"release in handler: four WebViews released from NavigationCompleted", std::to_wstring(done));
+    check(exec(v, L"1 + 1") == L"2", L"release in handler: the loader and host still work");
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -1300,6 +1333,7 @@ int wmain(int argc, wchar_t** argv)
         {L"drive_paths", test_drive_paths},
         {L"open_close", test_open_close},
         {L"visibility", test_visibility},
+        {L"release_in_handler", test_release_in_handler},
         {L"host_crash", test_host_crash},
     };
     for (auto& t : tests) {
