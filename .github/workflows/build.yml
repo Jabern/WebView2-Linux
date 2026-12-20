@@ -2,7 +2,8 @@ name: Build
 
 # Builds Wine with the patches in wine-patches/, the WebView2 loader against it, the
 # browser host against CEF, and the tests; packages a complete Wine runtime and an add-on
-# archive. A tag v* publishes both as a GitHub release.
+# archive, and runs the tests on that runtime on a headless screen. A tag v* whose build and
+# tests pass publishes both archives as a GitHub release.
 
 on:
   push:
@@ -157,6 +158,29 @@ jobs:
             dist/*.tar.xz
             dist/SHA256SUMS
           if-no-files-found: error
+
+      - name: Install what the tests run on
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            mutter xwayland dbus dbus-x11 x11-utils xdotool python3-pil python3-gi gir1.2-glib-2.0 \
+            libnss3 libgbm1 libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libcups2t64 \
+            libxcomposite1 libxdamage1 libxrandr2 libpango-1.0-0 libcairo2 libdrm2 libxkbcommon0 \
+            fonts-dejavu-core
+
+      - name: Run the tests
+        timeout-minutes: 60
+        run: |
+          R="wine-${WINE_TAG#wine-}-webview2-linux-$VERSION-x86_64"
+          WINE="$GITHUB_WORKSPACE/dist/$R/bin/wine" WINEPREFIX="$RUNNER_TEMP/wv2prefix" \
+            WV2_TEST_TMP="$RUNNER_TEMP/wv2-tests" sh tests/native/run_headless.sh
+
+      - name: Upload the test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-logs-${{ env.VERSION }}
+          path: tests/native/artifacts
+          if-no-files-found: ignore
 
   release:
     name: Publish the release

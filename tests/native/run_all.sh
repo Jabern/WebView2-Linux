@@ -22,9 +22,13 @@ echo "== rendering smoke test =="
 python3 "$HERE/verify_smoke.py" --wine "$WINE" --prefix "$WINEPREFIX" \
     --log "$ART/smoke.log" --shot "$ART/smoke.png" | tee "$ART/smoke.out"
 
-echo "== input and resize test =="
-python3 "$HERE/verify_input.py" --wine "$WINE" --prefix "$WINEPREFIX" \
-    --log "$ART/input.log" | tee "$ART/input.out"
+if [ -n "${WV2_SKIP_INPUT:-}" ]; then
+    echo "== input and resize test: skipped (WV2_SKIP_INPUT) =="
+else
+    echo "== input and resize test =="
+    python3 "$HERE/verify_input.py" --wine "$WINE" --prefix "$WINEPREFIX" \
+        --log "$ART/input.log" | tee "$ART/input.out"
+fi
 
 echo "== API test =="
 set +e

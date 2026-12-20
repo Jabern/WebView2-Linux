@@ -23,16 +23,18 @@ WINE=/path/to/wine/bin/wine tests/native/run_all.sh
 ```
 
 The tests open windows and click into them. To keep them off your desktop, run them on
-a screen of their own, for example a headless mutter:
+a screen of their own, as CI does:
 
 ```bash
-WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--password-store=basic \
-  dbus-run-session -- mutter --wayland --headless --virtual-monitor 1920x1080 \
-  --wayland-display wv2-tests -- sh -c 'xdpyinfo >/dev/null; WINE=/path/to/wine/bin/wine tests/native/run_all.sh'
+WINE=/path/to/wine/bin/wine tests/native/run_headless.sh
 ```
 
-A new D-Bus session starts a desktop wallet that nobody can unlock, and Chromium waits on it
-before loading cookies: `--password-store=basic` keeps the browser from asking it.
+It runs the suite in a headless mutter (with Xwayland), on a new D-Bus session with a small
+notification service (`tests/native/notify_service.py`), and passes
+`--password-store=basic` to the browser: a new D-Bus session starts a desktop wallet that
+nobody can unlock, and Chromium would wait on it before loading cookies. Keys typed on a
+headless screen are lost, so the input and resize test is skipped there (`WV2_SKIP_INPUT`).
+It needs mutter, Xwayland, `xdpyinfo`, `xdotool` and Python's `gi` and `PIL`.
 
 It builds the tests, creates a test prefix (in `$WV2_TEST_TMP`, by default
 `/tmp/wv2-tests`, or `WINEPREFIX` if set), and runs:

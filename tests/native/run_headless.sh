@@ -1,0 +1,34 @@
+#!/bin/sh
+# Copyright 2026 Jabern
+# SPDX-License-Identifier: LGPL-2.1-or-later
+#
+# Run the native test suite, or another command, on a screen of its own with no desktop:
+# headless mutter with Xwayland, a session bus with a notification service, and no keyring.
+#   WINE=/path/to/runtime/bin/wine tests/native/run_headless.sh [command...]
+# The input test types keys, which the headless screen loses, so it is skipped.
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+[ $# -gt 0 ] || set -- sh "$HERE/run_all.sh"
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -w "${XDG_RUNTIME_DIR:-/nonexistent}" ]; then
+    XDG_RUNTIME_DIR=$(mktemp -d); chmod 700 "$XDG_RUNTIME_DIR"; export XDG_RUNTIME_DIR
+fi
+INNER=$(mktemp)
+cat > "$INNER" <<'INNER_EOF'
+#!/bin/sh
+# wait for Xwayland, start the notification service, run the command
+i=0; until xdpyinfo >/dev/null 2>&1 || [ $i -ge 30 ]; do sleep 1; i=$((i + 1)); done
+python3 -I "$WV2_HERE/notify_service.py" & np=$!
+sleep 1
+"$@"; rc=$?
+kill $np 2>/dev/null
+exit $rc
+INNER_EOF
+chmod +x "$INNER"
+set +e
+env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY WV2_HERE="$HERE" WV2_SKIP_INPUT=1 \
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--password-store=basic \
+    dbus-run-session -- mutter --wayland --headless --virtual-monitor 1920x1080 \
+    --wayland-display "wv2-test-$$" -- "$INNER" "$@"
+rc=$?
+rm -f "$INNER"
+exit $rc
