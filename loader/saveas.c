@@ -257,7 +257,7 @@ struct save_as_op
     WCHAR *mime, *title, *url, *path;
     COREWEBVIEW2_SAVE_AS_KIND kind;
     BOOL is_html, writing;
-    BOOL in_event;   /* an event's handlers or deferrals still hold op */
+    BOOL in_event;   /* an event's handlers or deferrals, or the file dialog, still hold op */
 };
 
 struct save_as
@@ -480,7 +480,19 @@ static void op_showing_done( void *context, struct save_as_args *args )
     }
     if (!args->suppress)
     {
-        if (!show_dialog( op ))
+        BOOL chosen;
+
+        /* the dialog runs a message loop, where the WebView may close or its browser go away:
+           save_as_destroy then leaves the op to us, as during the event */
+        op->in_event = TRUE;
+        chosen = show_dialog( op );
+        op->in_event = FALSE;
+        if (!op->owner)
+        {
+            op_finish( op, HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), COREWEBVIEW2_SAVE_AS_UI_RESULT_CANCELLED );
+            return;
+        }
+        if (!chosen)
         {
             op_finish( op, S_OK, COREWEBVIEW2_SAVE_AS_UI_RESULT_CANCELLED );
             return;

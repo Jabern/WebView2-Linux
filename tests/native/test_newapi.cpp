@@ -1231,6 +1231,79 @@ static void test_controller_options(ICoreWebView2Environment* env, HWND hwnd)
     env10->Release();
 }
 
+// Save As: the WebView closes while its file dialog is open. The dialog returns into an
+// operation that must still exist, and the completion handler runs once.
+struct SaveAsCount : ICoreWebView2ShowSaveAsUICompletedHandler {
+    UNKNOWN_IMPL() QI_ANY()
+    int calls = 0;
+    HRESULT hr = E_PENDING;
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT h, COREWEBVIEW2_SAVE_AS_UI_RESULT) override {
+        calls++; hr = h; return S_OK;
+    }
+};
+static HWND g_saveas_dialog;
+static BOOL CALLBACK find_dialog(HWND hwnd, LPARAM)
+{
+    WCHAR cls[64];
+    if (GetClassNameW(hwnd, cls, 64) && !wcscmp(cls, L"#32770") && IsWindowVisible(hwnd)) {
+        g_saveas_dialog = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+static ICoreWebView2Controller* g_saveas_controller;
+static int g_saveas_stage;
+static void CALLBACK saveas_timer(HWND, UINT, UINT_PTR, DWORD)
+{
+    g_saveas_dialog = nullptr;
+    EnumThreadWindows(GetCurrentThreadId(), find_dialog, 0);
+    if (!g_saveas_dialog) return;
+    if (g_saveas_stage == 0 && g_saveas_controller) {
+        g_saveas_stage = 1;
+        g_saveas_controller->Close();   // inside the dialog's message loop
+    } else if (g_saveas_stage == 1) {
+        g_saveas_stage = 2;
+        PostMessageW(g_saveas_dialog, WM_COMMAND, IDCANCEL, 0);
+    }
+}
+
+static void test_save_as_close(ICoreWebView2Environment* env, HWND hwnd, ICoreWebView2* main_wv)
+{
+    ControllerDone* cd = new ControllerDone();
+    env->CreateCoreWebView2Controller(hwnd, cd);
+    wait_for([&] { return cd->done; }, 60000);
+    if (!cd->controller) { check(false, L"save as close: controller"); cd->Release(); return; }
+    ICoreWebView2* wv = nullptr;
+    cd->controller->get_CoreWebView2(&wv);
+    NavDone* nav = new NavDone();
+    EventRegistrationToken tok;
+    wv->add_NavigationCompleted(nav, &tok);
+    wv->NavigateToString(L"<title>save</title><p>save</p>");
+    wait_for([&] { return nav->count > 0; }, 20000);
+    ICoreWebView2_25* wv25 = nullptr;
+    wv->QueryInterface(IID_ICoreWebView2_25, (void**)&wv25);
+    SaveAsCount* done = new SaveAsCount();
+    g_saveas_controller = cd->controller;
+    g_saveas_stage = 0;
+    UINT_PTR timer = SetTimer(nullptr, 0, 300, saveas_timer);
+    HRESULT hr = wv25 ? wv25->ShowSaveAsUI(done) : E_NOINTERFACE;
+    wait_for([&] { return g_saveas_stage == 2 && done->calls > 0; }, 20000);
+    wait_for([] { return false; }, 1000);
+    KillTimer(nullptr, timer);
+    g_saveas_controller = nullptr;
+    check(SUCCEEDED(hr) && g_saveas_stage == 2, L"save as close: the dialog opened and the WebView closed under it",
+          std::to_wstring(g_saveas_stage));
+    check(done->calls == 1, L"save as close: the completion handler ran once", std::to_wstring(done->calls));
+    check(FAILED(done->hr), L"save as close: it reports the WebView gone", hexs(done->hr));
+    done->Release();
+    if (wv25) wv25->Release();
+    wv->Release();
+    nav->Release();
+    cd->controller->Release();
+    cd->Release();
+    check(run_script(main_wv, L"1 + 1") == L"2", L"save as close: the loader still works");
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1266,6 +1339,11 @@ int wmain(int argc, wchar_t** argv)
     wait_for([&] { return nav->count > 0; }, 60000);
     check(nav->count > 0, L"page loaded");
 
+    if (argc > 1 && !wcscmp(argv[1], L"save_as_close")) {   // just this one
+        test_save_as_close(ed->env, hwnd, wv);
+        wprintf(L"NEWAPI TEST SUMMARY passes=%d failures=%d\n", g_passes, g_failures);
+        return g_failures ? 1 : 0;
+    }
     test_versions(ed->env, cd->controller, wv);
     test_find(ed->env, wv);
     test_file_system_handles(ed->env, wv, nav);
@@ -1276,6 +1354,7 @@ int wmain(int argc, wchar_t** argv)
     test_workers(wv, nav);
     test_service_workers(wv, nav);
     test_controller_options(ed->env, hwnd);
+    test_save_as_close(ed->env, hwnd, wv);
 
     wprintf(L"NEWAPI TEST SUMMARY passes=%d failures=%d\n", g_passes, g_failures);
     fflush(stdout);
