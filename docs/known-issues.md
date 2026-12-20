@@ -3,6 +3,13 @@
 Behaviour that still differs from Microsoft's WebView2, from a review against the WebView2
 documentation. Fixes are welcome; each item says what an application would notice.
 
+## Security
+
+- **The browser runs without Chromium's sandbox.** Its renderer processes have the rights of
+  the user running the application, so a bug in the renderer that a web page exploits is not
+  contained as it is on Windows. Show content you trust, as you would in any embedded
+  browser that is not sandboxed.
+
 ## Can break applications
 
 - **A window opened through `NewWindowRequested` has no link to the page that opened it.**
@@ -22,9 +29,9 @@ documentation. Fixes are welcome; each item says what an application would notic
   the application cancels.
 - `fetch()` requests are reported with the `XML_HTTP_REQUEST` resource context, and a
   `WebResourceRequested` filter for `FETCH` also takes `XMLHttpRequest` requests.
-- After `Close()`, pending `ExecuteScript` and DevTools Protocol calls fail with
-  `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`; other pending calls (`CapturePreview`,
-  `PrintToPdf`, cookies) do not complete.
+- After `Close()`, pending `ExecuteScript`, DevTools Protocol, `CapturePreview`, `PrintToPdf`,
+  `Print` and `GetFavicon` calls fail with `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`; pending
+  cookie calls do not complete. (When the browser process is gone, all of them fail.)
 - `Print()` prints through the CUPS `lp` command; without CUPS it reports
   `PRINTER_UNAVAILABLE`. Of the print settings it applies the printer, copies, orientation,
   page size and ranges, margins, scale, backgrounds and headers and footers.

@@ -312,6 +312,8 @@ BOOL frames_have_permission_handlers( struct list *frames );
 BOOL frame_obj_has_permission_handlers( struct list *frames, UINT32 id );
 void frame_obj_permission_requested( struct list *frames, UINT32 id, IUnknown *args );
 void frames_clear( struct list *frames );
+IDispatch *frame_obj_host_object( struct list *frames, UINT32 id, const WCHAR *name, const WCHAR *origin );
+WCHAR *origin_normalize( const WCHAR *origin );
 void frame_obj_destroy( struct list *frames, UINT32 id );
 void frame_obj_update_name( struct list *frames, UINT32 id, const WCHAR *name );
 HRESULT frame_created_args_create( ICoreWebView2Frame *frame, ICoreWebView2FrameCreatedEventArgs **out );

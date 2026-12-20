@@ -209,7 +209,7 @@ HRESULT webview_register_host_object( struct webview *webview, IDispatch *object
 {
     static LONG next_id;
     struct host_object *entry;
-    WCHAR buf[32];
+    WCHAR buf[64];
 
     if (!webview || !object || !name) return E_POINTER;
     *name = NULL;
@@ -219,7 +219,15 @@ HRESULT webview_register_host_object( struct webview *webview, IDispatch *object
         if (entry->name[0] == '@' && V_VT( &entry->object ) == VT_DISPATCH && V_DISPATCH( &entry->object ) == object)
             return (*name = wcsdup( entry->name )) ? S_OK : E_OUTOFMEMORY;
     }
-    swprintf( buf, ARRAY_SIZE(buf), L"@%ld", InterlockedIncrement( &next_id ) );
+    /* a name script cannot guess, so that it reaches only what it was given */
+    {
+        GUID guid;
+        if (FAILED(CoCreateGuid( &guid ))) memset( &guid, 0, sizeof(guid) );
+        swprintf( buf, ARRAY_SIZE(buf), L"@%08lx%04x%04x%02x%02x%02x%02x%02x%02x%02x%02x%lx",
+                  guid.Data1, guid.Data2, guid.Data3, guid.Data4[0], guid.Data4[1], guid.Data4[2],
+                  guid.Data4[3], guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7],
+                  InterlockedIncrement( &next_id ) );
+    }
     if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
     entry->name = wcsdup( buf );
     if (!entry->name) { free( entry ); return E_OUTOFMEMORY; }
@@ -428,26 +436,40 @@ static void web_resource_requested( struct webview *webview, const struct msg *m
     free( headers );
 }
 
+/* As WebView2 has it: the WebView's host objects are for its top-level document, a frame's
+ * for the frame's documents whose origin it lists. Objects returned to script, "@" and a
+ * name script cannot guess, are for any of them. */
 static void host_object_called( struct webview *webview, const struct msg *msg )
 {
     char *name = msg_str( msg, 0 ), *member = msg_str( msg, 1 ), *args = msg_str( msg, 2 ), *result = NULL;
     char *error = NULL;
-    struct host_object *object, *found = NULL;
+    UINT32 frame_id = msg->count > 3 ? (UINT32)msg_int( msg, 3 ) : 0;
+    WCHAR *origin = msg->count > 4 ? msg_wstr( msg, 4 ) : NULL;
+    struct host_object *object;
+    IDispatch *found = NULL;
     struct msg_writer w;
     WCHAR *wname;
     HRESULT hr = E_FAIL;
 
     if (name && (wname = utf8_to_wstr( name, -1 )))
     {
-        LIST_FOR_EACH_ENTRY( object, &webview->host_objects, struct host_object, entry )
-            if (!wcscmp( object->name, wname )) found = object;
+        if (!frame_id || wname[0] == '@')
+        {
+            LIST_FOR_EACH_ENTRY( object, &webview->host_objects, struct host_object, entry )
+                if (!wcscmp( object->name, wname ) && V_VT( &object->object ) == VT_DISPATCH)
+                    found = V_DISPATCH( &object->object );
+            if (found) IDispatch_AddRef( found );
+        }
+        else found = frame_obj_host_object( &webview->frames, frame_id, wname, origin );
         free( wname );
     }
     if (!settings_flag( webview->settings, SETTING_HOST_OBJECTS ))
         error = strdup( "host objects are not allowed" );
-    else if (found && V_VT( &found->object ) == VT_DISPATCH && V_DISPATCH( &found->object ))
-        hr = host_object_call( V_DISPATCH( &found->object ), member, args, webview, &result, &error );
+    else if (found)
+        hr = host_object_call( found, member, args, webview, &result, &error );
     else error = strdup( "no such host object" );
+    if (found) IDispatch_Release( found );
+    free( origin );
 
     TRACE( "%s.%s(%s) -> %#lx %s\n", debugstr_a( name ), debugstr_a( member ), debugstr_a( args ), hr,
            debugstr_a( SUCCEEDED(hr) ? result : error ) );

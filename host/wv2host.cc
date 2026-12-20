@@ -309,15 +309,33 @@ static bool fd_read_string(int fd, std::string* s, uint32_t max) {
 
 static std::string json_quote(const std::string& s);
 
+static void sync_call_ui(int fd, int browser_id, std::string frame_ident, std::string object,
+                         std::string member, std::string args);
+
+// A synchronous call from a renderer: which browser and frame it comes from, as the renderer
+// knows them, then the call. Answered once the application has.
 static void sync_serve_one(int fd) {
-  uint32_t view = 0;
-  std::string object, member, args;
-  if (!fd_read_all(fd, &view, 4) || !fd_read_string(fd, &object, 1 << 20) ||
-      !fd_read_string(fd, &member, 1 << 20) || !fd_read_string(fd, &args, 256u << 20)) {
+  int32_t browser_id = 0;
+  std::string frame_ident, object, member, args;
+  if (!fd_read_all(fd, &browser_id, 4) || !fd_read_string(fd, &frame_ident, 1024) ||
+      !fd_read_string(fd, &object, 1 << 20) || !fd_read_string(fd, &member, 1 << 20) ||
+      !fd_read_string(fd, &args, 256u << 20)) {
     close(fd);
     return;
   }
-  request_async(make_msg(WV2_HOST_OBJECT_CALL, view, 0, {object, member, args}), [fd](const Msg& reply) {
+  CefPostTask(TID_UI, base::BindOnce(&sync_call_ui, fd, browser_id, frame_ident, object, member, args));
+}
+
+static void sync_reply(int fd, const Msg& reply);
+
+static void sync_call_send(int fd, uint32_t view, uint32_t frame_id, const std::string& url, const std::string& object,
+                           const std::string& member, const std::string& args) {
+  request_async(make_msg(WV2_HOST_OBJECT_CALL, view, 0, {object, member, args, std::to_string(frame_id), url}),
+                [fd](const Msg& reply) { sync_reply(fd, reply); });
+}
+
+static void sync_reply(int fd, const Msg& reply) {
+  {
     bool ok = reply.num(0) != 0;
     std::string json = std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"v\":" +
         (ok ? (reply.str(1).empty() ? std::string("null") : reply.str(1))
@@ -325,7 +343,7 @@ static void sync_serve_one(int fd) {
     uint32_t len = json.size();
     if (fd_write_all(fd, &len, 4)) fd_write_all(fd, json.data(), json.size());
     close(fd);
-  });
+  }
 }
 
 static void start_sync_server() {
@@ -620,7 +638,8 @@ struct View {
   // AreHostObjectsAllowed
   bool script_enabled = true, script_applied = true, web_messages = true, host_objects_allowed = true;
   std::vector<ResourceFilter> filters;           // filters_lock
-  std::vector<std::string> host_objects;
+  std::vector<std::string> host_objects;                  // the top-level document's
+  std::map<uint32_t, std::vector<std::string>> frame_host_objects;  // an iframe's, by frame id
   std::string bootstrap_id;                      // the chrome.webview script on new documents
   std::map<int, uint32_t> script_requests;       // DevTools message id -> Wine request
   std::map<int, uint32_t> document_script_requests;
@@ -2278,9 +2297,10 @@ static std::string bootstrap_script(const View* view) {
   return R"JS((() => {
   // Host objects added in quick succession can leave several versions of this script
   // registered; they run oldest first, so a later one only updates the names.
+  const topLevel = (() => { try { return window === window.top; } catch (_) { return false; } })();
   if (window.chrome && window.chrome.webview) {
     if (window.__wv2) {
-      window.__wv2.names()JS" + names + R"JS();
+      if (topLevel) window.__wv2.names()JS" + names + R"JS();
       window.__wv2.settings()JS" + (view->web_messages ? "true" : "false") + R"JS();
     }
     return;
@@ -2296,7 +2316,8 @@ static std::string bootstrap_script(const View* view) {
   window.__wv2_ext_install((payload) => binding(JSON.stringify(payload)));
   )JS" + extension_fetch_rewrite_js() + R"JS(
   )JS" + R"JS(
-  const names = new Set()JS" + names + R"JS();
+  // the WebView's host objects are the top-level document's; an iframe's come from its frame
+  const names = new Set(topLevel ? )JS" + names + R"JS( : []);
   const viewId = )JS" + std::to_string(view->id) + R"JS(;
   let webMessagesEnabled = )JS" + (view->web_messages ? "true" : "false") + R"JS(;
   const pending = new Map();
@@ -3283,6 +3304,13 @@ static void save_as_start(View* v, uint32_t req, int kind, const std::string& pa
   });
 }
 
+// a frame's host object names, for its script
+static std::string frame_names_js(const std::vector<std::string>& names) {
+  std::string list = "[";
+  for (size_t i = 0; i < names.size(); i++) list += (i ? "," : "") + json_quote(names[i]);
+  return "window.__wv2 && window.__wv2.names(" + list + "])";
+}
+
 static void run_in_page(View* view, const std::string& js) {
   if (view->browser) view->browser->GetMainFrame()->ExecuteJavaScript(js, "", 0);
 }
@@ -3299,6 +3327,16 @@ static CefRefPtr<CefFrame> view_frame(View* v, uint32_t frame_id) {
 }
 
 static std::string random_token();
+
+// an iframe's host object names, for a new document of it (script context_id)
+static void give_frame_names(View* v, uint32_t frame_id, int context_id) {
+  auto it = v->frame_host_objects.find(frame_id);
+  if (!frame_id || it == v->frame_host_objects.end() || it->second.empty()) return;
+  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+  p->SetString("expression", frame_names_js(it->second));
+  p->SetInt("contextId", context_id);
+  devtools_call(v, "Runtime.evaluate", p, nullptr);
+}
 
 // Sends each frame a token, which it returns from its own
 // script context: that context's frame is then known to be this frame. Sent when a context
@@ -3327,6 +3365,26 @@ static void run_in_frame(View* v, uint32_t frame_id, const std::string& js) {
 static void run_in_frame_by_view(uint32_t view_id, uint32_t frame_id, std::string js) {
   auto it = views.find(view_id);
   if (it != views.end()) run_in_frame(it->second, frame_id, js);
+}
+
+// A synchronous host object call, from the frame the renderer named
+static void sync_call_ui(int fd, int browser_id, std::string frame_ident, std::string object,
+                         std::string member, std::string args) {
+  for (const auto& kv : views) {
+    View* v = kv.second;
+    if (!v || !v->browser || v->browser->GetIdentifier() != browser_id) continue;
+    CefRefPtr<CefFrame> main = v->browser->GetMainFrame();
+    uint32_t frame_id = 0;
+    if (!main || main->GetIdentifier().ToString() != frame_ident) {
+      auto fit = v->frame_ids.find(frame_ident);
+      if (fit == v->frame_ids.end()) break;
+      frame_id = fit->second;
+    }
+    CefRefPtr<CefFrame> frame = view_frame(v, frame_id);
+    sync_call_send(fd, v->id, frame_id, frame ? unmap_file_url(frame->GetURL().ToString()) : "", object, member, args);
+    return;
+  }
+  sync_reply(fd, make_msg(WV2_HOST_OBJECT_RESULT, 0, 0, {"0", "the WebView is gone"}));
 }
 
 // Runs an extension's script in a frame: in the extension's content-script world there, and in
@@ -12816,6 +12874,10 @@ class Client : public CefClient,
           }
           if (v && aux && aux->GetBool("isDefault") && !v->devtools_frames.count(frame_ident))
             CefPostTask(TID_UI, base::BindOnce(&send_frame_hellos, view_));
+          if (v && aux && aux->GetBool("isDefault")) {
+            auto known = v->devtools_frames.find(frame_ident);
+            if (known != v->devtools_frames.end()) give_frame_names(v, known->second, context_id);
+          }
           if (v && !frame_ident.empty()) {
             for (const auto& kv : v->frame_identifiers)
               if (kv.second == frame_ident) { frame_id = kv.first; break; }
@@ -12929,6 +12991,7 @@ class Client : public CefClient,
       if (hit == v->hello_tokens.end() || cit == v->contexts.end() || !cit->second.is_default) return;
       std::string ident = cit->second.frame_ident;
       v->devtools_frames[ident] = hit->second;
+      give_frame_names(v, hit->second, context_id);
       v->hello_tokens.erase(hit);
       // calls that came before their frame was known
       std::deque<std::pair<std::string, int>> calls;
@@ -13168,8 +13231,11 @@ class Client : public CefClient,
     int id = d->GetInt("id");
     uint32_t view_id = view_;
     std::string args = CefWriteJSON(d->GetValue("a"), JSON_WRITER_DEFAULT).ToString();
+    CefRefPtr<CefFrame> call_frame = view_frame(v, frame_id);
+    std::string call_url = call_frame ? unmap_file_url(call_frame->GetURL().ToString()) : "";
     request_async(make_msg(WV2_HOST_OBJECT_CALL, view_, 0,
-                           {d->GetString("o").ToString(), d->GetString("m").ToString(), args}),
+                           {d->GetString("o").ToString(), d->GetString("m").ToString(), args,
+                            std::to_string(frame_id), call_url}),
                   [view_id, id, frame_id](const Msg& reply) {
                     std::string js = "window.__wv2 && window.__wv2.resolve(" + std::to_string(id) + "," +
                                      (reply.num(0) ? "true," + (reply.str(1).empty() ? std::string("null") : reply.str(1))
@@ -14072,6 +14138,13 @@ static void handle_msg(Msg m) {
       run_in_page(v, "window.__wv2 && window.__wv2.names(" + list + "])");
       break;
     }
+    case WV2_SET_FRAME_HOST_OBJECTS: {
+      uint32_t frame_id = static_cast<uint32_t>(m.num(0));
+      std::vector<std::string> names(m.fields.begin() + (m.fields.empty() ? 0 : 1), m.fields.end());
+      v->frame_host_objects[frame_id] = names;
+      if (CefRefPtr<CefFrame> frame = view_frame(v, frame_id)) frame->ExecuteJavaScript(frame_names_js(names), "", 0);
+      break;
+    }
     case WV2_ADD_RESOURCE_FILTER: {
       hlog("add_resource_filter view=%u filter=%s", m.view, m.str(0).c_str());
       std::lock_guard<std::mutex> lock(filters_lock);
@@ -14919,8 +14992,15 @@ class HostSyncV8Handler : public CefV8Handler {
       exception = "Error: synchronous host object calls are not available";
       return true;
     }
-    uint32_t view = args[0]->IsUInt() ? args[0]->GetUIntValue() : (uint32_t)args[0]->GetIntValue();
-    bool ok = fd_write_all(fd, &view, 4);
+    // where the call comes from, as this renderer knows it: never what the page passes
+    CefRefPtr<CefV8Context> context = CefV8Context::GetCurrentContext();
+    CefRefPtr<CefBrowser> browser = context ? context->GetBrowser() : nullptr;
+    CefRefPtr<CefFrame> frame = context ? context->GetFrame() : nullptr;
+    int32_t browser_id = browser ? browser->GetIdentifier() : 0;
+    std::string frame_ident = frame ? frame->GetIdentifier().ToString() : "";
+    uint32_t ident_len = frame_ident.size();
+    bool ok = fd_write_all(fd, &browser_id, 4) && fd_write_all(fd, &ident_len, 4) &&
+              fd_write_all(fd, frame_ident.data(), frame_ident.size());
     for (int i = 1; ok && i < 4; i++) {
       std::string s = args[i]->GetStringValue().ToString();
       uint32_t len = s.size();

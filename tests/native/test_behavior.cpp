@@ -933,6 +933,115 @@ static void test_host_crash(View&)
 }
 
 // ---------------------------------------------------------------------------
+// Host objects as WebView2 has them: the WebView's are for the top-level document only;
+// a frame's are for the frame, for the origins they were added for.
+static std::wstring exec_frame(ICoreWebView2Frame2* frame, const std::wstring& js, int timeout_ms = 10000)
+{
+    bool done = false;
+    std::wstring out = L"<timeout>";
+    frame->ExecuteScript(js.c_str(), Handler<ICoreWebView2ExecuteScriptCompletedHandler>(
+        [&](HRESULT hr, LPCWSTR json) { out = FAILED(hr) ? L"<error>" : (json ? json : L""); done = true; return S_OK; }));
+    wait_until([&]{ return done; }, timeout_ms);
+    return out;
+}
+
+static std::wstring exec_frame_async(ICoreWebView2Frame2* frame, const std::wstring& js)
+{
+    exec_frame(frame, L"window.__r = undefined; " + js);
+    std::wstring r;
+    wait_until([&]{
+        r = exec_frame(frame, L"window.__r === undefined ? '__pending' : window.__r");
+        return r != L"\"__pending\"";
+    }, 10000);
+    return r;
+}
+
+static void test_host_objects(View& v)
+{
+    wprintf(L"== host objects ==\n");
+    CLSID clsid;
+    IDispatch* dict = nullptr;
+    if (FAILED(CLSIDFromProgID(L"Scripting.Dictionary", &clsid)) ||
+        FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_IDispatch, (void**)&dict))) {
+        check(false, L"host objects: Scripting.Dictionary");
+        return;
+    }
+    VARIANT var;
+    VariantInit(&var);
+    V_VT(&var) = VT_DISPATCH;
+    V_DISPATCH(&var) = dict;
+    check(SUCCEEDED(v.webview->AddHostObjectToScript(L"dict", &var)), L"host objects: AddHostObjectToScript");
+
+    std::vector<ICoreWebView2Frame2*> frames;
+    ICoreWebView2_4* wv4 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_4, (void**)&wv4);
+    EventRegistrationToken token = {};
+    if (wv4) wv4->add_FrameCreated(Handler<ICoreWebView2FrameCreatedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2FrameCreatedEventArgs* args) {
+            ICoreWebView2Frame* f = nullptr;
+            ICoreWebView2Frame2* f2 = nullptr;
+            if (SUCCEEDED(args->get_Frame(&f)) && f) {
+                if (SUCCEEDED(f->QueryInterface(IID_ICoreWebView2Frame2, (void**)&f2)) && f2) frames.push_back(f2);
+                f->Release();
+            }
+            return S_OK;
+        }), &token);
+
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring dir = std::wstring(temp) + L"wv2_behavior_files";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring parent = dir + L"\\hostobj.html", child = dir + L"\\hostobj_child.html";
+    write_temp_file(child, "<html><body>child</body></html>");
+    write_temp_file(parent, "<html><body>parent<iframe src=\"hostobj_child.html\"></iframe></body></html>");
+    std::wstring url = L"file:///" + parent;
+    for (auto& c : url) if (c == L'\\') c = L'/';
+    check(navigate(v, url), L"host objects: page loads");
+    check(wait_until([&]{ return !frames.empty(); }, 5000), L"host objects: FrameCreated");
+
+    std::wstring r = exec_async(v, L"(async () => { try { window.__r = 'count:' + "
+        L"(await chrome.webview.hostObjects.dict.Count); } catch (e) { window.__r = 'err:' + e.message; } })()");
+    check(r == L"\"count:0\"", L"host objects: the top-level document calls the WebView's", r);
+    r = exec(v, L"'sync:' + chrome.webview.hostObjects.sync.dict.Count");
+    check(r == L"\"sync:0\"", L"host objects: synchronous call from the top-level document", r);
+
+    if (!frames.empty()) {
+        ICoreWebView2Frame2* frame = frames[0];
+        wait_until([&]{ return exec_frame(frame, L"document.readyState") == L"\"complete\""; }, 5000);
+        // any name gives a proxy, as in WebView2; the call fails
+        r = exec_frame_async(frame, L"(async () => { try { window.__r = 'count:' + "
+            L"(await chrome.webview.hostObjects.dict.Count); } catch (e) { window.__r = 'err'; } })()");
+        check(r == L"\"err\"", L"host objects: an iframe cannot call the WebView's", r);
+        r = exec_frame(frame, L"typeof chrome.webview.hostObjects.sync.dict");
+        check(r == L"\"undefined\"", L"host objects: an iframe has no synchronous proxy for them", r);
+
+        LPCWSTR file_origin[] = {L"file://"};
+        check(SUCCEEDED(frame->AddHostObjectToScriptWithOrigins(L"fdict", &var, 1, file_origin)),
+              L"host objects: AddHostObjectToScriptWithOrigins");
+        r = exec_frame_async(frame, L"(async () => { try { window.__r = 'count:' + "
+            L"(await chrome.webview.hostObjects.fdict.Count); } catch (e) { window.__r = 'err:' + e.message; } })()");
+        check(r == L"\"count:0\"", L"host objects: the iframe calls its own, for its origin", r);
+
+        LPCWSTR other_origin[] = {L"https://example.com"};
+        frame->AddHostObjectToScriptWithOrigins(L"odict", &var, 1, other_origin);
+        r = exec_frame_async(frame, L"(async () => { try { window.__r = 'count:' + "
+            L"(await chrome.webview.hostObjects.odict.Count); } catch (e) { window.__r = 'err'; } })()");
+        check(r == L"\"err\"", L"host objects: not for an origin it was not added for", r);
+
+        LPCWSTR bad_origin[] = {L"not an origin"};
+        check(frame->AddHostObjectToScriptWithOrigins(L"bad", &var, 1, bad_origin) == E_INVALIDARG,
+              L"host objects: a malformed origin fails");
+        r = exec_async(v, L"(async () => { try { window.__r = 'count:' + "
+            L"(await chrome.webview.hostObjects.fdict.Count); } catch (e) { window.__r = 'err'; } })()");
+        check(r == L"\"err\"", L"host objects: the top-level document cannot call the iframe's", r);
+    }
+    for (auto* f : frames) f->Release();
+    if (wv4) { wv4->remove_FrameCreated(token); wv4->Release(); }
+    v.webview->RemoveHostObjectFromScript(L"dict");
+    VariantClear(&var);
+}
+
+// ---------------------------------------------------------------------------
 // A request the application does not answer in WebResourceRequested goes to the network as
 // the application left it: Response is null until set, header and address changes reach
 // the server
@@ -1083,6 +1192,7 @@ int wmain(int argc, wchar_t** argv)
         {L"resource_filters", test_resource_filters},
         {L"resource_network", test_resource_network},
         {L"message_source", test_message_source},
+        {L"host_objects", test_host_objects},
         {L"json", test_json},
         {L"script_dialogs", test_script_dialogs},
         {L"close", test_close},

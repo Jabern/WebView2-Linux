@@ -90,7 +90,8 @@ enum wv2_msg
     WV2_HISTORY_CHANGED,    /* can go back, can go forward */
     WV2_TITLE_CHANGED,      /* title */
     WV2_SCRIPT_RESULT,      /* req; ok, JSON result or error message */
-    WV2_HOST_OBJECT_CALL,   /* req; object, member, JSON array of arguments -> WV2_HOST_OBJECT_RESULT */
+    WV2_HOST_OBJECT_CALL,   /* req; object, member, JSON array of arguments, frame id, frame origin
+                               -> WV2_HOST_OBJECT_RESULT */
     WV2_RESOURCE_REQUEST,   /* req; url, method, headers -> WV2_REPLY: 1, status, reason, headers, body or 0[, url, method, headers] */
     WV2_NEW_WINDOW,         /* req; url, user initiated -> WV2_REPLY: handled */
     WV2_ACCELERATOR_KEY,    /* req; key down (0/1), Windows virtual key, modifiers, repeat -> WV2_REPLY: handled */
@@ -143,6 +144,7 @@ enum wv2_msg
     WV2_SHARED_WORKER,      /* worker id, script URL */
     WV2_SW_LIST_RESULT,     /* (reply) */
     WV2_FIND_RESULT,        /* match count, active match ordinal (1-based, 0 none), final update (0/1) */
+    WV2_SET_FRAME_HOST_OBJECTS, /* frame id, names... */
 };
 
 /* modifiers of WV2_ACCELERATOR_KEY */

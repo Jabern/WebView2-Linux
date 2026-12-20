@@ -14,6 +14,16 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(webview2);
 
+/* A host object added to an iframe, for the origins listed */
+struct frame_host_object
+{
+    struct list entry;
+    WCHAR *name;
+    VARIANT object;
+    WCHAR **origins;    /* normalized; "*" is every origin */
+    UINT32 count;
+};
+
 struct frame_obj
 {
     ICoreWebView2Frame8 iface;
@@ -28,6 +38,7 @@ struct frame_obj
     BOOL registered;
     struct list *owner_list;
     struct list entry;
+    struct list host_objects;   /* struct frame_host_object */
     struct event_list name_changed, destroyed_event, navigation_starting, content_loading,
                       navigation_completed, dom_content_loaded, web_message_received,
                       permission_requested, screen_capture_starting, frame_created, worker_created;
@@ -38,9 +49,27 @@ static inline struct frame_obj *impl_from_ICoreWebView2Frame8( ICoreWebView2Fram
     return CONTAINING_RECORD( iface, struct frame_obj, iface );
 }
 
+static void frame_host_object_free( struct frame_host_object *entry )
+{
+    UINT32 i;
+    list_remove( &entry->entry );
+    free( entry->name );
+    VariantClear( &entry->object );
+    for (i = 0; i < entry->count; i++) free( entry->origins[i] );
+    free( entry->origins );
+    free( entry );
+}
+
+static void frame_host_objects_clear( struct list *objects )
+{
+    while (!list_empty( objects ))
+        frame_host_object_free( LIST_ENTRY( list_head( objects ), struct frame_host_object, entry ) );
+}
+
 IMPLEMENT_UNKNOWN( frame_obj, ICoreWebView2Frame8,
 {
     if (object->registered && object->owner_list) list_remove( &object->entry );
+    frame_host_objects_clear( &object->host_objects );
     if (object->host) host_release( object->host );
     free( object->name );
     event_list_clear( &object->name_changed );
@@ -76,17 +105,130 @@ static HRESULT STDMETHODCALLTYPE frame_obj_remove_NameChanged( ICoreWebView2Fram
     return event_remove( &impl_from_ICoreWebView2Frame8( iface )->name_changed, token );
 }
 
+/* An origin as the host reports a frame's: "scheme://host[:port]" in lower case, without
+ * the scheme's default port; "file://" for every local file. NULL when it is not one. */
+WCHAR *origin_normalize( const WCHAR *origin )
+{
+    const WCHAR *sep, *end;
+    WCHAR *ret, *p;
+    size_t len;
+
+    if (!origin || !(sep = wcsstr( origin, L"://" )) || sep == origin) return NULL;
+    if (!wcsnicmp( origin, L"file://", 7 )) return wcsdup( L"file://" );
+    end = sep + 3;
+    while (*end && *end != '/' && *end != '?' && *end != '#') end++;
+    if (end == sep + 3) return NULL;
+    len = end - origin;
+    if (!(ret = malloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
+    memcpy( ret, origin, len * sizeof(WCHAR) );
+    ret[len] = 0;
+    for (p = ret; *p; p++) *p = towlower( *p );
+    len = wcslen( ret );
+    if (!wcsncmp( ret, L"http://", 7 ) && len > 3 && !wcscmp( ret + len - 3, L":80" )) ret[len - 3] = 0;
+    if (!wcsncmp( ret, L"https://", 8 ) && len > 4 && !wcscmp( ret + len - 4, L":443" )) ret[len - 4] = 0;
+    return ret;
+}
+
+/* the names of the frame's host objects, for the host to give its script */
+static void frame_send_host_objects( struct frame_obj *frame )
+{
+    struct frame_host_object *entry;
+    struct msg_writer w;
+
+    if (!frame->host) return;
+    msg_start( &w, WV2_SET_FRAME_HOST_OBJECTS, frame->view, 0 );
+    msg_add_int( &w, frame->id );
+    LIST_FOR_EACH_ENTRY( entry, &frame->host_objects, struct frame_host_object, entry )
+        msg_add_wstr( &w, entry->name );
+    host_send( frame->host, &w );
+}
+
+static struct frame_host_object *frame_find_host_object( struct frame_obj *frame, const WCHAR *name )
+{
+    struct frame_host_object *entry;
+    LIST_FOR_EACH_ENTRY( entry, &frame->host_objects, struct frame_host_object, entry )
+        if (!wcscmp( entry->name, name )) return entry;
+    return NULL;
+}
+
 static HRESULT STDMETHODCALLTYPE frame_obj_AddHostObjectToScriptWithOrigins( ICoreWebView2Frame8 *iface,
         LPCWSTR name, VARIANT *object, UINT32 origins_count, LPCWSTR *origins )
 {
-    (void)iface; (void)name; (void)object; (void)origins_count; (void)origins;
-    return S_OK;   /* host objects are injected into every frame by the host */
+    struct frame_obj *frame = impl_from_ICoreWebView2Frame8( iface );
+    struct frame_host_object *entry, *old;
+    UINT32 i;
+    HRESULT hr;
+
+    TRACE( "%p %s %u\n", iface, debugstr_w( name ), origins_count );
+    if (!name || !object || (origins_count && !origins)) return E_INVALIDARG;
+    if (!*name || name[0] == '@') return E_INVALIDARG;
+    if (frame->destroyed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
+    list_init( &entry->entry );
+    VariantInit( &entry->object );
+    if (!(entry->name = wcsdup( name )) ||
+        (origins_count && !(entry->origins = calloc( origins_count, sizeof(*entry->origins) ))))
+    {
+        frame_host_object_free( entry );
+        return E_OUTOFMEMORY;
+    }
+    for (i = 0; i < origins_count; i++, entry->count++)
+    {
+        entry->origins[i] = origins[i] && !wcscmp( origins[i], L"*" ) ? wcsdup( L"*" ) : origin_normalize( origins[i] );
+        if (!entry->origins[i])
+        {
+            frame_host_object_free( entry );
+            return E_INVALIDARG;   /* a malformed origin */
+        }
+    }
+    if (FAILED(hr = VariantCopy( &entry->object, object )))
+    {
+        frame_host_object_free( entry );
+        return hr;
+    }
+    if ((old = frame_find_host_object( frame, name ))) frame_host_object_free( old );
+    list_add_tail( &frame->host_objects, &entry->entry );
+    frame_send_host_objects( frame );
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE frame_obj_RemoveHostObjectFromScript( ICoreWebView2Frame8 *iface, LPCWSTR name )
 {
-    (void)iface; (void)name;
+    struct frame_obj *frame = impl_from_ICoreWebView2Frame8( iface );
+    struct frame_host_object *entry;
+
+    if (!name) return E_INVALIDARG;
+    if (frame->destroyed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+    if ((entry = frame_find_host_object( frame, name )))
+    {
+        frame_host_object_free( entry );
+        frame_send_host_objects( frame );
+    }
     return S_OK;
+}
+
+/* The frame's host object by name, if the document's origin is one of those it was added for */
+IDispatch *frame_obj_host_object( struct list *frames, UINT32 id, const WCHAR *name, const WCHAR *origin )
+{
+    struct frame_obj *frame;
+    struct frame_host_object *entry;
+    WCHAR *normal = origin_normalize( origin );
+    IDispatch *ret = NULL;
+    UINT32 i;
+
+    LIST_FOR_EACH_ENTRY( frame, frames, struct frame_obj, entry )
+    {
+        if (frame->id != id || frame->destroyed) continue;
+        if (!(entry = frame_find_host_object( frame, name ))) break;
+        if (V_VT( &entry->object ) != VT_DISPATCH || !V_DISPATCH( &entry->object )) break;
+        for (i = 0; i < entry->count && !ret; i++)
+            if (!wcscmp( entry->origins[i], L"*" ) || (normal && !wcscmp( entry->origins[i], normal )))
+                ret = V_DISPATCH( &entry->object );
+        break;
+    }
+    if (ret) IDispatch_AddRef( ret );
+    free( normal );
+    return ret;
 }
 
 static HRESULT STDMETHODCALLTYPE frame_obj_add_Destroyed( ICoreWebView2Frame8 *iface,
@@ -290,6 +432,7 @@ HRESULT frame_obj_create( struct webview *webview, struct host *host, UINT view,
     frame->view = view;
     frame->id = id;
     frame->name = wcsdup( name ? name : L"" );
+    list_init( &frame->host_objects );
     event_list_init( &frame->name_changed );
     event_list_init( &frame->destroyed_event );
     event_list_init( &frame->navigation_starting );
@@ -323,6 +466,7 @@ void frames_clear( struct list *frames )
         if (frame->webview) webview_update_event_flags( frame->webview );
         frame->webview = NULL;
         frame->destroyed = TRUE;
+        frame_host_objects_clear( &frame->host_objects );
         ICoreWebView2Frame8_Release( &frame->iface );
     }
 }
@@ -338,6 +482,7 @@ void frame_obj_destroy( struct list *frames, UINT32 id )
             struct webview *owner = frame->webview;
             frame->destroyed = TRUE;
             frame->webview = NULL;
+            frame_host_objects_clear( &frame->host_objects );
             event_invoke( &frame->destroyed_event, (IUnknown *)&frame->iface, NULL );
             if (owner) webview_update_event_flags( owner );
         }
