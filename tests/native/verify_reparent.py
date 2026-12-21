@@ -32,6 +32,19 @@ class Attr(ctypes.Structure):
                 ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p)]
 
 
+class XRect(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short),
+                ("width", ctypes.c_ushort), ("height", ctypes.c_ushort)]
+
+
+class XImage(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_int), ("height", ctypes.c_int), ("xoffset", ctypes.c_int),
+                ("format", ctypes.c_int), ("data", ctypes.POINTER(ctypes.c_ubyte)),
+                ("byte_order", ctypes.c_int), ("bitmap_unit", ctypes.c_int),
+                ("bitmap_bit_order", ctypes.c_int), ("bitmap_pad", ctypes.c_int), ("depth", ctypes.c_int),
+                ("bytes_per_line", ctypes.c_int), ("bits_per_pixel", ctypes.c_int)]
+
+
 class X:
     def __init__(self):
         self.lib = ctypes.CDLL(ctypes.util.find_library("X11"))
@@ -40,10 +53,19 @@ class X:
                                         ctypes.POINTER(ctypes.POINTER(W)), ctypes.POINTER(ctypes.c_uint)]
         self.lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, W, ctypes.POINTER(Attr)]
         self.lib.XFree.argtypes = [ctypes.c_void_p]
+        self.lib.XGetImage.restype = ctypes.POINTER(XImage)
+        self.lib.XGetImage.argtypes = [ctypes.c_void_p, W, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+                                       ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
         # a window gone between two requests is an answer, not an error
         self.handler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda d, e: 0)
         self.lib.XSetErrorHandler(self.handler)
         self.dpy = self.lib.XOpenDisplay(None)
+        name = ctypes.util.find_library("Xext")
+        self.xext = ctypes.CDLL(name) if name else None
+        if self.xext:
+            self.xext.XShapeGetRectangles.restype = ctypes.POINTER(XRect)
+            self.xext.XShapeGetRectangles.argtypes = [ctypes.c_void_p, W, ctypes.c_int,
+                                                      ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
         if not self.dpy:
             raise RuntimeError("no X display")
 
@@ -60,6 +82,38 @@ class X:
     def viewable(self, w):
         a = Attr()
         return bool(self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a))) and a.map_state == 2
+
+    def shape_area(self, w, kind):
+        """area of a window's shape (0 ShapeBounding, 1 ShapeClip); None without the Shape extension"""
+        if not self.xext:
+            return None
+        n, order = ctypes.c_int(), ctypes.c_int()
+        rects = self.xext.XShapeGetRectangles(self.dpy, w, kind, ctypes.byref(n), ctypes.byref(order))
+        area = sum(rects[i].width * rects[i].height for i in range(n.value)) if rects else 0
+        if rects:
+            self.lib.XFree(rects)
+        return area
+
+    def center_pixel(self, w):
+        """(r, g, b) in the middle of the window as it shows, or None"""
+        a = Attr()
+        if not self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)) or a.map_state != 2:
+            return None
+        img = self.lib.XGetImage(self.dpy, w, a.width // 2, a.height // 2, 1, 1, ctypes.c_ulong(~0 & 0xffffffff), 2)
+        if not img:
+            return None
+        im = img.contents
+        px = None
+        if im.bits_per_pixel == 32:
+            b, g, r = im.data[0], im.data[1], im.data[2]
+            px = (r, g, b)
+        return px
+
+    def geometry(self, w):
+        a = Attr()
+        if not self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)):
+            return None
+        return (a.x, a.y, a.width, a.height)
 
     def mapped(self, w):
         a = Attr()
@@ -133,6 +187,33 @@ def main() -> int:
             check(up is not None and top in up, f"{name}: the WebView's X window is in its top-level window",
                   line)
             check(child and x.viewable(child), f"{name}: the WebView's X window is shown", f"{line} ancestors {up}")
+            # a neighbour's X window has the size its window has
+            nb = ids.get("neighbour", 0)
+            if nb:
+                g = x.geometry(nb)
+                check(g is not None and (g[2], g[3]) == (ids.get("nw"), ids.get("nh")),
+                      f"{name}: a neighbour's X window has its window's size",
+                      f"X {g} window {ids.get('nw')}x{ids.get('nh')}")
+            # a layered child moved inside its parents is not cut by the shape of its surface
+            sh = ids.get("shaped", 0)
+            if sh:
+                g = x.geometry(sh)
+                full = g[2] * g[3] if g else -1
+                for kind, what in ((0, "bounding"), (1, "clip")):
+                    area = x.shape_area(sh, kind)
+                    check(area is None or area == full, f"{name}: a layered child is not cut by its {what} shape",
+                          f"{what} area {area} of {full}")
+            # and the page shows in it (green)
+            px = x.center_pixel(child) if child else None
+            check(px is not None and px[1] > 200 and px[0] < 80 and px[2] < 80,
+                  f"{name}: the page shows in the WebView's X window", f"pixel {px}")
+            # mapped is not enough: its shapes must leave all of it (it is inside its parents here)
+            g = x.geometry(child) if child else None
+            full = g[2] * g[3] if g else -1
+            for kind, what in ((0, "bounding"), (1, "clip")) if name in ("start", "put_ParentWindow_A", "redock_pane") else ():
+                area = x.shape_area(child, kind) if child else 0
+                check(area is None or area == full, f"{name}: the WebView's X window is not cut by its {what} shape",
+                      f"{what} area {area} of {full}")
             # Wine selects key and button events on its top-level windows; watching it as a host
             # window instead would cut them to StructureNotify, and the window would stop answering
             wanted = 0x1 | 0x4  # KeyPressMask | ButtonPressMask

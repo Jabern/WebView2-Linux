@@ -1860,6 +1860,8 @@ static void test_reparent(View& v)
     if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
         wait_until([&]{ return (foreign = FindWindowExW(a, nullptr, L"Wv2ForeignChild", nullptr)) != nullptr; }, 30000);
     check(foreign && xid(foreign), L"reparent: another process's child window has an X window");
+    HWND neighbour = nullptr;   // a window whose X window must have its Win32 size
+    HWND shaped = nullptr;      // a layered child inside its parents, whose X window must not be cut
     auto step = [&](const char* name, HWND expected_parent) {
         pump_ms(1000);
         std::wstring r = exec(v, L"document.body.textContent", 5000);
@@ -1874,8 +1876,12 @@ static void test_reparent(View& v)
         if (!probe) return;
         FILE* f = _wfopen(file, L"a");
         if (!f) return;
-        fprintf(f, "%s A=%llx B=%llx child=%llx top=%llx foreign=%llx foreigntop=%llx\n", name, xid(a), xid(b), xid(child),
-                xid(GetAncestor(child, GA_ROOT)), foreign ? xid(foreign) : 0ull, xid(GetAncestor(a, GA_ROOT)));
+        RECT nr = {};
+        if (neighbour) GetWindowRect(neighbour, &nr);
+        fprintf(f, "%s A=%llx B=%llx child=%llx top=%llx foreign=%llx foreigntop=%llx neighbour=%llx nw=%lx nh=%lx shaped=%llx\n",
+                name, xid(a), xid(b), xid(child), xid(GetAncestor(child, GA_ROOT)), foreign ? xid(foreign) : 0ull,
+                xid(GetAncestor(a, GA_ROOT)), neighbour ? xid(neighbour) : 0ull,
+                (long)(nr.right - nr.left), (long)(nr.bottom - nr.top), shaped ? xid(shaped) : 0ull);
         fclose(f);
         pump_ms(2500);   // verify_reparent.py looks now
     };
@@ -1898,19 +1904,53 @@ static void test_reparent(View& v)
     // window holding the WebView moves to the dock and the floating window is destroyed at
     // once, before the WebView's X window had its turn to follow
     HWND dock = make_window(L"reparent dock");
+    // a neighbour with an X window of its own (layered) takes the dock while the pane floats
+    HWND props = CreateWindowExW(WS_EX_LAYERED, L"Wv2BehaviorTestWnd", L"props", WS_CHILD | WS_VISIBLE,
+                                 0, 0, 600, 500, dock, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetLayeredWindowAttributes(props, 0, 255, LWA_ALPHA);
     HWND floating = make_window(L"reparent floating pane");
     HWND pane = CreateWindowExW(0, L"Wv2BehaviorTestWnd", L"pane", WS_CHILD | WS_VISIBLE, 0, 0, 600, 400,
                                 floating, nullptr, GetModuleHandleW(nullptr), nullptr);
     v.controller->put_ParentWindow(pane);
     step("float_pane", pane);
-    SetParent(pane, dock);
+    // docked back into a holder below the neighbour: first where the dock cuts it off
+    // (clipped), then laid out: the holder moves up, which moves the pane with it, and the
+    // WebView is resized
+    HWND holder = CreateWindowExW(0, L"Wv2BehaviorTestWnd", L"holder", WS_CHILD | WS_VISIBLE, 0, 450, 600, 400,
+                                  dock, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetParent(pane, holder);
     DestroyWindow(floating);
+    // a layered child, which draws with a surface of its own (the WebView's window is one too
+    // in a Wine without the native child patch): its surface's shape is its X window's shape
+    HWND layered = CreateWindowExW(WS_EX_LAYERED, L"Wv2BehaviorTestWnd", L"layered", WS_CHILD | WS_VISIBLE,
+                                   0, 0, 200, 150, holder, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetLayeredWindowAttributes(layered, 0, 255, LWA_ALPHA);   // (clear of the middle of the WebView)
+    pump_ms(300);
+    SetWindowPos(pane, nullptr, 0, 0, 600, 400, SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT rc = {0, 0, 600, 400};
+    v.controller->put_Bounds(rc);
+    pump_ms(500);
+    // hidden while it is cut off and shown again once inside: it draws with a new surface
+    ShowWindow(layered, SW_HIDE);
+    SetWindowPos(props, nullptr, 0, 0, 600, 100, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(holder, nullptr, 0, 100, 610, 404, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(pane, nullptr, 0, 0, 610, 404, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(layered, nullptr, 0, 0, 210, 154, SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(layered, SW_SHOWNA);
+    rc = {0, 0, 610, 404};
+    v.controller->put_Bounds(rc);
+    neighbour = props;
+    shaped = layered;
     step("redock_pane", pane);
+    neighbour = shaped = nullptr;
     // (back in the window that holds it; not looked at in X: after the float above, the
     // window manager does not show that window again on this test screen)
     v.controller->put_ParentWindow(a);
     pump_ms(500);
+    DestroyWindow(layered);
     DestroyWindow(pane);
+    DestroyWindow(holder);
+    DestroyWindow(props);
     DestroyWindow(dock);
     if (probe) { FILE* f = _wfopen(file, L"a"); if (f) { fprintf(f, "done\n"); fclose(f); } }
     if (pi.hProcess) {

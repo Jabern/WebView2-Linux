@@ -635,7 +635,7 @@ index 557b8b97..4ac3816f 100644
      set_thread_dpi_awareness_context( context );
  }
 diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
-index 1f910400..2303f748 100644
+index 1f910400..2cbd9be5 100644
 --- a/dlls/winex11.drv/bitblt.c
 +++ b/dlls/winex11.drv/bitblt.c
 @@ -819,6 +819,7 @@ BOOL X11DRV_StretchBlt( PHYSDEV dst_dev, struct bitblt_coords *dst,
@@ -699,6 +699,20 @@ index 1f910400..2303f748 100644
      if (layered)
      {
          data->layered = TRUE;
+@@ -1993,6 +2026,13 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+         goto done; /* draw directly to the window */
+     }
+ 
++#ifdef HAVE_LIBXSHAPE
++    /* the shape of the window is the surface's: one the previous surface of this window left
++     * (a child cut off by its ancestors then) goes, a new shape comes with the first flush.
++     * An empty window keeps the empty shape it has instead (sync_empty_window_shape). */
++    if (!IsRectEmpty( &data->rects.window ))
++        XShapeCombineMask( gdi_display, data->whole_window, ShapeBounding, 0, 0, None, ShapeSet );
++#endif
+     *surface = create_surface( data->hwnd, data->whole_window, &data->vis, surface_rect,
+                                layered ? data->use_alpha : FALSE );
+ 
 diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
 index bac8b4a4..d40b5141 100644
 --- a/dlls/winex11.drv/event.c
