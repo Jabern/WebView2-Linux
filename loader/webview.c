@@ -490,6 +490,7 @@ static void host_object_called( struct webview *webview, const struct msg *msg )
     IDispatch *found = NULL;
     struct msg_writer w;
     WCHAR *wname;
+    UINT functions = 0;
     HRESULT hr = E_FAIL;
 
     /* "\1r": the page let go of an object returned to it, [the times it received it] */
@@ -517,9 +518,11 @@ static void host_object_called( struct webview *webview, const struct msg *msg )
     if (!settings_flag( webview->settings, SETTING_HOST_OBJECTS ))
         error = strdup( "host objects are not allowed" );
     else if (found)
-        hr = host_object_call( found, member, args, webview, frame_id, &result, &error );
+        hr = host_object_call( found, member, args, webview, frame_id, &functions, &result, &error );
     else error = strdup( "no such host object" );
     if (found) IDispatch_Release( found );
+    /* the page's functions the call did not take */
+    release_page_functions( webview, frame_id, args, functions );
 done:
     free( origin );
 

@@ -107,10 +107,9 @@ static void send_simple( struct controller *controller, UINT type )
 
 /* The window the browser shows in */
 
-static LRESULT CALLBACK host_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+static LRESULT host_window_message( struct controller *controller, HWND hwnd, UINT msg, WPARAM wparam,
+                                    LPARAM lparam )
 {
-    struct controller *controller = (struct controller *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
-
     switch (msg)
     {
     /* GotFocus and LostFocus come later, as the browser process raises them: never
@@ -152,6 +151,22 @@ static LRESULT CALLBACK host_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
     }
     }
     return DefWindowProcW( hwnd, msg, wparam, lparam );
+}
+
+/* The controller may be released on another thread meanwhile: it stays while its window
+ * handles a message, unless it is already going */
+static LRESULT CALLBACK host_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    struct controller *controller;
+    LRESULT ret;
+
+    message_lock();
+    controller = (struct controller *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
+    if (controller && !object_try_ref( &controller->ref )) controller = NULL;
+    message_unlock();
+    ret = host_window_message( controller, hwnd, msg, wparam, lparam );
+    if (controller) ICoreWebView2Controller4_Release( &controller->ICoreWebView2Controller4_iface );
+    return ret;
 }
 
 static HWND create_host_window( HWND parent, const RECT *rect, DWORD ex_style )
@@ -235,12 +250,11 @@ static void controller_message_dispatch( struct controller *controller, struct m
 
 /* A message for the controller or its WebView. The application may release its last
  * reference in an event handler: the controller (and the WebView it holds) stays until the
- * message is handled. */
+ * message is handled, with the reference the message window took. */
 static void controller_message( void *context, struct msg *msg )
 {
-    struct controller *controller = context;
+    struct controller *controller = context;   /* with a reference from the message window */
 
-    ICoreWebView2Controller4_AddRef( &controller->ICoreWebView2Controller4_iface );
     controller_message_dispatch( controller, msg );
     ICoreWebView2Controller4_Release( &controller->ICoreWebView2Controller4_iface );
 }
@@ -341,6 +355,7 @@ static void controller_message_dispatch( struct controller *controller, struct m
         return;
     }
     if (controller->webview) webview_handle_message( controller->webview, msg );
+    else if (msg->req) host_reply_default( controller->host, msg );   /* the browser may wait for it */
 }
 
 /* ICoreWebView2Controller4 */
@@ -402,7 +417,9 @@ static void controller_close( struct controller *controller )
     if (controller->webview) webview_close( controller->webview );
     if (controller->window)
     {
+        message_lock();
         SetWindowLongPtrW( controller->window, GWLP_USERDATA, 0 );
+        message_unlock();
         /* only its own thread can destroy it; from another, it is asked to close */
         if (GetWindowThreadProcessId( controller->window, NULL ) == GetCurrentThreadId())
             DestroyWindow( controller->window );
@@ -1125,7 +1142,7 @@ static HRESULT controller_create_internal( struct environment *env, HWND parent,
 
     GetClientRect( parent, &rect );
     controller->bounds = rect;
-    if (!(controller->message_window = message_window_create( controller_message, controller )))
+    if (!(controller->message_window = message_window_create( controller_message, controller, &controller->ref )))
     {
         hr = E_FAIL;
         goto failed;

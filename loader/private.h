@@ -93,7 +93,11 @@ void host_unregister_view( struct host *host, UINT view );
 const WCHAR *host_browser_version( struct host *host );
 
 /* A message-only window calling callback( context, msg ) for each WM_WV2_MESSAGE. */
-HWND message_window_create( void (*callback)( void *, struct msg * ), void *context );
+HWND message_window_create( void (*callback)( void *, struct msg * ), void *context, LONG *ref );
+void *message_window_object( HWND hwnd );
+void message_lock( void );
+void message_unlock( void );
+BOOL object_try_ref( LONG *ref );
 void message_window_detach( HWND hwnd, struct host *host );
 void message_window_destroy( HWND hwnd, struct host *host );
 BOOL json_valid_w( const WCHAR *text );
@@ -392,7 +396,8 @@ void web_resource_response_write( ICoreWebView2WebResourceResponse *response, st
 
 /* host objects, hostobj.c */
 HRESULT host_object_call( IDispatch *object, const char *member, const char *args_json, struct webview *webview,
-                          UINT32 frame_id, char **result_json, char **error );
+                          UINT32 frame_id, UINT *functions, char **result_json, char **error );
+void release_page_functions( struct webview *webview, UINT32 frame_id, const char *args_json, UINT skip );
 /* the host connection and view of a WebView, with a reference on the host */
 void webview_connection( struct webview *webview, struct host **host, UINT *view );
 HRESULT webview_register_host_object( struct webview *webview, IDispatch *object, WCHAR **name );

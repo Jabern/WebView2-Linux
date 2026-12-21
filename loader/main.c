@@ -25,27 +25,76 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(webview2);
 
-/* Message windows: WM_WV2_MESSAGE carries a struct msg for an object of ours. */
+/* Message windows: WM_WV2_MESSAGE carries a struct msg for an object of ours.
+ *
+ * The object may be released on another thread while its window's thread handles a message.
+ * The window's thread takes a reference on it, and the releasing thread detaches it, under
+ * one lock: a reference is taken only from a count that is not zero yet, and once detached,
+ * nothing reaches the object. */
 
 struct message_target
 {
     void (*callback)( void *context, struct msg *msg );   /* NULL once its object is gone */
     void *context;
-    struct host *host;   /* answers what the browser waits for, once its object is gone */
+    LONG *ref;           /* the object's reference count */
+    struct host *host;   /* answers what the browser waits for while its object goes */
 };
+
+static CRITICAL_SECTION message_cs;
+static CRITICAL_SECTION_DEBUG message_cs_debug =
+{
+    0, 0, &message_cs,
+    { &message_cs_debug.ProcessLocksList, &message_cs_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": message_cs") }
+};
+static CRITICAL_SECTION message_cs = { &message_cs_debug, -1, 0, 0, 0, 0 };
+
+void message_lock( void )   { EnterCriticalSection( &message_cs ); }
+void message_unlock( void ) { LeaveCriticalSection( &message_cs ); }
+
+/* a reference from a count that is not zero: an object whose count is zero is going */
+BOOL object_try_ref( LONG *ref )
+{
+    LONG count;
+
+    while ((count = ReadNoFence( ref )))
+        if (InterlockedCompareExchange( ref, count + 1, count ) == count) return TRUE;
+    return FALSE;
+}
 
 #define WM_WV2_DESTROY (WM_APP + 0x7a3)
 
+/* the object of a message window with a reference for the caller, or NULL once it is going */
+void *message_window_object( HWND hwnd )
+{
+    struct message_target *target;
+    void *context = NULL;
+
+    message_lock();
+    if ((target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA )) &&
+        target->callback && object_try_ref( target->ref ))
+        context = target->context;
+    message_unlock();
+    return context;
+}
+
+/* answer what the browser waits for in a message for an object that is going */
+static void message_reply_default( struct message_target *target, struct msg *m )
+{
+    message_lock();
+    if (target && target->host && m && m->req) host_reply_default( target->host, m );
+    message_unlock();
+}
+
 /* answer and drop the messages still queued for a window whose object is gone */
-static void message_window_drain( HWND hwnd, struct host *host )
+static void message_window_drain( HWND hwnd, struct message_target *target )
 {
     MSG queued;
 
     while (PeekMessageW( &queued, hwnd, WM_WV2_MESSAGE, WM_WV2_MESSAGE, PM_REMOVE ))
     {
         struct msg *m = (struct msg *)queued.lParam;
-        if (!m) continue;
-        if (host && m->req) host_reply_default( host, m );
+        message_reply_default( target, m );
         free( m );
     }
 }
@@ -57,28 +106,27 @@ static LRESULT CALLBACK message_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPA
     if (msg == WM_WV2_MESSAGE)
     {
         struct msg *m = (struct msg *)lparam;
-        void (*callback)( void *, struct msg * ) = target ? ReadPointerAcquire( (void **)&target->callback ) : NULL;
+        void *context = message_window_object( hwnd );
 
-        if (callback) callback( target->context, m );
-        else if (target && target->host && m && m->req) host_reply_default( target->host, m );
+        /* the callback releases the reference */
+        if (context) target->callback( context, m );
+        else message_reply_default( target, m );
         free( m );
         return 0;
     }
     if (msg == WM_WV2_DESTROY)
     {
-        message_window_drain( hwnd, target ? target->host : NULL );
+        message_window_drain( hwnd, target );
         DestroyWindow( hwnd );
         return 0;
     }
-    if (msg == WM_NCDESTROY && target)
-    {
-        if (target->host) host_release( target->host );
-        free( target );
-    }
+    if (msg == WM_NCDESTROY && target) free( target );
     return DefWindowProcW( hwnd, msg, wparam, lparam );
 }
 
-HWND message_window_create( void (*callback)( void *, struct msg * ), void *context )
+/* A message window for an object: callback gets each message with a reference on it taken
+ * from ref, which it releases */
+HWND message_window_create( void (*callback)( void *, struct msg * ), void *context, LONG *ref )
 {
     static const WCHAR class_name[] = L"WineWebView2MessageWindow";
     static BOOL registered;
@@ -97,6 +145,7 @@ HWND message_window_create( void (*callback)( void *, struct msg * ), void *cont
     if (!(target = malloc( sizeof(*target) ))) return NULL;
     target->callback = callback;
     target->context = context;
+    target->ref = ref;
     target->host = NULL;
     if (!(hwnd = CreateWindowW( class_name, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL,
                                 GetModuleHandleW( L"webview2loader.dll" ), NULL )))
@@ -110,33 +159,42 @@ HWND message_window_create( void (*callback)( void *, struct msg * ), void *cont
 
 /* Detach a message window from its object, which is going: from now on its messages are
  * answered with defaults (the browser waits for an answer to some) and dropped, also those
- * that arrive while the object is torn down. Call it first, on any thread. */
+ * that arrive while the object is torn down. Call it first, on any thread; host must stay
+ * until message_window_destroy. */
 void message_window_detach( HWND hwnd, struct host *host )
 {
     struct message_target *target;
 
     if (!hwnd || !(target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA ))) return;
-    if (host && !target->host)
-    {
-        host_add_ref( host );
-        target->host = host;
-    }
-    WritePointerRelease( (void **)&target->callback, NULL );
+    message_lock();
+    if (host) target->host = host;
+    target->callback = NULL;
+    message_unlock();
 }
 
 /* Destroy a detached message window, answering what is queued for it. Only its own thread can
- * destroy it: from another thread, it is asked to destroy itself. */
+ * destroy it: from another, it is asked to destroy itself. The host may go after this: the
+ * object's views are closed by then, and the browser waits for no answer for them. */
 void message_window_destroy( HWND hwnd, struct host *host )
 {
+    struct message_target *target;
+
     if (!hwnd) return;
     message_window_detach( hwnd, host );
-    if (GetWindowThreadProcessId( hwnd, NULL ) != GetCurrentThreadId())
+    target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
+    if (GetWindowThreadProcessId( hwnd, NULL ) == GetCurrentThreadId())
     {
-        PostMessageW( hwnd, WM_WV2_DESTROY, 0, 0 );
+        message_window_drain( hwnd, target );
+        DestroyWindow( hwnd );
         return;
     }
-    message_window_drain( hwnd, host );
-    DestroyWindow( hwnd );
+    if (target)
+    {
+        message_lock();
+        target->host = NULL;
+        message_unlock();
+    }
+    PostMessageW( hwnd, WM_WV2_DESTROY, 0, 0 );
 }
 
 /* Environment */
@@ -202,12 +260,13 @@ static ULONG STDMETHODCALLTYPE env_Release( ICoreWebView2Environment15 *iface )
     TRACE( "%p decreasing refcount to %lu\n", env, ref );
     if (!ref)
     {
+        message_window_detach( env->window, env->host );   /* first: nothing reaches it again */
         if (env->created_handler) ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( env->created_handler );
         event_list_clear( &env->new_version_available );
         event_list_clear( &env->process_infos_changed );
         event_list_clear( &env->browser_process_exited );
+        message_window_destroy( env->window, NULL );   /* while the host it answers with stays */
         if (env->host) host_detach( env->host, env->window );   /* and releases it */
-        DestroyWindow( env->window );
         free( env->user_data_folder );
         free( env );
     }
@@ -460,21 +519,24 @@ static void environment_message_dispatch( struct environment *env, struct msg *m
 
 static void CALLBACK env_start_timeout( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
 {
-    struct message_target *target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
-    struct environment *env = target ? target->context : NULL;
+    struct environment *env = message_window_object( hwnd );
 
     KillTimer( hwnd, id );
-    if (!env || !env->created_handler || !env->host) return;
-    ERR( "the browser did not start within %u seconds; ending it\n", START_TIMEOUT / 1000 );
-    host_kill( env->host );
+    if (!env) return;
+    if (env->created_handler && env->host)
+    {
+        ERR( "the browser did not start within %u seconds; ending it\n", START_TIMEOUT / 1000 );
+        host_kill( env->host );
+    }
+    ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );
 }
 
-/* The environment stays while its message is handled, whatever its handlers release */
+/* The environment stays while its message is handled, whatever its handlers release: the
+ * message window took a reference for it */
 static void environment_message( void *context, struct msg *msg )
 {
     struct environment *env = context;
 
-    ICoreWebView2Environment15_AddRef( &env->ICoreWebView2Environment12_iface );
     environment_message_dispatch( env, msg );
     ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );
 }
@@ -552,7 +614,7 @@ HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args
         return E_OUTOFMEMORY;
     }
     SHCreateDirectoryExW( NULL, env->user_data_folder, NULL );
-    if (!(env->window = message_window_create( environment_message, env )))
+    if (!(env->window = message_window_create( environment_message, env, &env->ref )))
     {
         free( env->user_data_folder );
         free( env );

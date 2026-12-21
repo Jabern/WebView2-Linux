@@ -61,6 +61,10 @@ class X:
         a = Attr()
         return bool(self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a))) and a.map_state == 2
 
+    def mapped(self, w):
+        a = Attr()
+        return bool(self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a))) and a.map_state != 0
+
     def event_masks(self, w):
         a = Attr()
         return a.all_event_masks if self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)) else 0
@@ -128,13 +132,21 @@ def main() -> int:
             up = x.ancestors(child) if child else None
             check(up is not None and top in up, f"{name}: the WebView's X window is in its top-level window",
                   line)
-            check(child and x.viewable(child), f"{name}: the WebView's X window is shown")
+            check(child and x.viewable(child), f"{name}: the WebView's X window is shown", f"{line} ancestors {up}")
             # Wine selects key and button events on its top-level windows; watching it as a host
             # window instead would cut them to StructureNotify, and the window would stop answering
             wanted = 0x1 | 0x4  # KeyPressMask | ButtonPressMask
             check(top and x.event_masks(top) & wanted == wanted,
                   f"{name}: its top-level window still gets key and mouse events",
                   hex(x.event_masks(top)) if top else "")
+            # a child window of another process: its X window survives docking and floating
+            # (in the window the WebView started in, which put_ParentWindow leaves)
+            foreign, ftop = ids.get("foreign", 0), ids.get("foreigntop", 0)
+            fup = x.ancestors(foreign) if foreign else None
+            # (mapped: whether its top-level window is shown is the window manager's business)
+            check(foreign and fup is not None and ftop in fup and x.mapped(foreign),
+                  f"{name}: another process's child window keeps its X window in the top-level window",
+                  f"foreign {foreign:x} ancestors {fup} in {line}")
             _, inside = x.tree(child) if child else (None, [])
             if browser is None and inside:
                 browser = inside[0]

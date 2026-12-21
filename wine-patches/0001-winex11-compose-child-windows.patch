@@ -1290,7 +1290,7 @@ index 697bd5a6..bb09f563 100644
  
      if (InterlockedCompareExchange( &base->client->offscreen, 0, 0 ))
 diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
-index 1411401d..6546b8d3 100644
+index 1411401d..888dae26 100644
 --- a/dlls/winex11.drv/window.c
 +++ b/dlls/winex11.drv/window.c
 @@ -1424,6 +1424,9 @@ void window_clear_padding( struct x11drv_win_data *data )
@@ -1454,7 +1454,7 @@ index 1411401d..6546b8d3 100644
      }
  
      if (data != &dummy) release_win_data( data );
-@@ -2435,12 +2507,206 @@ Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *vis
+@@ -2435,12 +2507,230 @@ Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *vis
  }
  
  
@@ -1594,6 +1594,29 @@ index 1411401d..6546b8d3 100644
 +#endif
 +}
 +
++/* X windows still in whole_window now would go with it: those of other processes' windows,
++ * and of windows that left this one before it went (a pane docked back from its floating
++ * window, whose own X window update is still queued). Keep them in the dummy parent too: a
++ * window of Wine takes its new X parent when its thread updates it; another X window (a
++ * native child) stays hidden there until its owner moves or destroys it. */
++static void detach_other_x11_children( struct x11drv_win_data *data )
++{
++    Window root, parent, *children;
++    unsigned int i, count;
++
++    if (!XQueryTree( gdi_display, data->whole_window, &root, &parent, &children, &count )) return;
++    X11DRV_expect_error( gdi_display, host_window_error, NULL );
++    for (i = 0; i < count; i++)
++    {
++        if (children[i] == data->client_window || children[i] == data->offscreen_parent) continue;
++        TRACE( "win %p/%lx keeping X window %lx\n", data->hwnd, data->whole_window, children[i] );
++        XReparentWindow( gdi_display, children[i], get_dummy_parent(), 0, 0 );
++    }
++    XSync( gdi_display, False );
++    if (X11DRV_check_error()) WARN( "win %p/%lx an X child window went first\n", data->hwnd, data->whole_window );
++    if (children) XFree( children );
++}
++
 +/* The X child windows of windows below hwnd that are in its X window, which is going:
 + * keep them in the dummy parent until they get their new X parent */
 +static void detach_x11_children( struct x11drv_win_data *data )
@@ -1624,8 +1647,9 @@ index 1411401d..6546b8d3 100644
 +        }
 +        release_win_data( child );
 +    }
-+    XFlush( gdi_display );
 +    free( list );
++    detach_other_x11_children( data );
++    XFlush( gdi_display );
 +}
 +
 +/* X child windows don't follow when a window between them and their X parent moves,
@@ -1662,7 +1686,7 @@ index 1411401d..6546b8d3 100644
  {
      int cx, cy, mask;
      XSetWindowAttributes attr;
-@@ -2450,6 +2716,10 @@ static void create_whole_window( struct x11drv_win_data *data )
+@@ -2450,6 +2740,10 @@ static void create_whole_window( struct x11drv_win_data *data )
      DWORD layered_flags;
      HRGN win_rgn;
      POINT pos;
@@ -1673,7 +1697,7 @@ index 1411401d..6546b8d3 100644
  
      if ((win_rgn = NtGdiCreateRectRgn( 0, 0, 0, 0 )) &&
          NtUserGetWindowRgnEx( data->hwnd, win_rgn, 0 ) == ERROR)
-@@ -2462,20 +2732,46 @@ static void create_whole_window( struct x11drv_win_data *data )
+@@ -2462,20 +2756,46 @@ static void create_whole_window( struct x11drv_win_data *data )
      if (data->vis.visualid != default_visual.visualid)
          data->whole_colormap = XCreateColormap( data->display, root_window, data->vis.visual, AllocNone );
  
@@ -1725,7 +1749,7 @@ index 1411401d..6546b8d3 100644
      SetRect( &data->current_state.rect, pos.x, pos.y, pos.x + cx, pos.y + cy );
      data->pending_state.rect = data->current_state.rect;
      data->desired_state.rect = data->current_state.rect;
-@@ -2502,6 +2798,8 @@ static void create_whole_window( struct x11drv_win_data *data )
+@@ -2502,6 +2822,8 @@ static void create_whole_window( struct x11drv_win_data *data )
  
      XFlush( data->display );  /* make sure the window exists before we start painting to it */
  
@@ -1734,7 +1758,7 @@ index 1411401d..6546b8d3 100644
  done:
      if (win_rgn) NtGdiDeleteObjectApp( win_rgn );
  }
-@@ -2524,6 +2822,12 @@ static void destroy_whole_window( struct x11drv_win_data *data, BOOL already_des
+@@ -2524,6 +2846,12 @@ static void destroy_whole_window( struct x11drv_win_data *data, BOOL already_des
      {
          if (!already_destroyed) detach_client_window( data, data->client_window );
          else if (data->client_window) client_window_events_disable( data, data->client_window );
@@ -1747,7 +1771,7 @@ index 1411401d..6546b8d3 100644
          XDeleteContext( data->display, data->whole_window, winContext );
          if (!already_destroyed)
          {
-@@ -2533,6 +2837,7 @@ static void destroy_whole_window( struct x11drv_win_data *data, BOOL already_des
+@@ -2533,6 +2861,7 @@ static void destroy_whole_window( struct x11drv_win_data *data, BOOL already_des
      }
      if (data->whole_colormap) XFreeColormap( data->display, data->whole_colormap );
      data->whole_window = data->client_window = 0;
@@ -1755,7 +1779,7 @@ index 1411401d..6546b8d3 100644
      data->whole_colormap = 0;
      data->managed = FALSE;
  
-@@ -2662,6 +2967,19 @@ void X11DRV_DestroyWindow( HWND hwnd )
+@@ -2662,6 +2991,19 @@ void X11DRV_DestroyWindow( HWND hwnd )
      if (!(data = get_win_data( hwnd ))) return;
  
      destroy_whole_window( data, FALSE );
@@ -1775,7 +1799,7 @@ index 1411401d..6546b8d3 100644
      if (thread_data->last_focus == hwnd) thread_data->last_focus = 0;
      if (thread_data->last_xic_hwnd == hwnd) thread_data->last_xic_hwnd = 0;
      if (data->icon_pixmap) XFreePixmap( gdi_display, data->icon_pixmap );
-@@ -2893,6 +3211,14 @@ static struct x11drv_win_data *X11DRV_create_win_data( HWND hwnd, const struct w
+@@ -2893,6 +3235,14 @@ static struct x11drv_win_data *X11DRV_create_win_data( HWND hwnd, const struct w
                 hwnd, data->whole_window, wine_dbgstr_rect( &data->rects.window ),
                 wine_dbgstr_rect( &data->rects.visible ), wine_dbgstr_rect( &data->rects.client ));
      }
@@ -1790,7 +1814,7 @@ index 1411401d..6546b8d3 100644
      return data;
  }
  
-@@ -3198,13 +3524,19 @@ void X11DRV_SetParent( HWND hwnd, HWND parent, HWND old_parent )
+@@ -3198,13 +3548,19 @@ void X11DRV_SetParent( HWND hwnd, HWND parent, HWND old_parent )
              /* destroy the old X windows */
              destroy_whole_window( data, FALSE );
          }
@@ -1810,7 +1834,7 @@ index 1411401d..6546b8d3 100644
  }
  
  
-@@ -3300,6 +3632,8 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -3300,6 +3656,8 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
      UINT ex_style = NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ), new_style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
      struct window_rects old_rects;
      BOOL is_managed, was_fullscreen, activate = !(swp_flags & SWP_NOACTIVATE), fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
@@ -1819,7 +1843,7 @@ index 1411401d..6546b8d3 100644
  
      if ((is_managed = is_window_managed( hwnd, swp_flags, fullscreen ))) make_owner_managed( hwnd );
  
-@@ -3308,6 +3642,17 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -3308,6 +3666,17 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
  
      old_rects = data->rects;
      was_fullscreen = data->is_fullscreen;
@@ -1837,7 +1861,7 @@ index 1411401d..6546b8d3 100644
      if (!(new_style & WS_MINIMIZE) || is_virtual_desktop()) data->rects = *new_rects;
      data->is_fullscreen = fullscreen;
      data->is_resizable = !!(swp_flags & WINE_SWP_RESIZABLE);
-@@ -3336,6 +3681,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -3336,6 +3705,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
      if (!data->whole_window)
      {
          release_win_data( data );
@@ -1845,7 +1869,7 @@ index 1411401d..6546b8d3 100644
          return;
      }
  
-@@ -3343,6 +3689,11 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -3343,6 +3713,11 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
      if (!(data->managed && (swp_flags & SWP_STATECHANGED) && (new_style & (WS_MINIMIZE|WS_MAXIMIZE))))
      {
          sync_window_position( data, swp_flags, &old_rects );
@@ -1857,7 +1881,7 @@ index 1411401d..6546b8d3 100644
  #ifdef HAVE_LIBXSHAPE
          if (IsRectEmpty( &old_rects.window ) != IsRectEmpty( &new_rects->window ))
              sync_empty_window_shape( data, surface );
-@@ -3373,6 +3724,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -3373,6 +3748,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
      XFlush( data->display );  /* make sure changes are done before we start painting again */
      release_win_data( data );
  
@@ -1865,7 +1889,7 @@ index 1411401d..6546b8d3 100644
      if (was_fullscreen) NtUserClipCursor( NULL );
  }
  
-@@ -3520,12 +3872,18 @@ void X11DRV_SetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWO
+@@ -3520,12 +3896,18 @@ void X11DRV_SetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWO
  void X11DRV_UpdateLayeredWindow( HWND hwnd, BYTE alpha, UINT flags )
  {
      struct x11drv_win_data *data;

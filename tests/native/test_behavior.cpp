@@ -1503,6 +1503,42 @@ static void test_release_on_other_thread(View& v)
           std::to_wstring(count_message_windows() - before));
     if (c.hwnd) DestroyWindow(c.hwnd);
     check(exec(v, L"1 + 1") == L"2", L"release on another thread: the loader still works");
+
+    // an environment whose last reference, the controller's, goes on that thread too: its
+    // message window goes as well
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring folder = std::wstring(temp) + L"wv2_behavior_env_" + std::to_wstring(GetCurrentProcessId());
+    ICoreWebView2Environment* env2 = nullptr;
+    HRESULT env_hr = E_PENDING;
+    CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), nullptr,
+        Handler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [&](HRESULT hr, ICoreWebView2Environment* env) {
+                env_hr = hr;
+                if (SUCCEEDED(hr) && env) { env2 = env; env->AddRef(); }
+                return S_OK;
+            }));
+    if (!wait_until([&]{ return env_hr != E_PENDING; }, 30000) || !env2) {
+        check(false, L"release on another thread: a second environment");
+        return;
+    }
+    ICoreWebView2Environment* main_env = g_env;
+    View e;
+    g_env = env2;
+    bool created = create_view(e, L"environment released on another thread");
+    g_env = main_env;
+    check(created && navigate_to_string(e, L"<p>its environment too</p>"),
+          L"release on another thread: a view of the second environment");
+    env2->Release();   // the controller holds the last reference now
+    thread = CreateThread(nullptr, 0, release_view_on_thread, &e, 0, nullptr);
+    while (MsgWaitForMultipleObjects(1, &thread, FALSE, 10000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) pump_ms(10);
+    CloseHandle(thread);
+    e.controller = nullptr; e.webview = nullptr; e.settings = nullptr;
+    check(wait_until([&]{ return count_message_windows() == before; }, 5000),
+          L"release on another thread: the environment's message window is destroyed",
+          std::to_wstring(count_message_windows() - before));
+    if (e.hwnd) DestroyWindow(e.hwnd);
+    check(exec(v, L"1 + 1") == L"2", L"release on another thread: the first environment still works");
 }
 
 // ---------------------------------------------------------------------------
@@ -1705,6 +1741,29 @@ static void test_function_arguments(View& v)
           L"function arguments: releasing it leaves this document's function",
           exec(v, L"window.got || ''"));
 
+    // a call that ends before it takes its arguments gives the page's functions back: the
+    // page counts each function it sends until the application lets go of it. The function
+    // the application keeps goes into those calls too: given back once too often, the page
+    // would drop it while the application still holds it.
+    r = exec_async(v, L"window.keep = (t) => { window.kept = t; };"
+                      L" chrome.webview.hostObjects.holder.SetCallback(window.keep).then("
+                      L"() => window.__r = 'set', (e) => window.__r = 'rejected ' + e.message);");
+    check(r == L"\"set\"", L"function arguments: the application keeps a function", r);
+    std::wstring held = exec(v, L"window.__wv2.heldFunctions()");
+    r = exec_async(v, L"const h = chrome.webview.hostObjects.holder, k = window.keep;"
+                      L" let deep = () => {}; for (let i = 0; i < 120; i++) deep = [deep];"
+                      L" h.NoSuchMember(k, [k, {g: () => {}}]).catch(() =>"
+                      L" h.SetCallback(k, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, () => {}, k)).catch(() =>"
+                      L" h.SetCallback(k, [k, deep], () => {})).then("
+                      L"() => window.__r = 'resolved', () => setTimeout(() => window.__r = 'done', 300));");
+    check(r == L"\"done\"", L"function arguments: the failing calls end", r);
+    check(wait_until([&]{ return exec(v, L"window.__wv2.heldFunctions()") == held; }, 5000),
+          L"function arguments: the page lets go of the functions of calls that fail",
+          held + L" -> " + exec(v, L"window.__wv2.heldFunctions()"));
+    check(SUCCEEDED(holder->call(L"kept", 5)) &&
+          wait_until([&]{ return exec(v, L"window.kept || ''") == L"\"kept\""; }, 5000),
+          L"function arguments: the function the application keeps still runs", exec(v, L"window.kept || ''"));
+
     v.webview->RemoveHostObjectFromScript(L"holder");
     holder->Release();   // and with it the callback: the page lets go of the function
     if (wv3) {
@@ -1753,6 +1812,31 @@ static void test_wrong_thread(View& v)
 // again, keeps its browser window. With WV2_REPARENT_FILE set, each step is written there
 // and held for verify_reparent.py, which checks the X windows.
 
+// The other process of test_reparent: a child window of another process's window, until
+// that window goes or it is told to close
+static int foreign_child(HWND parent)
+{
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = [](HWND h, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (msg == WM_DESTROY) PostQuitMessage(0);
+        if (msg == WM_TIMER) DestroyWindow(h);   // left behind by the test: go
+        return DefWindowProcW(h, msg, wp, lp);
+    };
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOWTEXT + 1);
+    wc.lpszClassName = L"Wv2ForeignChild";
+    RegisterClassW(&wc);
+    // layered: a child window with an X window of its own
+    HWND hwnd = CreateWindowExW(WS_EX_LAYERED, wc.lpszClassName, L"foreign", WS_CHILD | WS_VISIBLE, 10, 10, 120, 90,
+                                parent, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) return 1;
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    SetTimer(hwnd, 1, 180000, nullptr);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+    return 0;
+}
+
 static void test_reparent(View& v)
 {
     wprintf(L"== reparent ==\n");
@@ -1765,19 +1849,33 @@ static void test_reparent(View& v)
     auto xid = [](HWND h) { return (unsigned long long)(UINT_PTR)GetPropW(h, L"__wine_x11_whole_window"); };
     unsigned long long child_xid = xid(child);
     check(child_xid != 0, L"reparent: the WebView has an X window");
+    // a child window of another process in the same window: its X window is in this one's
+    // too, and must outlive the X windows docking replaces
+    WCHAR exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" foreign_child " + std::to_wstring((ULONG_PTR)a);
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    HWND foreign = nullptr;
+    if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+        wait_until([&]{ return (foreign = FindWindowExW(a, nullptr, L"Wv2ForeignChild", nullptr)) != nullptr; }, 30000);
+    check(foreign && xid(foreign), L"reparent: another process's child window has an X window");
     auto step = [&](const char* name, HWND expected_parent) {
         pump_ms(1000);
         std::wstring r = exec(v, L"document.body.textContent", 5000);
         check(r == L"\"reparent\"", (std::wstring(L"reparent: the page still runs after ") +
               std::wstring(name, name + strlen(name))).c_str(), r);
+        check(!foreign || (IsWindow(foreign) && GetParent(foreign) == a),
+              (std::wstring(L"reparent: another process's child window stays after ") +
+              std::wstring(name, name + strlen(name))).c_str());
         check(GetParent(child) == expected_parent && xid(child) == child_xid,
               (std::wstring(L"reparent: the WebView keeps its X window after ") +
               std::wstring(name, name + strlen(name))).c_str(), L"xid " + std::to_wstring(xid(child)));
         if (!probe) return;
         FILE* f = _wfopen(file, L"a");
         if (!f) return;
-        fprintf(f, "%s A=%llx B=%llx child=%llx top=%llx\n", name, xid(a), xid(b), xid(child),
-                xid(GetAncestor(child, GA_ROOT)));
+        fprintf(f, "%s A=%llx B=%llx child=%llx top=%llx foreign=%llx foreigntop=%llx\n", name, xid(a), xid(b), xid(child),
+                xid(GetAncestor(child, GA_ROOT)), foreign ? xid(foreign) : 0ull, xid(GetAncestor(a, GA_ROOT)));
         fclose(f);
         pump_ms(2500);   // verify_reparent.py looks now
     };
@@ -1796,7 +1894,31 @@ static void test_reparent(View& v)
     SetWindowLongW(a, GWL_STYLE, (GetWindowLongW(a, GWL_STYLE) & ~WS_CHILD) | WS_OVERLAPPEDWINDOW);
     SetWindowPos(a, nullptr, 60, 60, 800, 600, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     step("float", a);
+    // a pane floated in a window of its own and docked back, as docking frameworks do it: the
+    // window holding the WebView moves to the dock and the floating window is destroyed at
+    // once, before the WebView's X window had its turn to follow
+    HWND dock = make_window(L"reparent dock");
+    HWND floating = make_window(L"reparent floating pane");
+    HWND pane = CreateWindowExW(0, L"Wv2BehaviorTestWnd", L"pane", WS_CHILD | WS_VISIBLE, 0, 0, 600, 400,
+                                floating, nullptr, GetModuleHandleW(nullptr), nullptr);
+    v.controller->put_ParentWindow(pane);
+    step("float_pane", pane);
+    SetParent(pane, dock);
+    DestroyWindow(floating);
+    step("redock_pane", pane);
+    // (back in the window that holds it; not looked at in X: after the float above, the
+    // window manager does not show that window again on this test screen)
+    v.controller->put_ParentWindow(a);
+    pump_ms(500);
+    DestroyWindow(pane);
+    DestroyWindow(dock);
     if (probe) { FILE* f = _wfopen(file, L"a"); if (f) { fprintf(f, "done\n"); fclose(f); } }
+    if (pi.hProcess) {
+        if (foreign) PostMessageW(foreign, WM_CLOSE, 0, 0);
+        if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
     DestroyWindow(b);
 }
 
@@ -1807,6 +1929,7 @@ int wmain(int argc, wchar_t** argv)
     GetTempPathW(MAX_PATH, temp_path);
     std::wstring user_data = std::wstring(temp_path) + L"wv2_behavior_test_" + std::to_wstring(GetCurrentProcessId());
     std::wstring only = argc > 1 ? argv[1] : L"";
+    if (only == L"foreign_child" && argc > 2) return foreign_child((HWND)(ULONG_PTR)wcstoull(argv[2], nullptr, 10));
 
     HRESULT env_hr = E_PENDING;
     CreateCoreWebView2EnvironmentWithOptions(nullptr, user_data.c_str(), nullptr,

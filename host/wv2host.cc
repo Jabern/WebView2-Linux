@@ -222,9 +222,12 @@ static std::atomic<uint32_t> next_req{1};
 static std::atomic<bool> ipc_closed{false};
 static std::set<uint32_t> wait_closed_views;  // views the loader has closed (under wait_lock)
 
-// Navigation waits: the application's handlers may take their time (a dialog of their own),
-// but a request that is never answered must not hold the browser's UI thread for good
-static const int navigation_wait_ms = 300000;
+// Navigation waits have no time limit, as on Windows: the application's handlers may show a
+// dialog of their own and still cancel. The loader answers every request, also for a closed
+// view, and the wait ends when the view closes or the loader goes away.
+static const int navigation_wait_ms = -1;
+// A wait with no time limit says so in the log while it lasts
+static const int wait_log_ms = 300000;
 
 // Waits until the loader answers, closes the request's view or goes away, or timeout_ms
 // passes (-1: no limit); false without an answer
@@ -246,8 +249,13 @@ static bool request_sync(Msg m, Msg* reply, int timeout_ms) {
   }
   auto answered = [&] { return wait_replies.count(m.req) || ipc_closed || wait_closed_views.count(m.view); };
   bool ok = true;
-  if (timeout_ms < 0) wait_cond.wait(lock, answered);  // no time limit
-  else ok = wait_cond.wait_for(lock, std::chrono::milliseconds(timeout_ms), answered);
+  if (timeout_ms < 0) {  // no time limit
+    int waited = 0;
+    while (!wait_cond.wait_for(lock, std::chrono::milliseconds(wait_log_ms), answered)) {
+      waited += wait_log_ms;
+      hlog("request_sync_waiting type=%u view=%u req=%u for %d ms", m.type, m.view, m.req, waited);
+    }
+  } else ok = wait_cond.wait_for(lock, std::chrono::milliseconds(timeout_ms), answered);
   wait_pending.erase(m.req);
   if (!ok) hlog("request_sync_timeout type=%u view=%u req=%u after %d ms", m.type, m.view, m.req, timeout_ms);
   if (!ok || !wait_replies.count(m.req)) return false;
@@ -259,17 +267,41 @@ static bool request_sync(Msg m, Msg* reply, int timeout_ms) {
 // Requests answered asynchronously, like web resources and host object calls.
 using ReplyCallback = std::function<void(const Msg&)>;
 static std::mutex async_lock;
-static std::map<uint32_t, ReplyCallback> async_pending;
+struct AsyncRequest {
+  uint32_t type, view;
+  ReplyCallback callback;
+};
+
+// The answer the loader gives for a view that is gone (host_reply_default): deny or cancel
+// where an empty answer would allow
+static Msg default_reply(uint32_t type, uint32_t view) {
+  switch (type) {
+    case WV2_DOWNLOAD_STARTING:
+    case WV2_BASIC_AUTH_REQUEST:
+    case WV2_SERVER_CERT_ERROR:   // 0 would be ALWAYS_ALLOW
+    case WV2_CLIENT_CERT_REQUEST:
+    case WV2_LAUNCH_EXTERNAL_URI:
+    case WV2_SCREEN_CAPTURE_STARTING:
+      return make_msg(WV2_REPLY, view, 0, {"1"});
+    case WV2_CONTEXT_MENU_REQUEST:
+      return make_msg(WV2_REPLY, view, 0, {"1", "-1"});
+    case WV2_HOST_OBJECT_CALL:
+      return make_msg(WV2_HOST_OBJECT_RESULT, view, 0, {"0", "the WebView is gone"});
+    default:   // navigations go on as the browser would, dialogs dismissed, permissions denied
+      return make_msg(WV2_REPLY, view, 0, {"0"});
+  }
+}
+static std::map<uint32_t, AsyncRequest> async_pending;
 
 static void request_async(Msg m, ReplyCallback callback) {
   if (is_hidden_extension_view_id(m.view)) {
-    if (callback) callback(Msg{});
+    if (callback) callback(default_reply(m.type, m.view));
     return;
   }
   m.req = next_req++;
   {
     std::lock_guard<std::mutex> lock(async_lock);
-    async_pending[m.req] = std::move(callback);
+    async_pending[m.req] = AsyncRequest{m.type, m.view, std::move(callback)};
   }
   send_msg(m);
 }
@@ -2717,6 +2749,7 @@ static std::string bootstrap_script(const View* view) {
       functionSent.delete(id);
       if (f) functionIds.delete(f);
     },
+    heldFunctions: () => functions.size,   // for tests: functions the application may still hold
     resolve: (id, ok, value) => {
       const p = pending.get(id);
       if (!p) return;
@@ -12617,7 +12650,7 @@ class Client : public CefClient,
     hlog("before_browse view=%u url=%s transition=%u kind=%d id=%llu", view_, url.c_str(), transition, nav_kind,
          (unsigned long long)id);
     bool cancel = false;
-    // Navigations wait for the application's NavigationStarting handlers, up to five minutes
+    // Navigations wait for the application's NavigationStarting handlers
     if (request_sync(make_msg(WV2_NAVIGATION_STARTING, view_, 0,
                               {url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
                                std::to_string(nav_kind), std::to_string(id)}), &reply, navigation_wait_ms))
@@ -14783,7 +14816,7 @@ static void read_ipc() {
         std::lock_guard<std::mutex> lock(async_lock);
         auto it = async_pending.find(m.req);
         if (it != async_pending.end()) {
-          callback = std::move(it->second);
+          callback = std::move(it->second.callback);
           async_pending.erase(it);
         }
       }
@@ -14792,9 +14825,28 @@ static void read_ipc() {
     }
     if (m.type == WV2_CLOSE) {
       // the UI thread may be waiting on this view's application: it will not answer now
-      std::lock_guard<std::mutex> lock(wait_lock);
-      wait_closed_views.insert(m.view);
-      wait_cond.notify_all();
+      {
+        std::lock_guard<std::mutex> lock(wait_lock);
+        wait_closed_views.insert(m.view);
+        wait_cond.notify_all();
+      }
+      // nor will it answer the requests still open: they end with the loader's answer for a
+      // view that is gone
+      std::vector<AsyncRequest> ended;
+      {
+        std::lock_guard<std::mutex> lock(async_lock);
+        for (auto it = async_pending.begin(); it != async_pending.end();) {
+          if (it->second.view == m.view) {
+            ended.push_back(std::move(it->second));
+            it = async_pending.erase(it);
+          } else {
+            ++it;
+          }
+        }
+      }
+      if (!ended.empty()) hlog("view %u closed with %zu requests open", m.view, ended.size());
+      for (auto& request : ended)
+        if (request.callback) request.callback(default_reply(request.type, request.view));
     }
     static const bool times = getenv("WV2HOST_LOG_TIMES") != nullptr;
     if (times) hlog("ipc_in type=%u view=%u req=%u", m.type, m.view, m.req);

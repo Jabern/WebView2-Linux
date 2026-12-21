@@ -235,14 +235,24 @@ static const IDispatchVtbl js_object_vtbl =
  * the application's stack */
 #define MAX_JSON_DEPTH 100
 
-static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT32 frame_id, UINT depth );
+/* what parsing a call's arguments needs. functions counts the page's functions reached: the
+ * parser takes them in the order of the text and stops at the first error, so they are the
+ * first ones there, and the others are given back by release_page_functions. */
+struct parse_ctx
+{
+    struct webview *webview;
+    UINT32 frame_id;
+    UINT functions;
+};
+
+static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct parse_ctx *ctx, UINT depth );
 struct buffer;
 static void put_variant( struct buffer *b, VARIANT *v, struct webview *webview );
 static IDispatch *js_function_create( struct webview *webview, UINT32 frame_id, const char *id );
 static const char function_marker[] = "{\"__wv2_js_function__\":\"";
 #define MAX_FUNCTION_ID 40
 
-static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT32 frame_id, UINT depth )
+static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct parse_ctx *ctx, UINT depth )
 {
     const char *q, *e;
     SAFEARRAY *array;
@@ -260,7 +270,7 @@ static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct w
     {
         VARIANT item;
         e = skip_value( q );
-        if (FAILED(hr = parse_value( q, e, &item, webview, frame_id, depth + 1 ))) break;
+        if (FAILED(hr = parse_value( q, e, &item, ctx, depth + 1 ))) break;
         hr = SafeArrayPutElement( array, &i, &item );
         VariantClear( &item );
         if (FAILED(hr)) break;
@@ -277,7 +287,7 @@ static HRESULT parse_array( const char *p, const char *end, VARIANT *v, struct w
     return S_OK;
 }
 
-static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT32 frame_id, UINT depth )
+static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct parse_ctx *ctx, UINT depth )
 {
     struct js_object *object;
     const char *q, *e;
@@ -310,7 +320,7 @@ static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct 
         if (*q != ':') { SysFreeString( object->names[object->count] ); break; }
         q = skip_space( q + 1 );
         e = skip_value( q );
-        if (FAILED(hr = parse_value( q, e, &object->values[object->count], webview, frame_id, depth + 1 )))
+        if (FAILED(hr = parse_value( q, e, &object->values[object->count], ctx, depth + 1 )))
         {
             SysFreeString( object->names[object->count] );
             break;
@@ -329,7 +339,7 @@ static HRESULT parse_object( const char *p, const char *end, VARIANT *v, struct 
     return S_OK;
 }
 
-static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct webview *webview, UINT32 frame_id, UINT depth )
+static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct parse_ctx *ctx, UINT depth )
 {
     VariantInit( v );
     if (depth > MAX_JSON_DEPTH) return E_INVALIDARG;
@@ -362,7 +372,7 @@ static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct w
         }
         return S_OK;
     }
-    if (*p == '[') return parse_array( p, end, v, webview, frame_id, depth );
+    if (*p == '[') return parse_array( p, end, v, ctx, depth );
     if (*p == '{')
     {
         static const char marker[] = "{\"__wv2_host_object__\":";
@@ -372,7 +382,7 @@ static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct w
         if (!strncmp( p, marker, sizeof(marker) - 1 ) && *(q = skip_space( p + sizeof(marker) - 1 )) == '"')
         {
             BSTR name = parse_string( q, skip_string( q ) );
-            IDispatch *object = name ? webview_find_host_object( webview, name ) : NULL;
+            IDispatch *object = name ? webview_find_host_object( ctx->webview, name ) : NULL;
 
             SysFreeString( name );
             if (object)
@@ -398,14 +408,15 @@ static HRESULT parse_value( const char *p, const char *end, VARIANT *v, struct w
             if (!len || q[len] != '"') return E_INVALIDARG;
             memcpy( id, q, len );
             id[len] = 0;
-            if (webview && (function = js_function_create( webview, frame_id, id )))
+            ctx->functions++;
+            if (ctx->webview && (function = js_function_create( ctx->webview, ctx->frame_id, id )))
             {
                 V_VT( v ) = VT_DISPATCH;
                 V_DISPATCH( v ) = function;
             }
             return S_OK;
         }
-        return parse_object( p, end, v, webview, frame_id, depth );
+        return parse_object( p, end, v, ctx, depth );
     }
     return S_OK;
 }
@@ -770,9 +781,37 @@ static IDispatch *js_function_create( struct webview *webview, UINT32 frame_id, 
     return &function->IDispatch_iface;
 }
 
-HRESULT host_object_call( IDispatch *object, const char *member, const char *args_json, struct webview *webview,
-                          UINT32 frame_id, char **result_json, char **error )
+/* The page counts each function it sends until the object made for it is released. A call
+ * that ends before its arguments are parsed (no such object or member, too many arguments)
+ * makes none for some: the page is told to let those go, all of them after the first skip. */
+void release_page_functions( struct webview *webview, UINT32 frame_id, const char *args_json, UINT skip )
 {
+    const char *p = args_json;
+    UINT index = 0;
+
+    while (webview && p && (p = strstr( p, function_marker )))
+    {
+        const char *q = p + sizeof(function_marker) - 1;
+        char id[MAX_FUNCTION_ID + 1];
+        IDispatch *function;
+        size_t len = 0;
+
+        p = q;
+        while (len < MAX_FUNCTION_ID && ((q[len] >= '0' && q[len] <= '9') ||
+               (q[len] >= 'a' && q[len] <= 'f') || q[len] == '-'))
+            len++;
+        if (!len || q[len] != '"') continue;
+        if (index++ < skip) continue;
+        memcpy( id, q, len );
+        id[len] = 0;
+        if ((function = js_function_create( webview, frame_id, id ))) IDispatch_Release( function );
+    }
+}
+
+HRESULT host_object_call( IDispatch *object, const char *member, const char *args_json, struct webview *webview,
+                          UINT32 frame_id, UINT *functions, char **result_json, char **error )
+{
+    struct parse_ctx ctx = { webview, frame_id, 0 };
     VARIANT args[16], result;
     DISPPARAMS params = {0};
     EXCEPINFO excep = {0};
@@ -786,6 +825,7 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
     HRESULT hr;
 
     *result_json = *error = NULL;
+    *functions = 0;
     /* "\1g" and "\1s" before the name: a property read or write, from awaiting or assigning
      * a member of the page's host object proxy */
     if (member && member[0] == 1 && (member[1] == 'g' || member[1] == 's'))
@@ -815,11 +855,12 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
     while (*p && *p != ']' && count < ARRAY_SIZE(args))
     {
         end = skip_value( p );
-        if (FAILED(hr = parse_value( p, end, &args[count], webview, frame_id, 0 ))) break;
+        if (FAILED(hr = parse_value( p, end, &args[count], &ctx, 0 ))) break;
         count++;
         p = skip_space( end );
         if (*p == ',') p = skip_space( p + 1 );
     }
+    *functions = ctx.functions;
     if (SUCCEEDED(hr) && *p && *p != ']')
     {
         hr = DISP_E_BADPARAMCOUNT;   /* more arguments than we pass */
