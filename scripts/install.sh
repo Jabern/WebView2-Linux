@@ -53,17 +53,31 @@ if [ -f "$X11" ] && ! LC_ALL=C grep -q -a "_.w.i.n.e._.x.1.1._.n.a.t.i.v.e._.c.h
     refuse "$WINE_DIR has no patches from wine-patches/: the browser could not show in its windows"
 fi
 
-# each file goes in under a temporary name, then takes the place of the old one
-for f in $FILES; do
-    [ -f "$HERE/lib/$f" ] || continue
-    [ -d "$LIB/$(dirname "$f")" ] || { echo "skipping $f: this Wine has no $(dirname "$f")"; continue; }
-    install -m644 "$HERE/lib/$f" "$LIB/$f.new"
-    mv -f "$LIB/$f.new" "$LIB/$f"
-done
+# everything is copied in under temporary names first, so a copy that fails (a full disk)
+# leaves the old install as it was; only then does each take the place of the old one
+STAGED=""
+unstage() {
+    rm -rf "$LIB/wine-webview2.new"
+    for f in $STAGED; do rm -f "$LIB/$f.new"; done
+    # stopped between the two moves of the browser folder: the old one goes back
+    [ ! -d "$LIB/wine-webview2" ] && [ -d "$LIB/wine-webview2.old" ] && mv "$LIB/wine-webview2.old" "$LIB/wine-webview2"
+    return 0
+}
+trap 'unstage' EXIT
+trap 'exit 1' INT TERM HUP
 rm -rf "$LIB/wine-webview2.new" "$LIB/wine-webview2.old"
 cp -a "$HERE/lib/wine-webview2" "$LIB/wine-webview2.new"
 chmod 755 "$LIB/wine-webview2.new/wv2host"
+for f in $FILES; do
+    [ -f "$HERE/lib/$f" ] || continue
+    [ -d "$LIB/$(dirname "$f")" ] || { echo "skipping $f: this Wine has no $(dirname "$f")"; continue; }
+    STAGED="$STAGED $f"
+    install -m644 "$HERE/lib/$f" "$LIB/$f.new"
+done
 [ -d "$LIB/wine-webview2" ] && mv "$LIB/wine-webview2" "$LIB/wine-webview2.old"
 mv "$LIB/wine-webview2.new" "$LIB/wine-webview2"
+for f in $STAGED; do mv -f "$LIB/$f.new" "$LIB/$f"; done
+STAGED=""
+trap - EXIT
 rm -rf "$LIB/wine-webview2.old"
 echo "WebView2-Linux installed in $WINE_DIR"
