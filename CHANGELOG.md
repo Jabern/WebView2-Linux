@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.7
+
+- Wine: a WebView docked back in a window that draws with OpenGL or Vulkan itself shows its
+  page again instead of black. When that window's own drawing surface moves out of or back into
+  its X window, the windows of other processes inside it show their last frames again.
+- Wine: a window whose X children can't be moved to the hidden parent no longer ends the
+  process (BadWindow and BadMatch there are expected), and they are moved even when listing
+  the window's children fails.
+
 ## v0.1.6
 
 - Wine: a pane docked back shows all of its WebView again. A window that gets a new
