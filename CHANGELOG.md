@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.6
+
+- Wine: a pane docked back shows all of its WebView again. A window that gets a new
+  surface loses the shape its old surface left on its X window (where its parents cut it off
+  before it moved), which kept most of the docked pane from showing.
+
 ## v0.1.5
 
 - Controllers and environments released last on another thread than their own are freed on
