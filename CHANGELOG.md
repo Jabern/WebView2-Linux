@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.1.5
+
+- Controllers and environments released last on another thread than their own are freed on
+  their own thread, and messages for them stop reaching them first; their windows no longer
+  keep the browser process running.
+- A page's functions passed to a host object call that fails before taking its arguments
+  (no such object or member, too many arguments) are released in the page.
+- Navigations wait for the application's `NavigationStarting` handlers for as long as they
+  take, as in WebView2, instead of going ahead after five minutes.
+- `install.sh` copies everything in before it replaces anything: an install that fails
+  while copying leaves the old one as it was.
+- Wine: a pane docked back from its floating window shows its WebView again (its X window
+  was destroyed with the floating window's); X windows of other processes' child windows are
+  kept when a window is docked or floated; a child window whose X parent could not be
+  changed tries again later.
+- Requests the browser still waits on when a WebView closes are answered (deny or cancel).
+- Host object arguments are checked as JSON whole, in one pass, before they are parsed.
+
 ## v0.1.4
 
 - A page's functions given to host objects arrive as `IDispatch` objects that call the
