@@ -207,6 +207,7 @@ struct environment
     HWND window;
     WCHAR *user_data_folder;
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *created_handler;
+    BOOL starting;    /* the host has not reported in yet: a reference is held for it */
     struct event_list new_version_available;
     struct event_list process_infos_changed;
     struct event_list browser_process_exited;
@@ -523,10 +524,14 @@ static void CALLBACK env_start_timeout( HWND hwnd, UINT msg, UINT_PTR id, DWORD 
 
     KillTimer( hwnd, id );
     if (!env) return;
-    if (env->created_handler && env->host)
+    if (env->starting && env->host)
     {
         ERR( "the browser did not start within %u seconds; ending it\n", START_TIMEOUT / 1000 );
         host_kill( env->host );
+        /* its going is reported as for a crash, if this window still hears of it; the
+         * reference held while starting goes now either way */
+        env->starting = FALSE;
+        ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );
     }
     ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );
 }
@@ -545,27 +550,42 @@ static void environment_message_dispatch( struct environment *env, struct msg *m
 {
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler = env->created_handler;
 
-    if (msg->type != WV2_READY && msg->type != WV2_PROCESS_FAILED) return;
-    KillTimer( env->window, START_TIMER );
-    if (msg->type == WV2_READY)
+    if (msg->type == WV2_LOADER_ENV_CREATED || (msg->type == WV2_READY && handler))
     {
+        /* as WebView2 does: right away, not when the browser has started; what needs the
+         * browser waits for it, and a browser that fails reaches the application through
+         * its controllers and BrowserProcessExited */
         if (!handler) return;
         env->created_handler = NULL;
-        TRACE( "environment %p ready\n", env );
+        TRACE( "environment %p created\n", env );
         ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Invoke( handler, S_OK, environment_iface( env ) );
         ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( handler );
-        ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );  /* held while starting */
+        ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );  /* the handler's */
+        if (msg->type == WV2_LOADER_ENV_CREATED) return;
+    }
+    if (msg->type != WV2_READY && msg->type != WV2_PROCESS_FAILED) return;
+    if (env->starting)
+    {
+        KillTimer( env->window, START_TIMER );
+        env->starting = FALSE;
+        /* held while starting; the message holds another */
+        ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );
+    }
+    if (msg->type == WV2_READY)
+    {
+        TRACE( "environment %p ready\n", env );
         return;
     }
     if (handler)
     {
+        /* the browser went before the environment was handed over: it can't be */
         env->created_handler = NULL;
         TRACE( "environment %p failed\n", env );
         ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Invoke( handler, HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), NULL );
         ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( handler );
-        ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );
-        return;
+        ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );  /* the handler's */
     }
+    else
     {
         ICoreWebView2BrowserProcessExitedEventArgs *args = NULL;
         TRACE( "environment %p browser process exited\n", env );
@@ -629,9 +649,12 @@ HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args
     }
     env->created_handler = handler;
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_AddRef( handler );
+    env->starting = TRUE;
+    ICoreWebView2Environment15_AddRef( &env->ICoreWebView2Environment12_iface );   /* held while starting */
     SetTimer( env->window, START_TIMER, START_TIMEOUT, env_start_timeout );
+    post_loader_message( env->window, WV2_LOADER_ENV_CREATED, 0 );
     TRACE( "environment %p, user data %s\n", env, debugstr_w( env->user_data_folder ) );
-    return S_OK;   /* our reference is given to the handler when the host is ready */
+    return S_OK;   /* our reference is given to the handler */
 }
 
 /* Host arguments for the environment options, one per line: the application's browser

@@ -80,6 +80,9 @@ struct host;
 typedef void (*host_message_callback)( struct msg *msg, void *context );
 
 HRESULT host_start( const WCHAR *user_data_folder, const char *host_args, HWND window, struct host **out );
+/* messages of the loader's own (or as if from the host) for an object's message window */
+#define WV2_LOADER_ENV_CREATED 0x7fff0001
+void post_loader_message( HWND window, UINT type, UINT view );
 void host_release( struct host *host );
 void host_detach( struct host *host, HWND window );
 void host_add_ref( struct host *host );

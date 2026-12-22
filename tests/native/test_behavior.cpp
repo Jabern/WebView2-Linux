@@ -18,6 +18,7 @@ extern "C" {
 __declspec(dllimport) HRESULT WINAPI CreateCoreWebView2EnvironmentWithOptions(
     PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*,
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
+__declspec(dllimport) HRESULT WINAPI GetAvailableCoreWebView2BrowserVersionString(PCWSTR, LPWSTR*);
 }
 
 static int g_passes = 0, g_failures = 0;
@@ -1090,7 +1091,123 @@ static void test_host_crash(View&)
     check(FAILED(hr) || (wait_until([&]{ return script_hr != E_PENDING; }, 5000) && FAILED(script_hr)),
           L"host crash: a later call fails");
     close_view(c);
+
+    // a controller asked of the environment now fails in its completed handler: the
+    // environment is handed over without waiting for the browser, so that is where an
+    // application learns that it is gone
+    HWND hwnd = make_window(L"host crash: later controller");
+    HRESULT later_hr = E_PENDING, call_hr;
+    call_hr = env->CreateCoreWebView2Controller(hwnd,
+        Handler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+            [&](HRESULT h, ICoreWebView2Controller*) { later_hr = h; return S_OK; }));
+    check(SUCCEEDED(call_hr) && wait_until([&]{ return later_hr != E_PENDING; }, 10000) && FAILED(later_hr),
+          L"host crash: a later controller fails in its handler",
+          std::to_wstring((long)call_hr) + L" " + std::to_wstring((long)later_hr));
+    DestroyWindow(hwnd);
     env->Release();
+}
+
+// ---------------------------------------------------------------------------
+// The environment is handed over as WebView2 does, right away, not once the browser has
+// started (some 70 ms later): frameworks race it. An application that set a WebView's
+// Source while it waited for the environment it creates itself had the framework start a
+// default one meanwhile and fail ("already initialized with a different environment").
+// Its getters answer from the start, and a controller asked for in its handler waits for
+// the browser.
+
+static bool g_early_marker;
+
+static LRESULT CALLBACK early_marker_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_APP + 0x77) { g_early_marker = true; return 0; }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void test_early_environment(View& v)
+{
+    wprintf(L"== early environment ==\n");
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = early_marker_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"Wv2BehaviorEarlyMarker";
+    RegisterClassW(&wc);
+    HWND marker = CreateWindowW(L"Wv2BehaviorEarlyMarker", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    // a folder of its own: its browser starts with it, as an application's first one does
+    std::wstring folder = std::wstring(temp) + L"wv2_behavior_early_" + std::to_wstring(GetCurrentProcessId());
+    ICoreWebView2Environment* env = nullptr;
+    HRESULT env_hr = E_PENDING, ctl_hr = E_PENDING;
+    bool before_marker = false;
+    std::wstring version, data_folder;
+    ICoreWebView2Controller* controller = nullptr;
+    HWND hwnd = make_window(L"early environment");
+    DWORD start = GetTickCount(), handed = 0;
+    g_early_marker = false;
+    HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), nullptr,
+        Handler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [&](HRESULT h, ICoreWebView2Environment* e) {
+                env_hr = h;
+                handed = GetTickCount() - start;
+                before_marker = !g_early_marker;
+                if (FAILED(h) || !e) return S_OK;
+                env = e; e->AddRef();
+                LPWSTR s = nullptr;
+                e->get_BrowserVersionString(&s); version = take_str(s);
+                ICoreWebView2Environment7* e7 = nullptr;
+                if (SUCCEEDED(e->QueryInterface(IID_ICoreWebView2Environment7, (void**)&e7))) {
+                    s = nullptr; e7->get_UserDataFolder(&s); data_folder = take_str(s);
+                    e7->Release();
+                }
+                // what WPF does next: a controller, right away
+                HRESULT call = e->CreateCoreWebView2Controller(hwnd,
+                    Handler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                        [&](HRESULT h2, ICoreWebView2Controller* c) {
+                            ctl_hr = h2;
+                            if (SUCCEEDED(h2) && c) { controller = c; c->AddRef(); }
+                            return S_OK;
+                        }));
+                if (FAILED(call)) ctl_hr = call;
+                return S_OK;
+            }));
+    // what the application does on its next message, as Eto setting Source: the environment
+    // is in its hands by then
+    PostMessageW(marker, WM_APP + 0x77, 0, 0);
+    check(SUCCEEDED(hr), L"early environment: created", std::to_wstring((long)hr));
+    bool got = wait_until([&]{ return env_hr != E_PENDING; }, 30000) && SUCCEEDED(env_hr) && env;
+    check(got, L"early environment: handed over", std::to_wstring((long)env_hr));
+    check(got && before_marker, L"early environment: handed over before the application's next message",
+          std::to_wstring(handed) + L" ms");
+    LPWSTR available = nullptr;
+    GetAvailableCoreWebView2BrowserVersionString(nullptr, &available);
+    std::wstring expected = take_str(available);
+    check(got && !version.empty() && version == expected, L"early environment: BrowserVersionString at once",
+          version + L" / " + expected);
+    check(got && _wcsicmp(data_folder.c_str(), folder.c_str()) == 0, L"early environment: UserDataFolder at once",
+          data_folder);
+    bool created = wait_until([&]{ return ctl_hr != E_PENDING; }, 30000) && SUCCEEDED(ctl_hr) && controller;
+    check(created, L"early environment: a controller asked for in the handler is created",
+          std::to_wstring((long)ctl_hr));
+    if (created) {
+        ICoreWebView2* webview = nullptr;
+        controller->get_CoreWebView2(&webview);
+        bool done = false, ok = false;
+        EventRegistrationToken token;
+        webview->add_NavigationCompleted(Handler<ICoreWebView2NavigationCompletedEventHandler>(
+            [&](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) {
+                BOOL s = FALSE; args->get_IsSuccess(&s); ok = s; done = true; return S_OK;
+            }), &token);
+        webview->NavigateToString(L"<title>early</title><p>early</p>");
+        check(wait_until([&]{ return done; }, 15000) && ok, L"early environment: its WebView navigates");
+        webview->Release();
+        controller->Close();
+        controller->Release();
+    }
+    if (env) env->Release();
+    DestroyWindow(hwnd);
+    DestroyWindow(marker);
+    check(exec(v, L"1 + 1") == L"2", L"early environment: the first environment still works");
 }
 
 // ---------------------------------------------------------------------------
@@ -2008,6 +2125,7 @@ int wmain(int argc, wchar_t** argv)
         {L"function_arguments", test_function_arguments},
         {L"wrong_thread", test_wrong_thread},
         {L"reparent", test_reparent},
+        {L"early_environment", test_early_environment},
         {L"host_crash", test_host_crash},
     };
     for (auto& t : tests) {

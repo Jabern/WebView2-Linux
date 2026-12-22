@@ -354,7 +354,16 @@ static struct host *host_spawn( const char *cache_path, const char *drive_c, con
     host->ref = 1;
     host->handle = params.handle;
     host->pid = params.pid;
-    wcscpy( host->browser_version, L"156.0.0.0" );
+    /* what the environment answers until the host reports its own: the installed engine's */
+    {
+        struct host_version_params version;
+        char buf[64];
+
+        version.version = buf;
+        version.size = sizeof(buf);
+        if (WINE_UNIX_CALL( unix_host_version, &version )) strcpy( buf, "156.0.0.0" );
+        MultiByteToWideChar( CP_UTF8, 0, buf, -1, host->browser_version, ARRAY_SIZE(host->browser_version) - 1 );
+    }
     list_init( &host->views );
     InitializeCriticalSectionEx( &host->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     host->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": host.cs");
@@ -399,6 +408,12 @@ HRESULT host_start( const WCHAR *user_data_folder, const char *host_args, HWND w
     TRACE( "%s host %p for %s\n", found ? "sharing" : "started", host, debugstr_w( user_data_folder ) );
     *out = host;
     return S_OK;
+}
+
+/* a message of ours, not the host's, for an object's message window */
+void post_loader_message( HWND window, UINT type, UINT view )
+{
+    post_simple( window, type, view );
 }
 
 void host_add_ref( struct host *host )

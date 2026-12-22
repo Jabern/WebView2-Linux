@@ -1184,20 +1184,15 @@ static HRESULT controller_create_internal( struct environment *env, HWND parent,
     msg_add_wstr( &w, controller->profile_name );
     msg_add_int( &w, controller->in_private );
     msg_add_wstr( &w, controller->script_locale );
-    if (FAILED(hr = host_send( controller->host, &w )))
+    hr = host_send( controller->host, &w );
+    if (FAILED(hr))
     {
-        host_unregister_view( controller->host, controller->view );
-        if (composition)
-        {
-            ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler_Release( comp_handler );
-            controller->composition_created_handler = NULL;
-        }
-        else
-        {
-            ICoreWebView2CreateCoreWebView2ControllerCompletedHandler_Release( handler );
-            controller->created_handler = NULL;
-        }
-        goto failed;
+        /* the browser can't be reached, mostly as it is gone, maybe before it reported in: the
+         * environment was handed over without waiting for it, so the application learns it
+         * here, as from WebView2 */
+        WARN( "can't send to the browser process (%#lx); controller %p fails\n", hr, controller );
+        post_loader_message( controller->message_window, WV2_PROCESS_FAILED, controller->view );
+        return S_OK;
     }
     TRACE( "controller %p, view %u, parent %p, window %p, X window %#Ix%s\n", controller, controller->view, parent,
            controller->window, xid, composition ? " (composition)" : "" );
