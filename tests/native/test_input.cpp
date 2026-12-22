@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string>
 #include "WebView2.h"
+#include "client_area.h"
 
 extern "C" __declspec(dllimport) HRESULT WINAPI CreateCoreWebView2EnvironmentWithOptions(
     PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*,
@@ -58,7 +59,7 @@ public:
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller* controller) override {
         if (FAILED(hr) || !controller) { wprintf(L"INPUT_FAIL controller hr=0x%08lx\n", (unsigned long)hr); PostQuitMessage(1); return S_OK; }
         g_controller = controller; controller->AddRef();
-        RECT rc; GetClientRect(g_hwnd, &rc); controller->put_Bounds(rc); controller->put_IsVisible(TRUE);
+        RECT rc = client_area(g_hwnd); controller->put_Bounds(rc); controller->put_IsVisible(TRUE);
         controller->get_CoreWebView2(&g_webview);
         EventRegistrationToken tok;
         MessageHandler* mh = new MessageHandler(); g_webview->add_WebMessageReceived(mh, &tok); mh->Release();

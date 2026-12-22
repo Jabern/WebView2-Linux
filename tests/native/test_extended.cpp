@@ -9,6 +9,7 @@
 #include <functional>
 #include <vector>
 #include "WebView2.h"
+#include "client_area.h"
 
 extern "C" {
 __declspec(dllimport) HRESULT WINAPI CreateCoreWebView2EnvironmentWithOptions(
@@ -1662,6 +1663,8 @@ int wmain(int argc, wchar_t** argv)
     check(cd->done && SUCCEEDED(cd->hr) && cd->ctrl != nullptr, L"CreateCoreWebView2ControllerWithOptions callback");
     ICoreWebView2Controller* ctrl = cd->ctrl;
     if (!ctrl) { wprintf(L"TEST SUMMARY passes=%d failures=%d\n", g_passes, g_failures); return 1; }
+    // not the bounds it starts with, which are empty when the window is minimized for a moment
+    check(SUCCEEDED(ctrl->put_Bounds(client_area(hwnd))), L"put_Bounds to the client area");
     ICoreWebView2* wv = nullptr;
     check(SUCCEEDED(ctrl->get_CoreWebView2(&wv)) && wv != nullptr, L"get_CoreWebView2");
     ICoreWebView2_22* wv22 = nullptr; wv->QueryInterface(IID_ICoreWebView2_22, (void**)&wv22);

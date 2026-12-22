@@ -13,6 +13,7 @@
 #include <functional>
 #include <type_traits>
 #include "WebView2.h"
+#include "client_area.h"
 
 extern "C" {
 __declspec(dllimport) HRESULT WINAPI CreateCoreWebView2EnvironmentWithOptions(
@@ -240,7 +241,7 @@ static bool create_view(View& v, const wchar_t* title)
                 return S_OK;
             }));
     if (!wait_until([&]{ return result != E_PENDING; }, 30000) || FAILED(result) || !v.controller) return false;
-    RECT rc; GetClientRect(v.hwnd, &rc);
+    RECT rc = client_area(v.hwnd);
     v.controller->put_Bounds(rc);
     v.controller->get_CoreWebView2(&v.webview);
     v.webview->get_Settings(&v.settings);

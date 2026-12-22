@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include "WebView2.h"
+#include "client_area.h"
 
 #ifndef E_BOUNDS  /* missing from older MinGW headers */
 #define E_BOUNDS ((HRESULT)0x8000000BL)
@@ -1327,7 +1328,7 @@ int wmain(int argc, wchar_t** argv)
     ed->env->CreateCoreWebView2Controller(hwnd, cd);
     wait_for([&] { return cd->done; }, 60000);
     if (!cd->controller) { wprintf(L"FAIL controller\n"); return 1; }
-    RECT rc; GetClientRect(hwnd, &rc);
+    RECT rc = client_area(hwnd);
     cd->controller->put_Bounds(rc);
     ICoreWebView2* wv = nullptr;
     cd->controller->get_CoreWebView2(&wv);

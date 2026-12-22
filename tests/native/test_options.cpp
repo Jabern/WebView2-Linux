@@ -8,6 +8,7 @@
 #include <wchar.h>
 #include <string>
 #include "WebView2.h"
+#include "client_area.h"
 
 extern "C" __declspec(dllimport) HRESULT WINAPI CreateCoreWebView2EnvironmentWithOptions(
     PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*,
@@ -307,8 +308,7 @@ int wmain(int argc, wchar_t** argv)
     wait_for([&] { return cd->done; }, 30000);
     check(cd->controller != nullptr, L"Controller");
     if (!cd->controller) return 1;
-    RECT rc;
-    GetClientRect(hwnd, &rc);
+    RECT rc = client_area(hwnd);
     cd->controller->put_Bounds(rc);
     ICoreWebView2* wv = nullptr;
     cd->controller->get_CoreWebView2(&wv);

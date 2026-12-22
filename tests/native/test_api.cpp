@@ -8,6 +8,7 @@
 #include <string>
 #include <functional>
 #include "WebView2.h"
+#include "client_area.h"
 
 extern "C" {
 __declspec(dllimport) HRESULT WINAPI CreateCoreWebView2EnvironmentWithOptions(
@@ -276,7 +277,7 @@ public:
         check(SUCCEEDED(hr) && controller != nullptr, L"CreateCoreWebView2Controller callback");
         if (FAILED(hr) || !controller) { finish_test(); return S_OK; }
         g.controller = controller; controller->AddRef();
-        RECT rc; GetClientRect(g.hwnd, &rc);
+        RECT rc = client_area(g.hwnd);
         controller->put_Bounds(rc);
         controller->put_IsVisible(TRUE);
         IUnknown* p = nullptr;
