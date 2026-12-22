@@ -6,6 +6,8 @@
   as WebView2 does. v0.1.8 completed on the next message, too late for an application that sets
   a WebView's Source in the same code: it still failed with "already initialized with a
   different CoreWebView2Environment".
+- Known: on some runs of the extended test, a page stops getting mouse input after a navigation,
+  and 9 of its 314 checks fail. v0.1.8 does it too; the cause is not found yet.
 
 ## v0.1.8
 
