@@ -14,6 +14,23 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -w "${XDG_RUNTIME_DIR:-/nonexistent}" ]; then
     XDG_RUNTIME_DIR=$(mktemp -d); chmod 700 "$XDG_RUNTIME_DIR"; export XDG_RUNTIME_DIR
 fi
+# A bus that starts no services: a second xdg-document-portal would take over the desktop's
+# $XDG_RUNTIME_DIR/doc and remove it at the end, and then no Flatpak application starts.
+BUS=$(mktemp)
+cat > "$BUS" <<'BUS_EOF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+BUS_EOF
 INNER=$(mktemp)
 cat > "$INNER" <<'INNER_EOF'
 #!/bin/sh
@@ -29,8 +46,8 @@ chmod +x "$INNER"
 set +e
 env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY WV2_HERE="$HERE" WV2_HEADLESS=1 \
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--password-store=basic --use-fake-device-for-media-stream" \
-    dbus-run-session -- mutter --wayland --headless --virtual-monitor 1920x1080 \
+    dbus-run-session --config-file="$BUS" -- mutter --wayland --headless --virtual-monitor 1920x1080 \
     --wayland-display "wv2-test-$$" -- "$INNER" "$@"
 rc=$?
-rm -f "$INNER"
+rm -f "$INNER" "$BUS"
 exit $rc
