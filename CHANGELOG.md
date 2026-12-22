@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.8
+
+- The environment is handed to the application right away, as WebView2 does, not once the
+  browser has started. Applications that set a WebView's Source while they waited for the
+  environment they create no longer fail with "already initialized with a different
+  CoreWebView2Environment". Controllers asked for before the browser is up wait for it, and a
+  browser that fails reaches the application through the controllers' completed handlers and
+  BrowserProcessExited.
+
 ## v0.1.7
 
 - Wine: a WebView docked back in a window that draws with OpenGL or Vulkan itself shows its
