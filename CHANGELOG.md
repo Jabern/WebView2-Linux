@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.9
+
+- CreateCoreWebView2EnvironmentWithOptions completes before it returns, on the caller's thread,
+  as WebView2 does. v0.1.8 completed on the next message, too late for an application that sets
+  a WebView's Source in the same code: it still failed with "already initialized with a
+  different CoreWebView2Environment".
+
 ## v0.1.8
 
 - The environment is handed to the application right away, as WebView2 does, not once the
