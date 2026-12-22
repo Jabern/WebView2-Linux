@@ -209,6 +209,7 @@ struct View {
 };
 
 static ICoreWebView2Environment* g_env;
+static int count_message_windows();
 
 static HWND make_window(const wchar_t* title)
 {
@@ -1108,49 +1109,35 @@ static void test_host_crash(View&)
 }
 
 // ---------------------------------------------------------------------------
-// The environment is handed over as WebView2 does, right away, not once the browser has
-// started (some 70 ms later): frameworks race it. An application that set a WebView's
-// Source while it waited for the environment it creates itself had the framework start a
-// default one meanwhile and fail ("already initialized with a different environment").
-// Its getters answer from the start, and a controller asked for in its handler waits for
-// the browser.
-
-static bool g_early_marker;
-
-static LRESULT CALLBACK early_marker_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    if (msg == WM_APP + 0x77) { g_early_marker = true; return 0; }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
+// The environment is handed over as WebView2 does: the completed handler runs before
+// CreateCoreWebView2EnvironmentWithOptions returns, not once the browser has started nor on
+// the next message. An application that goes on to set a WebView's Source in the same code
+// otherwise had the framework start a default environment first, and failed ("already
+// initialized with a different environment"). Its getters answer from the start, and a
+// controller asked for in its handler waits for the browser.
 
 static void test_early_environment(View& v)
 {
     wprintf(L"== early environment ==\n");
-    WNDCLASSW wc = {};
-    wc.lpfnWndProc = early_marker_proc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"Wv2BehaviorEarlyMarker";
-    RegisterClassW(&wc);
-    HWND marker = CreateWindowW(L"Wv2BehaviorEarlyMarker", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE,
-                                nullptr, GetModuleHandleW(nullptr), nullptr);
     WCHAR temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
     // a folder of its own: its browser starts with it, as an application's first one does
     std::wstring folder = std::wstring(temp) + L"wv2_behavior_early_" + std::to_wstring(GetCurrentProcessId());
     ICoreWebView2Environment* env = nullptr;
     HRESULT env_hr = E_PENDING, ctl_hr = E_PENDING;
-    bool before_marker = false;
+    bool returned = false, inside = false;
+    DWORD handler_thread = 0;
     std::wstring version, data_folder;
     ICoreWebView2Controller* controller = nullptr;
     HWND hwnd = make_window(L"early environment");
     DWORD start = GetTickCount(), handed = 0;
-    g_early_marker = false;
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), nullptr,
         Handler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [&](HRESULT h, ICoreWebView2Environment* e) {
                 env_hr = h;
                 handed = GetTickCount() - start;
-                before_marker = !g_early_marker;
+                inside = !returned;
+                handler_thread = GetCurrentThreadId();
                 if (FAILED(h) || !e) return S_OK;
                 env = e; e->AddRef();
                 LPWSTR s = nullptr;
@@ -1171,13 +1158,12 @@ static void test_early_environment(View& v)
                 if (FAILED(call)) ctl_hr = call;
                 return S_OK;
             }));
-    // what the application does on its next message, as Eto setting Source: the environment
-    // is in its hands by then
-    PostMessageW(marker, WM_APP + 0x77, 0, 0);
+    returned = true;
     check(SUCCEEDED(hr), L"early environment: created", std::to_wstring((long)hr));
     bool got = wait_until([&]{ return env_hr != E_PENDING; }, 30000) && SUCCEEDED(env_hr) && env;
     check(got, L"early environment: handed over", std::to_wstring((long)env_hr));
-    check(got && before_marker, L"early environment: handed over before the application's next message",
+    check(got && inside && handler_thread == GetCurrentThreadId(),
+          L"early environment: handed over before the call returns, on its thread",
           std::to_wstring(handed) + L" ms");
     LPWSTR available = nullptr;
     GetAvailableCoreWebView2BrowserVersionString(nullptr, &available);
@@ -1206,7 +1192,16 @@ static void test_early_environment(View& v)
     }
     if (env) env->Release();
     DestroyWindow(hwnd);
-    DestroyWindow(marker);
+
+    // an application that keeps nothing: the environment goes, with its browser still starting
+    bool ran = false;
+    int windows = count_message_windows();
+    hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, (folder + L"_dropped").c_str(), nullptr,
+        Handler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [&](HRESULT, ICoreWebView2Environment*) { ran = true; return S_OK; }));
+    check(SUCCEEDED(hr) && ran && wait_until([&]{ return count_message_windows() == windows; }, 30000),
+          L"early environment: one the application drops at once goes away",
+          std::to_wstring(count_message_windows() - windows));
     check(exec(v, L"1 + 1") == L"2", L"early environment: the first environment still works");
 }
 

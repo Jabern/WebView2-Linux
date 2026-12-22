@@ -206,7 +206,6 @@ struct environment
     struct host *host;
     HWND window;
     WCHAR *user_data_folder;
-    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *created_handler;
     BOOL starting;    /* the host has not reported in yet: a reference is held for it */
     struct event_list new_version_available;
     struct event_list process_infos_changed;
@@ -262,7 +261,6 @@ static ULONG STDMETHODCALLTYPE env_Release( ICoreWebView2Environment15 *iface )
     if (!ref)
     {
         message_window_detach( env->window, env->host );   /* first: nothing reaches it again */
-        if (env->created_handler) ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( env->created_handler );
         event_list_clear( &env->new_version_available );
         event_list_clear( &env->process_infos_changed );
         event_list_clear( &env->browser_process_exited );
@@ -548,21 +546,8 @@ static void environment_message( void *context, struct msg *msg )
 
 static void environment_message_dispatch( struct environment *env, struct msg *msg )
 {
-    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler = env->created_handler;
+    ICoreWebView2BrowserProcessExitedEventArgs *args = NULL;
 
-    if (msg->type == WV2_LOADER_ENV_CREATED || (msg->type == WV2_READY && handler))
-    {
-        /* as WebView2 does: right away, not when the browser has started; what needs the
-         * browser waits for it, and a browser that fails reaches the application through
-         * its controllers and BrowserProcessExited */
-        if (!handler) return;
-        env->created_handler = NULL;
-        TRACE( "environment %p created\n", env );
-        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Invoke( handler, S_OK, environment_iface( env ) );
-        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( handler );
-        ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );  /* the handler's */
-        if (msg->type == WV2_LOADER_ENV_CREATED) return;
-    }
     if (msg->type != WV2_READY && msg->type != WV2_PROCESS_FAILED) return;
     if (env->starting)
     {
@@ -576,27 +561,14 @@ static void environment_message_dispatch( struct environment *env, struct msg *m
         TRACE( "environment %p ready\n", env );
         return;
     }
-    if (handler)
+    TRACE( "environment %p browser process exited\n", env );
+    if (SUCCEEDED(browser_process_exited_args_create( COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_FAILED,
+                                                       host_pid( env->host ), &args )))
     {
-        /* the browser went before the environment was handed over: it can't be */
-        env->created_handler = NULL;
-        TRACE( "environment %p failed\n", env );
-        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Invoke( handler, HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), NULL );
-        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( handler );
-        ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );  /* the handler's */
+        event_invoke( &env->browser_process_exited, (IUnknown *)environment_iface( env ), (IUnknown *)args );
+        ICoreWebView2BrowserProcessExitedEventArgs_Release( args );
     }
-    else
-    {
-        ICoreWebView2BrowserProcessExitedEventArgs *args = NULL;
-        TRACE( "environment %p browser process exited\n", env );
-        if (SUCCEEDED(browser_process_exited_args_create( COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_FAILED,
-                                                           host_pid( env->host ), &args )))
-        {
-            event_invoke( &env->browser_process_exited, (IUnknown *)environment_iface( env ), (IUnknown *)args );
-            ICoreWebView2BrowserProcessExitedEventArgs_Release( args );
-        }
-        event_invoke( &env->process_infos_changed, (IUnknown *)environment_iface( env ), NULL );
-    }
+    event_invoke( &env->process_infos_changed, (IUnknown *)environment_iface( env ), NULL );
 }
 
 /* The folder of a user data folder left out: next to the executable, as WebView2 has
@@ -647,14 +619,20 @@ HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args
         free( env );
         return hr;
     }
-    env->created_handler = handler;
-    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_AddRef( handler );
     env->starting = TRUE;
     ICoreWebView2Environment15_AddRef( &env->ICoreWebView2Environment12_iface );   /* held while starting */
     SetTimer( env->window, START_TIMER, START_TIMEOUT, env_start_timeout );
-    post_loader_message( env->window, WV2_LOADER_ENV_CREATED, 0 );
     TRACE( "environment %p, user data %s\n", env, debugstr_w( env->user_data_folder ) );
-    return S_OK;   /* our reference is given to the handler */
+
+    /* As WebView2 does: before the call returns, not when the browser has started, nor on the
+     * next message. Applications go on in the same code as if they had the environment. What
+     * needs the browser waits for it, and a browser that fails reaches the application
+     * through its controllers and BrowserProcessExited. */
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_AddRef( handler );
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Invoke( handler, S_OK, environment_iface( env ) );
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( handler );
+    ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );   /* the handler took its own */
+    return S_OK;
 }
 
 /* Host arguments for the environment options, one per line: the application's browser

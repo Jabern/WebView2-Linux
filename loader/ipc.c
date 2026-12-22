@@ -410,7 +410,7 @@ HRESULT host_start( const WCHAR *user_data_folder, const char *host_args, HWND w
     return S_OK;
 }
 
-/* a message of ours, not the host's, for an object's message window */
+/* a message as if from the host for an object's message window */
 void post_loader_message( HWND window, UINT type, UINT view )
 {
     post_simple( window, type, view );
