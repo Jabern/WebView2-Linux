@@ -16681,6 +16681,12 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
 
 // Chromium's zygote gives forked processes a new stack guard (--change-stack-guard-on-fork),
 // so a frame set up before the fork, like this one, must not check it on return.
+// a window may go before a request about it arrives: Xlib would end the process for that
+static int x_error(Display*, XErrorEvent* e) {
+  hlog("x_error code=%d request=%d.%d window=%lx", e->error_code, e->request_code, e->minor_code, e->resourceid);
+  return 0;
+}
+
 __attribute__((no_stack_protector)) int main(int argc, char* argv[]) {
   CefMainArgs args(argc, argv);
   parse_custom_schemes(argc, argv);  // before any process registers its schemes
@@ -16710,11 +16716,7 @@ __attribute__((no_stack_protector)) int main(int argc, char* argv[]) {
     fprintf(stderr, "wv2host: can't open the X display\n");
     return 1;
   }
-  // a window may go before a request about it arrives: Xlib would end the process for that
-  XSetErrorHandler([](Display*, XErrorEvent* e) {
-    hlog("x_error code=%d request=%d.%d window=%lx", e->error_code, e->request_code, e->minor_code, e->resourceid);
-    return 0;
-  });
+  XSetErrorHandler(x_error);
   int event_base, error_base, major = 5, minor = 0;
   damage_supported = XFixesQueryExtension(watch_display, &event_base, &error_base) &&
                      XFixesQueryVersion(watch_display, &major, &minor) &&
@@ -16779,6 +16781,7 @@ __attribute__((no_stack_protector)) int main(int argc, char* argv[]) {
   // WV2HOST_DEBUG_PORT: DevTools over HTTP, for debugging the pages of an application
   if (const char* port = getenv("WV2HOST_DEBUG_PORT")) settings.remote_debugging_port = atoi(port);
   if (!CefInitialize(args, settings, app, nullptr)) return 1;
+  if (XSetErrorHandler(x_error) != x_error) hlog("x_error handler was replaced");   // by what Chromium loads
   CefRunMessageLoop();
   // for the tests: a browser that takes its time to end
   if (const char* ms = getenv("WV2HOST_TEST_LEAVE_MS"))

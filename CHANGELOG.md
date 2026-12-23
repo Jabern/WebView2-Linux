@@ -12,8 +12,10 @@
   taken for one frame, also from one page to the next. An iframe no longer loses its frame object
   when a navigation to another site has no page, and one without a name has an empty `Name`.
 - An application's own `Target.setAutoAttach` works next to the host's.
-- Security: a page on its way to another site could call for a moment under that site's address, and
-  get host objects an application had added to the iframe for that site only.
+- Security: host objects that an application added to an iframe for one site only
+  (`AddHostObjectToScriptWithOrigins`) could be used by a page of another site in that iframe: it
+  had to send the iframe on to the trusted site and go on calling until it was gone. Applications
+  that do not add host objects to iframes are not affected.
 
 ## v0.1.10
 
