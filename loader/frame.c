@@ -562,7 +562,10 @@ void frame_obj_web_message( struct list *frames, UINT32 id, IUnknown *args )
     }
 }
 
-BOOL frame_obj_navigation_starting( struct list *frames, UINT32 id, const WCHAR *uri, BOOL user, BOOL redirect )
+/* A navigation of an iframe: raised on the WebView, then on the frame. A frame with handlers of
+ * its own decides alone whether it is cancelled, as in Edge. */
+BOOL frame_obj_navigation_starting( struct list *frames, UINT32 id, const WCHAR *uri, BOOL user, BOOL redirect,
+                                    UINT64 navigation_id, struct event_list *webview_event, IUnknown *sender )
 {
     struct frame_obj *frame;
     ICoreWebView2NavigationStartingEventArgs *args;
@@ -571,20 +574,32 @@ BOOL frame_obj_navigation_starting( struct list *frames, UINT32 id, const WCHAR 
     {
         if (frame->id != id) continue;
         if (frame->destroyed) return FALSE;
-        frame->navigation_id++;
-        if ((args = navigation_starting_args_create( uri ? uri : L"", user, redirect, frame->navigation_id,
-                                                COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT )))
+        if (!navigation_id) navigation_id = frame->navigation_id + 1;  /* an older host */
+        frame->navigation_id = navigation_id;
+        ICoreWebView2Frame8_AddRef( &frame->iface );  /* a handler may release the last reference */
+        if (event_has_handlers( webview_event ) &&
+            (args = navigation_starting_args_create( uri ? uri : L"", user, redirect, navigation_id,
+                                                     COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT )))
+        {
+            event_invoke( webview_event, sender, (IUnknown *)args );
+            cancel = navigation_starting_args_cancel( args );
+            ICoreWebView2NavigationStartingEventArgs_Release( args );
+        }
+        if (!frame->destroyed && event_has_handlers( &frame->navigation_starting ) &&
+            (args = navigation_starting_args_create( uri ? uri : L"", user, redirect, navigation_id,
+                                                     COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT )))
         {
             event_invoke( &frame->navigation_starting, (IUnknown *)&frame->iface, (IUnknown *)args );
             cancel = navigation_starting_args_cancel( args );
             ICoreWebView2NavigationStartingEventArgs_Release( args );
         }
+        ICoreWebView2Frame8_Release( &frame->iface );
         return cancel;
     }
     return FALSE;
 }
 
-void frame_obj_content_loading( struct list *frames, UINT32 id )
+void frame_obj_content_loading( struct list *frames, UINT32 id, UINT64 navigation_id )
 {
     struct frame_obj *frame;
     LIST_FOR_EACH_ENTRY( frame, frames, struct frame_obj, entry )
@@ -592,7 +607,7 @@ void frame_obj_content_loading( struct list *frames, UINT32 id )
         if (frame->id != id) continue;
         if (!frame->destroyed && event_has_handlers( &frame->content_loading ))
         {
-            ICoreWebView2ContentLoadingEventArgs *args = content_loading_args_create( frame->navigation_id, FALSE );
+            ICoreWebView2ContentLoadingEventArgs *args = content_loading_args_create( navigation_id ? navigation_id : frame->navigation_id, FALSE );
             if (args)
             {
                 event_invoke( &frame->content_loading, (IUnknown *)&frame->iface, (IUnknown *)args );
@@ -603,7 +618,7 @@ void frame_obj_content_loading( struct list *frames, UINT32 id )
     }
 }
 
-void frame_obj_dom_content_loaded( struct list *frames, UINT32 id )
+void frame_obj_dom_content_loaded( struct list *frames, UINT32 id, UINT64 navigation_id )
 {
     struct frame_obj *frame;
     LIST_FOR_EACH_ENTRY( frame, frames, struct frame_obj, entry )
@@ -611,7 +626,7 @@ void frame_obj_dom_content_loaded( struct list *frames, UINT32 id )
         if (frame->id != id) continue;
         if (!frame->destroyed && event_has_handlers( &frame->dom_content_loaded ))
         {
-            ICoreWebView2DOMContentLoadedEventArgs *args = dom_content_loaded_args_create( frame->navigation_id );
+            ICoreWebView2DOMContentLoadedEventArgs *args = dom_content_loaded_args_create( navigation_id ? navigation_id : frame->navigation_id );
             if (args)
             {
                 event_invoke( &frame->dom_content_loaded, (IUnknown *)&frame->iface, (IUnknown *)args );
@@ -622,22 +637,24 @@ void frame_obj_dom_content_loaded( struct list *frames, UINT32 id )
     }
 }
 
-void frame_obj_navigation_completed( struct list *frames, UINT32 id, BOOL success, int status )
+void frame_obj_navigation_completed( struct list *frames, UINT32 id, BOOL success, int status, UINT64 navigation_id,
+                                     struct event_list *webview_event, IUnknown *sender )
 {
     struct frame_obj *frame;
     LIST_FOR_EACH_ENTRY( frame, frames, struct frame_obj, entry )
     {
+        ICoreWebView2NavigationCompletedEventArgs *args;
+
         if (frame->id != id) continue;
-        if (!frame->destroyed && event_has_handlers( &frame->navigation_completed ))
-        {
-            ICoreWebView2NavigationCompletedEventArgs *args = navigation_completed_args_create( success, status,
-                                                                                               frame->navigation_id );
-            if (args)
-            {
-                event_invoke( &frame->navigation_completed, (IUnknown *)&frame->iface, (IUnknown *)args );
-                ICoreWebView2NavigationCompletedEventArgs_Release( args );
-            }
-        }
+        if (frame->destroyed) return;
+        if (!navigation_id) navigation_id = frame->navigation_id;
+        if (!(args = navigation_completed_args_create( success, status, navigation_id ))) return;
+        ICoreWebView2Frame8_AddRef( &frame->iface );  /* a handler may release the last reference */
+        event_invoke( webview_event, sender, (IUnknown *)args );
+        if (!frame->destroyed)
+            event_invoke( &frame->navigation_completed, (IUnknown *)&frame->iface, (IUnknown *)args );
+        ICoreWebView2Frame8_Release( &frame->iface );
+        ICoreWebView2NavigationCompletedEventArgs_Release( args );
         return;
     }
 }

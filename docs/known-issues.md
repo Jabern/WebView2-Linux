@@ -25,8 +25,9 @@ documentation. Fixes are welcome; each item says what an application would notic
   applied. (`IsScriptEnabled`, `IsWebMessageEnabled` and `AreHostObjectsAllowed` are.)
 - While a `NavigationStarting` handler runs, the other WebViews of the application do not
   update, and calls to them complete once the handler has returned.
-- `NavigationCompleted` of frames (`ICoreWebView2Frame`) is not raised for frame navigations
-  the application cancels.
+- `FrameNavigationStarting`, and `NavigationStarting` of the frame, are raised for an iframe
+  with `srcdoc` or an `about:` address when it is already loading: setting `Cancel` has no
+  effect.
 - `fetch()` requests are reported with the `XML_HTTP_REQUEST` resource context, and a
   `WebResourceRequested` filter for `FETCH` also takes `XMLHttpRequest` requests.
 - After `Close()`, pending `ExecuteScript`, DevTools Protocol, `CapturePreview`, `PrintToPdf`,

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <wchar.h>
 #include <string>
+#include <map>
 #include <vector>
 #include <functional>
 #include <type_traits>
@@ -1449,6 +1450,282 @@ static void test_release_in_handler(View& v)
 
 // ---------------------------------------------------------------------------
 // The settings start as WebView2's do.
+// ICoreWebView2's FrameNavigationStarting and FrameNavigationCompleted, for every iframe
+static void test_frame_navigation_events(View& v)
+{
+    std::vector<std::wstring> log;
+    std::map<std::wstring, UINT64> started;
+    std::map<UINT64, std::pair<BOOL, int>> completed;
+    std::wstring cancel;
+    bool frame_handlers = true;
+    EventRegistrationToken starting_token, completed_token, token;
+    v.webview->add_FrameNavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+        [&](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) {
+            LPWSTR text = nullptr; UINT64 id = 0;
+            args->get_Uri(&text); args->get_NavigationId(&id);
+            std::wstring uri = take_str(text);
+            wprintf(L"  FrameNavigationStarting id=%llu %ls\n", id, uri.c_str());
+            log.push_back((sender ? L"webview " : L"no sender ") + uri);
+            started[uri] = id;
+            if (!cancel.empty() && uri == cancel) args->put_Cancel(TRUE);
+            return S_OK;
+        }), &starting_token);
+    v.webview->add_FrameNavigationCompleted(Handler<ICoreWebView2NavigationCompletedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) {
+            UINT64 id = 0; BOOL ok = FALSE;
+            COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+            args->get_NavigationId(&id); args->get_IsSuccess(&ok); args->get_WebErrorStatus(&status);
+            wprintf(L"  FrameNavigationCompleted id=%llu success=%d status=%d\n", id, ok, (int)status);
+            completed[id] = {ok, (int)status};
+            return S_OK;
+        }), &completed_token);
+    ICoreWebView2_4* wv4 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_4, (void**)&wv4);
+    if (wv4) wv4->add_FrameCreated(Handler<ICoreWebView2FrameCreatedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2FrameCreatedEventArgs* args) {
+            ICoreWebView2Frame* frame = nullptr;
+            ICoreWebView2Frame2* frame2 = nullptr;
+            args->get_Frame(&frame);
+            if (frame && frame_handlers) frame->QueryInterface(IID_ICoreWebView2Frame2, (void**)&frame2);
+            EventRegistrationToken t;
+            if (frame2) frame2->add_NavigationStarting(Handler<ICoreWebView2FrameNavigationStartingEventHandler>(
+                [&](ICoreWebView2Frame*, ICoreWebView2NavigationStartingEventArgs* args) {
+                    LPWSTR text = nullptr;
+                    args->get_Uri(&text);
+                    log.push_back(L"frame " + take_str(text));
+                    return S_OK;
+                }), &t);
+            if (frame2) frame2->Release();
+            if (frame) frame->Release();
+            return S_OK;
+        }), &token);
+
+    const std::wstring one = L"data:text/html,one", two = L"data:text/html,two", inner = L"data:text/html,inner";
+    navigate_to_string(v, L"<iframe id=f src='" + one + L"'></iframe>");
+    pump_ms(500);
+    check(started.count(one) != 0, L"FrameNavigationStarting is raised for an iframe");
+    check(started.count(one) && completed.count(started[one]) && completed[started[one]].first,
+          L"FrameNavigationCompleted is raised for it, with the same id");
+    std::wstring order;
+    for (auto& line : log) order += line + L"; ";
+    check(order == L"webview " + one + L"; frame " + one + L"; ", L"the WebView's event comes before the frame's", order);
+
+    exec(v, L"document.getElementById('f').src = '" + two + L"'");
+    pump_ms(500);
+    check(started.count(two) && completed.count(started[two]), L"and again when the iframe navigates");
+    check(started.count(two) && started[two] != started[one], L"with another id");
+
+    // a frame's own handler, which does not cancel, has the last word
+    cancel = L"data:text/html,<script>parent.postMessage('loaded','*')</script>";
+    exec(v, L"window.loaded = false; addEventListener('message', () => { window.loaded = true; })");
+    exec(v, L"document.getElementById('f').src = \"" + cancel + L"\"");
+    pump_ms(700);
+    check(exec(v, L"window.loaded") == L"true", L"the iframe's own handler decides over the WebView's");
+
+    frame_handlers = false;
+    navigate_to_string(v, L"<iframe id=f src='" + one + L"'></iframe>");
+    pump_ms(500);
+    started.erase(cancel);
+    exec(v, L"window.loaded = false; addEventListener('message', () => { window.loaded = true; })");
+    exec(v, L"document.getElementById('f').src = \"" + cancel + L"\"");
+    pump_ms(700);
+    check(started.count(cancel) != 0, L"FrameNavigationStarting is raised for the navigation to cancel");
+    check(exec(v, L"window.loaded") == L"false", L"a cancelled iframe navigation does not load");
+    check(started.count(cancel) && completed.count(started[cancel]) && !completed[started[cancel]].first &&
+          completed[started[cancel]].second == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+          L"a cancelled iframe navigation completes as cancelled");
+
+    navigate_to_string(v, L"<iframe srcdoc=\"<iframe src='" + inner + L"'></iframe>\"></iframe>");
+    pump_ms(700);
+    check(started.count(L"about:srcdoc") != 0, L"FrameNavigationStarting is raised for srcdoc");
+    check(started.count(inner) != 0, L"and for an iframe inside an iframe");
+
+    size_t before = log.size();
+    v.webview->remove_FrameNavigationStarting(starting_token);
+    v.webview->remove_FrameNavigationCompleted(completed_token);
+    navigate_to_string(v, L"<iframe src='" + one + L"'></iframe>");
+    pump_ms(500);
+    bool raised = false;
+    for (size_t i = before; i < log.size(); i++) raised |= !log[i].compare(0, 7, L"webview");
+    check(!raised, L"a removed FrameNavigationStarting handler is not called");
+    if (wv4) { wv4->remove_FrameCreated(token); wv4->Release(); }
+}
+
+// A server for the iframes: "/slow..." is answered on release(), "/redirect" leads to
+// "/target", "/nothing" is 204, "/image" a page whose image is slow
+struct FrameServer {
+    SOCKET listener = INVALID_SOCKET;
+    int port = 0;
+    CRITICAL_SECTION cs;
+    std::vector<SOCKET> waiting;
+    std::string page;   // "/page"
+    size_t release();
+};
+
+static void frame_server_answer(SOCKET c, const std::string& status, const std::string& headers, const std::string& body)
+{
+    std::string resp = "HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: " + std::to_string(body.size()) +
+                       "\r\nConnection: close\r\n\r\n" + body;
+    send(c, resp.data(), (int)resp.size(), 0);
+    shutdown(c, SD_SEND);
+    char buf[512];
+    while (recv(c, buf, sizeof(buf), 0) > 0) {}
+    closesocket(c);
+}
+
+size_t FrameServer::release()
+{
+    EnterCriticalSection(&cs);
+    std::vector<SOCKET> sockets;
+    sockets.swap(waiting);
+    LeaveCriticalSection(&cs);
+    for (SOCKET c : sockets) frame_server_answer(c, "200 OK", "Content-Type: text/html\r\n", "<p>slow");
+    return sockets.size();
+}
+
+struct FrameConnection { FrameServer* server; SOCKET socket; };
+
+static DWORD WINAPI frame_connection_thread(void* param)
+{
+    FrameConnection* connection = (FrameConnection*)param;
+    FrameServer* server = connection->server;
+    SOCKET c = connection->socket;
+    delete connection;
+    std::string req;
+    char buf[4096];
+    while (req.find("\r\n\r\n") == std::string::npos) {
+        int got = recv(c, buf, sizeof(buf), 0);
+        if (got <= 0) { closesocket(c); return 0; }
+        req.append(buf, got);
+    }
+    auto is = [&](const char* path) { return req.rfind(std::string("GET ") + path, 0) == 0; };
+    const std::string html = "Content-Type: text/html\r\n";
+    if (is("/slow")) {
+        EnterCriticalSection(&server->cs);
+        server->waiting.push_back(c);
+        LeaveCriticalSection(&server->cs);
+    } else if (is("/redirect")) frame_server_answer(c, "302 Found", "Location: /target\r\n", "");
+    else if (is("/nothing")) frame_server_answer(c, "204 No Content", "", "");
+    else if (is("/image")) frame_server_answer(c, "200 OK", html, "<img src='/slow.png'>");
+    else if (is("/page")) frame_server_answer(c, "200 OK", html, server->page);
+    else frame_server_answer(c, "200 OK", html, "<p>frame");
+    return 0;
+}
+
+static DWORD WINAPI frame_server_thread(void* param)
+{
+    FrameServer* server = (FrameServer*)param;
+    for (;;) {
+        SOCKET c = accept(server->listener, nullptr, nullptr);
+        if (c == INVALID_SOCKET) return 0;
+        CloseHandle(CreateThread(nullptr, 0, frame_connection_thread, new FrameConnection{server, c}, 0, nullptr));
+    }
+}
+
+static bool frame_server_start(FrameServer& server)
+{
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) return false;
+    InitializeCriticalSection(&server.cs);
+    server.listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(server.listener, (sockaddr*)&addr, sizeof(addr)) || listen(server.listener, 16)) return false;
+    int len = sizeof(addr);
+    getsockname(server.listener, (sockaddr*)&addr, &len);
+    server.port = ntohs(addr.sin_port);
+    CloseHandle(CreateThread(nullptr, 0, frame_server_thread, &server, 0, nullptr));
+    return true;
+}
+
+// Navigations of an iframe that overlap, end early or are redirected: each one started
+// completes once, under its own id. A line of the record is "S" or "C" (started, completed),
+// the navigation's number in the case, and for C "ok" or the WebErrorStatus.
+static void test_frame_navigation_pairs(View& v)
+{
+    static FrameServer server;  // its threads may still use it after the section ends
+    if (!frame_server_start(server)) { check(false, L"iframe navigation: local server starts"); return; }
+    const std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    std::vector<UINT64> ids;
+    std::wstring record;
+    auto number = [&](UINT64 id) {
+        for (size_t i = 0; i < ids.size(); i++) if (ids[i] == id) return std::to_wstring(i + 1);
+        ids.push_back(id);
+        return std::to_wstring(ids.size());
+    };
+    EventRegistrationToken starting_token, completed_token;
+    v.webview->add_FrameNavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) {
+            LPWSTR text = nullptr; UINT64 id = 0;
+            args->get_Uri(&text); args->get_NavigationId(&id);
+            std::wstring uri = take_str(text);
+            if (uri.find(L"/cancel") != std::wstring::npos) args->put_Cancel(TRUE);
+            record += L"S" + number(id) + L" ";
+            return S_OK;
+        }), &starting_token);
+    v.webview->add_FrameNavigationCompleted(Handler<ICoreWebView2NavigationCompletedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) {
+            UINT64 id = 0; BOOL ok = FALSE;
+            COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+            args->get_NavigationId(&id); args->get_IsSuccess(&ok); args->get_WebErrorStatus(&status);
+            record += L"C" + number(id) + L":" + (ok ? L"ok" : std::to_wstring((int)status)) + L" ";
+            return S_OK;
+        }), &completed_token);
+
+    const struct { const wchar_t *name, *html, *script, *then, *expected; } cases[] = {
+        {L"cancelled first load", L"<iframe src='@/cancel'></iframe>", nullptr, nullptr, L"S1 C1:14"},
+        {L"about:blank", L"<iframe src='about:blank'></iframe>", nullptr, nullptr, L"S1 C1:ok"},
+        {L"no src", L"<iframe></iframe>", nullptr, nullptr, L"S1 C1:ok"},
+        {L"srcdoc", L"<iframe srcdoc='x'></iframe>", nullptr, nullptr, L"S1 C1:ok"},
+        {L"redirect", L"<iframe src='@/redirect'></iframe>", nullptr, nullptr, L"S1 S1 C1:ok"},
+        {L"no content", L"<iframe id=f src='@/a'></iframe>", L"f.src = '@/nothing'", nullptr, L"S1 C1:ok | S2 C2:9"},
+        {L"no content, then srcdoc", L"<iframe id=f src='@/a'></iframe>", L"f.src = '@/nothing'", L"f.srcdoc = 'x'", L"S1 C1:ok | S2 C2:9 | S3 C3:ok"},
+        {L"replaced while waiting", L"<iframe id=f src='@/a'></iframe>", L"f.src = '@/slow'", L"f.src = '@/b'", L"S1 C1:ok | S2 | C2:9 S3 C3:ok |"},
+        {L"srcdoc while waiting", L"<iframe id=f src='@/a'></iframe>", L"f.src = '@/slow'", L"f.srcdoc = 'x'", L"S1 C1:ok | S2 | C2:9 S3 C3:ok |"},
+        {L"removed while waiting", L"<iframe id=f src='@/a'></iframe>", L"f.src = '@/slow'", L"f.remove()", L"S1 C1:ok | S2 | C2:9 |"},
+        {L"replaced while its images load", L"<iframe id=f></iframe>", L"f.src = '@/image'", L"f.src = '@/b'", L"S1 C1:ok | S2 | S3 C2:9 C3:ok |"},
+        {L"cancelled while the page's images load", L"<iframe id=f></iframe>", L"f.src = '@/image'", L"f.src = '@/cancel'", L"S1 C1:ok | S2 | S3 C3:14 | C2:ok"},
+    };
+    // until no event has come for a while
+    auto settle = [&] {
+        for (;;) {
+            size_t before = record.size();
+            pump_ms(900);
+            if (record.size() == before) return;
+        }
+    };
+    auto with_base = [&](std::wstring text) {
+        for (size_t at; (at = text.find(L'@')) != std::wstring::npos;) text.replace(at, 1, base);
+        return text;
+    };
+    for (auto& c : cases) {
+        navigate_to_string(v, L"<p>between");
+        settle();
+        ids.clear();
+        record.clear();
+        std::wstring html = with_base(c.html);
+        server.page.assign(html.begin(), html.end());   // read only once /page is asked for
+        navigate(v, base + L"/page", 3000);
+        settle();
+        for (const wchar_t* script : {c.script, c.then}) {
+            if (!script) continue;
+            record += L"| ";
+            exec(v, with_base(script));
+            settle();
+        }
+        if (server.release()) {   // the responses that were waited for
+            record += L"| ";
+            settle();
+        }
+        while (!record.empty() && record.back() == L' ') record.pop_back();
+        check(record == c.expected, (std::wstring(L"iframe navigation: ") + c.name).c_str(), record);
+    }
+    v.webview->remove_FrameNavigationStarting(starting_token);
+    v.webview->remove_FrameNavigationCompleted(completed_token);
+    closesocket(server.listener);
+}
+
 static void test_settings_defaults(View& v)
 {
     wprintf(L"== settings defaults ==\n");
@@ -2114,6 +2391,8 @@ int wmain(int argc, wchar_t** argv)
         {L"open_close", test_open_close},
         {L"visibility", test_visibility},
         {L"release_in_handler", test_release_in_handler},
+        {L"frame_navigation_events", test_frame_navigation_events},
+        {L"frame_navigation_pairs", test_frame_navigation_pairs},
         {L"settings_defaults", test_settings_defaults},
         {L"close_while_waited_on", test_close_while_waited_on},
         {L"release_without_close", test_release_without_close},

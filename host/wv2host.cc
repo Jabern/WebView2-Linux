@@ -753,6 +753,13 @@ struct View {
   std::deque<std::pair<std::string, int>> unplaced_calls;  // payload, context, until their frame is known
   std::set<uint32_t> frame_load_failed;
   std::set<uint32_t> frame_dom_sent;
+  // An iframe's navigations, by frame id: the one announced to the application whose page has
+  // not begun to load, and the one whose page loads now
+  struct FrameNav {
+    uint64_t pending = 0, current = 0;
+    std::string pending_url, current_url;
+  };
+  std::map<uint32_t, FrameNav> frame_navs;
   struct ExtensionState {
     std::string id, path;
     bool enabled = false;
@@ -12355,6 +12362,7 @@ class Client : public CefClient,
     v->frame_refs.erase(id);
     v->frame_identifiers.erase(id);
     v->frame_logical_keys.erase(id);
+    frame_navs_end(v, id);
     send_msg(make_msg(WV2_FRAME_DESTROYED, view_, 0, {std::to_string(id)}));
   }
 
@@ -12473,7 +12481,26 @@ class Client : public CefClient,
           mark_frame(v, it->second, frame);
           v->frame_load_failed.erase(it->second);
           v->frame_dom_sent.erase(it->second);
-          send_msg(make_msg(WV2_FRAME_CONTENT_LOADING, view_, 0, {std::to_string(it->second)}));
+          if (v->hidden_extension_tab || !v->created_sent) return;
+          View::FrameNav& nav = v->frame_navs[it->second];
+          std::string url = frame->GetURL().ToString();
+          if (nav.current) frame_nav_complete(it->second, nav.current, false, ERR_CONNECTION_ABORTED);
+          // CEF does not announce some navigations, those to about: addresses: tell the
+          // application now, too late for it to cancel. One announced before stays pending.
+          if (!nav.pending || (url.rfind("about:", 0) == 0 && url != nav.pending_url)) {
+            nav.current = ++v->nav_next;
+            hlog("frame_nav_late view=%u frame=%u id=%llu url=%s", view_, it->second,
+                 (unsigned long long)nav.current, url.c_str());
+            send_msg(make_msg(WV2_FRAME_NAVIGATION_STARTING, view_, 0,
+                              {std::to_string(it->second), unmap_file_url(url), "0", "0",
+                               std::to_string(nav.current)}));
+          } else {
+            nav.current = nav.pending;
+            nav.pending = 0;
+          }
+          nav.current_url = url;
+          send_msg(make_msg(WV2_FRAME_CONTENT_LOADING, view_, 0,
+                            {std::to_string(it->second), std::to_string(nav.current)}));
         }
       }
       return;
@@ -12489,6 +12516,25 @@ class Client : public CefClient,
       send_msg(make_msg(WV2_CONTENT_LOADING, view_, 0, {"0", std::to_string(v->nav_current)}));
     }
   }
+  void frame_nav_complete(uint32_t frame, uint64_t id, bool ok, int status) {
+    hlog("frame_nav_complete view=%u frame=%u id=%llu ok=%d status=%d", view_, frame, (unsigned long long)id, ok,
+         status);
+    send_msg(make_msg(WV2_FRAME_NAVIGATION_COMPLETED, view_, 0,
+                      {std::to_string(frame), ok ? "1" : "0", std::to_string(status), std::to_string(id)}));
+  }
+  // The navigations of a frame that is gone
+  void frame_navs_end(View* v, uint32_t frame) {
+    auto it = v->frame_navs.find(frame);
+    if (it == v->frame_navs.end()) return;
+    if (it->second.current) frame_nav_complete(frame, it->second.current, false, ERR_CONNECTION_ABORTED);
+    if (it->second.pending) frame_nav_complete(frame, it->second.pending, false, ERR_CONNECTION_ABORTED);
+    v->frame_navs.erase(it);
+  }
+  void frame_dom_loaded(View* v, uint32_t frame) {
+    auto it = v->frame_navs.find(frame);
+    send_msg(make_msg(WV2_FRAME_DOM_CONTENT_LOADED, view_, 0,
+                      {std::to_string(frame), std::to_string(it != v->frame_navs.end() ? it->second.current : 0)}));
+  }
   // NavigationCompleted for a main-frame navigation
   void nav_complete(uint64_t id, bool ok, int status) {
     hlog("nav_complete view=%u id=%llu ok=%d status=%d", view_, (unsigned long long)id, ok, status);
@@ -12502,9 +12548,12 @@ class Client : public CefClient,
       if (it == v->frame_ids.end()) return;
       if (v->frame_load_failed.erase(it->second)) return;
       if (v->frame_dom_sent.insert(it->second).second)
-        send_msg(make_msg(WV2_FRAME_DOM_CONTENT_LOADED, view_, 0, {std::to_string(it->second)}));
-      send_msg(make_msg(WV2_FRAME_NAVIGATION_COMPLETED, view_, 0,
-                        {std::to_string(it->second), "1", std::to_string(status)}));
+        frame_dom_loaded(v, it->second);
+      View::FrameNav& nav = v->frame_navs[it->second];
+      if (uint64_t id = nav.current) {
+        nav.current = 0;
+        frame_nav_complete(it->second, id, true, status);
+      }
       return;
     }
     if (v->load_failed) {
@@ -12522,8 +12571,19 @@ class Client : public CefClient,
     if (!v || !v->created_sent) return;
     if (error == ERR_ABORTED) {
       // a cancelled or stopped navigation: complete it if it is the one we are tracking
-      if (!frame->IsMain()) return;
       std::string url = failed_url.ToString();
+      if (!frame->IsMain()) {
+        auto it = v->frame_ids.find(frame_key(frame));
+        auto nit = it == v->frame_ids.end() ? v->frame_navs.end() : v->frame_navs.find(it->second);
+        if (nit == v->frame_navs.end()) return;
+        View::FrameNav& nav = nit->second;
+        uint64_t* id = nav.pending && url == nav.pending_url ? &nav.pending
+                     : nav.current && url == nav.current_url ? &nav.current : nullptr;
+        if (!id) return;  // one the application cancelled: completed already
+        frame_nav_complete(it->second, *id, false, ERR_CONNECTION_ABORTED);
+        *id = 0;
+        return;
+      }
       hlog("load_aborted view=%u url=%s pending=%llu current=%llu", view_, url.c_str(),
            (unsigned long long)v->nav_pending, (unsigned long long)v->nav_current);
       if (v->nav_pending && (url.empty() || url == v->nav_pending_url)) {
@@ -12541,8 +12601,12 @@ class Client : public CefClient,
       auto it = v->frame_ids.find(frame_key(frame));
       if (it == v->frame_ids.end()) return;
       v->frame_load_failed.insert(it->second);
-      send_msg(make_msg(WV2_FRAME_NAVIGATION_COMPLETED, view_, 0,
-                        {std::to_string(it->second), "0", std::to_string(error)}));
+      View::FrameNav& nav = v->frame_navs[it->second];
+      uint64_t id = nav.pending ? nav.pending : nav.current;
+      if (nav.pending && nav.current)  // the page that was still loading is replaced by an error page
+        frame_nav_complete(it->second, nav.current, false, ERR_CONNECTION_ABORTED);
+      nav.pending = nav.current = 0;
+      if (id) frame_nav_complete(it->second, id, false, error);
       return;
     }
     v->load_failed = true;
@@ -12622,10 +12686,23 @@ class Client : public CefClient,
         v->frame_replacement_by_id[fid] = rkey;
       }
       Msg reply;
+      // one series of ids with the main frame's navigations; a redirect keeps its id
+      View::FrameNav& nav = v->frame_navs[fid];
+      uint64_t id = nav.pending;
+      if (!is_redirect || !id) {
+        if (id) frame_nav_complete(fid, id, false, ERR_CONNECTION_ABORTED);  // replaced before it began
+        id = ++v->nav_next;
+      }
+      nav.pending = 0;
+      hlog("frame_before_browse view=%u frame=%u id=%llu url=%s", view_, fid, (unsigned long long)id, url.c_str());
       if (request_sync(make_msg(WV2_FRAME_NAVIGATION_STARTING, view_, 0,
-              {std::to_string(fid), url, user_gesture ? "1" : "0", is_redirect ? "1" : "0"}), &reply,
-              navigation_wait_ms))
-        return reply.num(0) != 0;
+              {std::to_string(fid), url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
+               std::to_string(id)}), &reply, navigation_wait_ms) && reply.num(0) != 0) {
+        frame_nav_complete(fid, id, false, ERR_ABORTED);
+        return true;
+      }
+      nav.pending = id;
+      nav.pending_url = raw_url;
       return false;
     }
     uint32_t transition = request->GetTransitionType();
@@ -13339,7 +13416,7 @@ class Client : public CefClient,
     }
     if (t == "frameDom") {
       if (frame_id && v && v->frame_dom_sent.insert(frame_id).second)
-        send_msg(make_msg(WV2_FRAME_DOM_CONTENT_LOADED, view_, 0, {std::to_string(frame_id)}));
+        frame_dom_loaded(v, frame_id);
       return;
     }
     if (t == "notify" && v) {

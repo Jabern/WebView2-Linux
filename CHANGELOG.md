@@ -6,6 +6,10 @@
   one before, and left an empty browser window open. It has a profile of its own, so its
   sign-ins and cookies are not the first application's. A browser no longer stays behind for up
   to 15 seconds after both have closed.
+- `ICoreWebView2`'s `FrameNavigationStarting` and `FrameNavigationCompleted` are raised, for
+  iframes at any depth. Applications could subscribe to them, but were never called, so an
+  iframe address they meant to block was loaded. Every iframe navigation completes once under
+  its own id, also one that is cancelled, replaced, or ends without a page.
 
 ## v0.1.9
 

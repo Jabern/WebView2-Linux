@@ -319,10 +319,12 @@ HRESULT non_client_region_args_create( COREWEBVIEW2_NON_CLIENT_REGION_KIND kind,
 HRESULT frame_obj_create( struct webview *webview, struct host *host, UINT view, struct list *frames, UINT32 id,
                           const WCHAR *name, ICoreWebView2Frame **out );
 void frame_obj_web_message( struct list *frames, UINT32 id, IUnknown *args );
-BOOL frame_obj_navigation_starting( struct list *frames, UINT32 id, const WCHAR *uri, BOOL user, BOOL redirect );
-void frame_obj_content_loading( struct list *frames, UINT32 id );
-void frame_obj_dom_content_loaded( struct list *frames, UINT32 id );
-void frame_obj_navigation_completed( struct list *frames, UINT32 id, BOOL success, int status );
+BOOL frame_obj_navigation_starting( struct list *frames, UINT32 id, const WCHAR *uri, BOOL user, BOOL redirect,
+                                    UINT64 navigation_id, struct event_list *webview_event, IUnknown *sender );
+void frame_obj_content_loading( struct list *frames, UINT32 id, UINT64 navigation_id );
+void frame_obj_dom_content_loaded( struct list *frames, UINT32 id, UINT64 navigation_id );
+void frame_obj_navigation_completed( struct list *frames, UINT32 id, BOOL success, int status, UINT64 navigation_id,
+                                     struct event_list *webview_event, IUnknown *sender );
 BOOL frames_have_permission_handlers( struct list *frames );
 BOOL frame_obj_has_permission_handlers( struct list *frames, UINT32 id );
 void frame_obj_permission_requested( struct list *frames, UINT32 id, IUnknown *args );

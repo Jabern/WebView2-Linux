@@ -1514,20 +1514,24 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
     {
         WCHAR *uri = msg_wstr( msg, 1 );
         BOOL cancel = frame_obj_navigation_starting( &webview->frames, (UINT32)msg_int( msg, 0 ), uri,
-                                                     !!msg_int( msg, 2 ), !!msg_int( msg, 3 ) );
+                                                     !!msg_int( msg, 2 ), !!msg_int( msg, 3 ),
+                                                     msg->count > 4 ? msg_int( msg, 4 ) : 0,
+                                                     &webview->frame_navigation_starting, webview_sender( webview ) );
         free( uri );
-        reply_int( webview, msg, cancel );
+        if (msg->req) reply_int( webview, msg, cancel );  /* 0: too late to cancel */
         break;
     }
     case WV2_FRAME_CONTENT_LOADING:
-        frame_obj_content_loading( &webview->frames, (UINT32)msg_int( msg, 0 ) );
+        frame_obj_content_loading( &webview->frames, (UINT32)msg_int( msg, 0 ), msg->count > 1 ? msg_int( msg, 1 ) : 0 );
         break;
     case WV2_FRAME_NAVIGATION_COMPLETED:
         frame_obj_navigation_completed( &webview->frames, (UINT32)msg_int( msg, 0 ), !!msg_int( msg, 1 ),
-                                        (int)msg_int( msg, 2 ) );
+                                        (int)msg_int( msg, 2 ), msg->count > 3 ? msg_int( msg, 3 ) : 0,
+                                        &webview->frame_navigation_completed,
+                                        webview_sender( webview ) );
         break;
     case WV2_FRAME_DOM_CONTENT_LOADED:
-        frame_obj_dom_content_loaded( &webview->frames, (UINT32)msg_int( msg, 0 ) );
+        frame_obj_dom_content_loaded( &webview->frames, (UINT32)msg_int( msg, 0 ), msg->count > 1 ? msg_int( msg, 1 ) : 0 );
         break;
     case WV2_DOWNLOAD_STARTING:
         download_starting_requested( webview, msg );
