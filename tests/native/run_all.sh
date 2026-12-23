@@ -140,7 +140,7 @@ rm -f "$ART"/reparent*.log "$ART"/reparent*.out
 for gpu in "" --disable-gpu; do
     clear_profiles wv2_behavior_test_
     echo "GPU: ${gpu:-as found}"
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="$WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS $gpu" \
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="${WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:-} $gpu" \
         WV2HOST_LOG="$ART/reparent$gpu-host.log" python3 "$HERE/verify_reparent.py" --wine "$WINE" \
         --prefix "$WINEPREFIX" --log "$ART/reparent$gpu.log" > "$ART/reparent$gpu.out" 2>&1 || true
     grep -E '^FAIL|SUMMARY|^  test:' "$ART/reparent$gpu.out"

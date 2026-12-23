@@ -14643,6 +14643,7 @@ struct PageWindow {
   std::map<::Window, Damage> inner;                      // Chromium's
   std::deque<std::pair<Time, XRectangle>> drawn;         // in those, lately
   std::vector<XRectangle> own;                           // copies asked for here, not reported yet
+  std::chrono::steady_clock::time_point own_at;
   int left = 0, top = 0, right = 0, bottom = 0;          // to copy once more
   bool settling = false;
   bool asked = false;                                    // Chromium, to draw again
@@ -14688,6 +14689,7 @@ static void page_copy(::Window win, PageWindow& p, int left, int top, int right,
     XFixesDestroyRegion(watch_display, region);
     p.own.push_back(area);
   }
+  p.own_at = std::chrono::steady_clock::now();
   XFlush(watch_display);
 }
 
@@ -14709,6 +14711,7 @@ static void page_settle(::Window win) {
     return;
   }
   p.settling = false;
+  hlog("page_settle view=%u", p.view);
   page_copy(win, p, p.left, p.top, p.right, p.bottom);
 }
 
@@ -14768,6 +14771,8 @@ static bool page_window_event(const XEvent& ev) {
       PageWindow& p = kv.second;
       p.drawn.emplace_back(d.timestamp, d.area);
       if (p.drawn.size() > 32) p.drawn.pop_front();
+      // (a window that is not shown reports none)
+      if (std::chrono::steady_clock::now() - p.own_at > std::chrono::milliseconds(100)) p.own.clear();
       auto own = std::find_if(p.own.begin(), p.own.end(), [&](const XRectangle& o) {
         return rect_inside(o, d.area) && rect_inside(d.area, o);
       });

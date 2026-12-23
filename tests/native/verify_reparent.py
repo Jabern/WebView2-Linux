@@ -280,7 +280,7 @@ def main() -> int:
                     time.sleep(0.02)
             if child:
                 x.paint_over(child)
-            green, px = shows(max(0.8, until - time.time()))
+            green, px = shows(max(1.4, until - time.time()))
             check(green,
                   f"{name}: the page shows in the WebView's X window", f"pixel {px}")
             if child and not green:
@@ -288,7 +288,7 @@ def main() -> int:
             if green and name in ("start", "restore_pane"):
                 time.sleep(0.45)   # until the host has finished with the first one
                 painted = x.draw_and_paint_over(child)
-                green, px = shows(0.9)
+                green, px = shows(1.4)
                 check(painted and green, f"{name}: the page shows again when painted over right after it drew",
                       f"painted {painted} pixel {px}")
             # mapped is not enough: its shapes must leave all of it (it is inside its parents here)

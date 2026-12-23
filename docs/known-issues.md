@@ -56,6 +56,8 @@ documentation. Fixes are welcome; each item says what an application would notic
   locks, the second application still fails to create a WebView.
 - The host shows the page again when something is painted over it in its window. Content that an
   application draws over a page on purpose, without a window of its own, does not stay there.
+  Without a GPU it takes 0.3 to 1.3 seconds. Something painted within 20 ms after the host showed
+  the page again stays on top until the page changes. It needs XDamage 1.1 in the X server.
 - `Target.setAutoAttach` always works with `flatten`, together with the host's own. Workers that
   the host follows for `DedicatedWorkerCreated` and the like are not reported to the application's
   DevTools events. `Page.disable` and `Runtime.disable` succeed without an effect.
