@@ -19,6 +19,7 @@
 #include <ftw.h>
 #include <poll.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -507,6 +508,8 @@ static std::string json_quote(const std::string& s) {
 static std::string g_drive_c;
 static std::string g_cache_root;
 static std::string g_profile_root;  // EBWebView, symbolic links resolved
+static std::string g_profile_folder = "EBWebView";  // its name in the user data folder
+static int g_profile_lock = -1;
 static std::string g_volatile_cache;  // HTTP and code caches, see volatile_cache_dir
 static std::map<std::string, CefRefPtr<CefRequestContext>> profile_contexts;
 
@@ -14790,6 +14793,96 @@ static void handle_msg(Msg m) {
   }
 }
 
+// Chromium opens a profile folder in one browser process only, and each application process has
+// its own. The first application on a user data folder gets the folder's EBWebView; one that
+// starts meanwhile gets EBWebView-2, the next EBWebView-3. A lock on a file in the folder says
+// that it is taken: the kernel drops it when the browser ends, however it ends.
+static const char profile_lock_name[] = "/wv2host.lock";
+static const char profile_leaving = 'L';  // in the lock file: the application is gone
+
+// Takes the lock of a profile folder. False when another browser has it; *leaving is then
+// whether that one is about to end.
+static bool lock_profile(const std::string& root, bool* leaving) {
+  std::string path = root + profile_lock_name;
+  *leaving = false;
+  for (int tries = 0; tries < 10; tries++) {
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);  // enough for the lock
+    if (fd < 0) {
+      hlog("can't open %s: %s", path.c_str(), strerror(errno));
+      return true;  // Chromium reports a folder it can't write to
+    }
+    int ret;
+    while ((ret = flock(fd, LOCK_EX | LOCK_NB)) && errno == EINTR) {}
+    if (ret && errno == EWOULDBLOCK) {
+      char state = 0;
+      *leaving = pread(fd, &state, 1, 0) == 1 && state == profile_leaving;
+      close(fd);
+      return false;
+    }
+    if (ret) {
+      hlog("can't lock %s: %s", path.c_str(), strerror(errno));  // a file system without locks
+      close(fd);
+      return true;
+    }
+    // the folder may have been deleted and made again since the file was opened
+    struct stat ours, current;
+    if (fstat(fd, &ours) || stat(path.c_str(), &current) || ours.st_ino != current.st_ino ||
+        ours.st_dev != current.st_dev) {
+      close(fd);
+      make_dirs(root);
+      continue;
+    }
+    if (ftruncate(fd, 0)) hlog("can't clear %s: %s", path.c_str(), strerror(errno));
+    g_profile_lock = fd;  // open until the process ends
+    return true;
+  }
+  return true;
+}
+
+static void mark_profile_leaving() {
+  if (g_profile_lock >= 0 && pwrite(g_profile_lock, &profile_leaving, 1, 0) != 1)
+    hlog("can't mark the profile: %s", strerror(errno));
+}
+
+// Sets g_profile_root to the first profile folder no other browser has. One whose browser is
+// about to end is waited for: an application started again at once keeps its sign-ins. A browser
+// is marked as leaving only once its application is gone, so EBWebView is waited for a little
+// in any case: an application that starts itself again may still be on its way out.
+static bool take_profile(const std::string& user_data_folder) {
+  const auto start = std::chrono::steady_clock::now();
+  bool wait = true;
+  for (int slot = 1; slot <= 64;) {
+    std::string name = slot == 1 ? "EBWebView" : "EBWebView-" + std::to_string(slot);
+    // Chromium resolves symbolic links in the profile paths but needs them below
+    // root_cache_path, so when the folder is a link to another disk, like the launcher makes
+    // it, its target is the root.
+    std::string root = user_data_folder + "/" + name;
+    make_dirs(root);
+    if (char* real = realpath(root.c_str(), nullptr)) {
+      root = real;
+      free(real);
+    }
+    bool leaving;
+    if (lock_profile(root, &leaving)) {
+      if (slot > 1) hlog("the user data folder is in use: profile folder %s", name.c_str());
+      g_profile_root = root;
+      g_profile_folder = name;
+      return true;
+    }
+    const auto waited = std::chrono::steady_clock::now() - start;
+    // 20 s: longer than a browser takes that has to be ended, see read_ipc
+    if (wait && leaving && waited >= std::chrono::seconds(20)) wait = false;
+    if ((wait && leaving) || (slot == 1 && waited < std::chrono::seconds(1))) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      slot = 1;
+      continue;
+    }
+    slot++;
+  }
+  return false;
+}
+
 static void ipc_closed_task() {
   if (views.empty()) {
     CefQuitMessageLoop();
@@ -14853,6 +14946,7 @@ static void read_ipc() {
     CefPostTask(TID_UI, base::BindOnce(&handle_msg, m));
   }
   ipc_closed = true;
+  mark_profile_leaving();
   wait_cond.notify_all();
   CefPostTask(TID_UI, base::BindOnce(&ipc_closed_task));
   // the loader is gone: a shutdown that hangs must not keep the profile locked
@@ -15407,6 +15501,10 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
     if (cl->HasSwitch("wv2-overlay-scrollbars")) append_list_switch(cl, "enable-features", "OverlayScrollbar");
     if (!cl->HasSwitch("disk-cache-dir") && !g_volatile_cache.empty())
       cl->AppendSwitchWithValue("disk-cache-dir", g_volatile_cache);
+    else if (cl->HasSwitch("disk-cache-dir") && g_profile_folder != "EBWebView")
+      // the application's own cache folder: not one for two browsers at once
+      cl->AppendSwitchWithValue("disk-cache-dir",
+                                cl->GetSwitchValue("disk-cache-dir").ToString() + "/" + g_profile_folder);
     if (!cl->HasSwitch("disk-cache-size"))
       cl->AppendSwitchWithValue("disk-cache-size", "104857600");  // 100 MB
   }
@@ -15437,10 +15535,14 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
     }
     cl->AppendSwitchWithValue("wv2-schemes", all);
   }
+  // Another browser was started on this profile folder, which take_profile prevents unless the
+  // folder can't be locked: open no window for it. Nobody would close that window, and it
+  // would keep this browser running after its application.
+  bool OnAlreadyRunningAppRelaunch(CefRefPtr<CefCommandLine>, const CefString&) override { return true; }
   void OnContextInitialized() override {
     CefRegisterSchemeHandlerFactory("wv2-extension", "", new ExtensionSchemeHandlerFactory());
     register_drive_file_factory(CefRequestContext::GetGlobalContext());
-    send_msg(make_msg(WV2_READY, 0, 0, {std::to_string(WV2_PROTOCOL_VERSION), CEF_VERSION}));
+    send_msg(make_msg(WV2_READY, 0, 0, {std::to_string(WV2_PROTOCOL_VERSION), CEF_VERSION, g_profile_folder}));
     std::thread(read_ipc).detach();
   }
   void OnContextCreated(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefV8Context> context) override {
@@ -15548,14 +15650,10 @@ __attribute__((no_stack_protector)) int main(int argc, char* argv[]) {
   settings.no_sandbox = true;
   settings.log_severity = LOGSEVERITY_WARNING;
   g_cache_root = cache;
-  // Profiles live in EBWebView, as with Edge. Chromium resolves symbolic links in the
-  // profile paths but needs them below root_cache_path, so when EBWebView is a link
-  // to another disk, like the launcher makes it, its target is the root.
-  g_profile_root = cache + "/EBWebView";
-  make_dirs(g_profile_root);
-  if (char* real = realpath(g_profile_root.c_str(), nullptr)) {
-    g_profile_root = real;
-    free(real);
+  // Profiles live in EBWebView, as with Edge
+  if (!take_profile(cache)) {
+    fprintf(stderr, "wv2host: every profile folder in %s is in use\n", cache.c_str());
+    return 1;
   }
   CefString(&settings.root_cache_path).FromString(g_profile_root);
   CefString(&settings.cache_path).FromString(g_profile_root + "/Default");
@@ -15605,6 +15703,9 @@ __attribute__((no_stack_protector)) int main(int argc, char* argv[]) {
   if (const char* port = getenv("WV2HOST_DEBUG_PORT")) settings.remote_debugging_port = atoi(port);
   if (!CefInitialize(args, settings, app, nullptr)) return 1;
   CefRunMessageLoop();
+  // for the tests: a browser that takes its time to end
+  if (const char* ms = getenv("WV2HOST_TEST_LEAVE_MS"))
+    std::this_thread::sleep_for(std::chrono::milliseconds(atoi(ms)));
   os_notify_stop_monitor();
   for (auto& kv : profile_contexts) kv.second = nullptr;
   profile_contexts.clear();

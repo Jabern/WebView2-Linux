@@ -46,6 +46,12 @@ documentation. Fixes are welcome; each item says what an application would notic
   throws stops the listeners after it.
 - Creating a controller does not fail with `E_ABORT` when its parent window is destroyed.
 - Two environments on the same user data folder with different options are not refused.
+- Applications running at the same time on one user data folder, such as two instances of the
+  same program, do not share a browser. The first uses the folder's `EBWebView` profile; one
+  started meanwhile uses `EBWebView-2`, the next `EBWebView-3`. Each profile has its own
+  sign-ins, cookies, storage and cache. They stay on disk, and which one an application gets
+  depends only on which are free when it starts. Where the folder's file system has no file
+  locks, the second application still fails to create a WebView.
 - `BrowserProcessExited` is never reported as a normal exit, and `ProcessFailed` is not
   raised for renderer crashes.
 - Some completion handlers run before the call returns, and events can be raised

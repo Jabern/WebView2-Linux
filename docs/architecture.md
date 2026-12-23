@@ -47,6 +47,7 @@ application's answers.
 `IDispatch` objects of the application, called from the page through the loader.
 
 **Profiles.** The profile is in `<user data folder>\EBWebView`, as with Microsoft's
-WebView2. Named and InPrivate profiles have separate cookie jars and storage. Background
-services an embedded browser has no use for (component updates, metrics, translation) are
-off.
+WebView2. The host holds a lock on `wv2host.lock` in it; the host of another application on the
+same user data folder finds it taken and uses `EBWebView-2`, and so on. Named and InPrivate
+profiles have separate cookie jars and storage. Background services an embedded browser has no
+use for (component updates, metrics, translation) are off.

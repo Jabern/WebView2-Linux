@@ -117,6 +117,23 @@ fi
 echo "== behaviour test =="
 clear_profiles wv2_behavior_test_
 run_test "$HERE/build/test_behavior.exe" "$ART/behavior.log" 'BEHAVIOR TEST SUMMARY' 300
+echo "== several applications on one user data folder =="
+clear_profiles wv2_shared_folder_
+# browsers that take 3 s to end, so that an application started again at once has to wait
+WV2HOST_TEST_LEAVE_MS=3000
+export WV2HOST_TEST_LEAVE_MS
+run_test "$HERE/build/test_shared_folder.exe" "$ART/shared-folder.log" 'SHARED FOLDER TEST SUMMARY' 400
+# with the applications closed, no browser may stay behind: a window nobody closes would keep it
+gone=
+unset WV2HOST_TEST_LEAVE_MS
+for _ in $(seq 12); do
+    pgrep -f 'wv2host.*wv2_shared_folder_' >/dev/null || { gone=1; break; }
+    sleep 1
+done
+if [ -z "$gone" ]; then
+    echo "SHARED FOLDER TEST FAILED: a browser stayed after its application closed"
+    exit 1
+fi
 echo "== reparent and dock test =="
 clear_profiles wv2_behavior_test_
 python3 "$HERE/verify_reparent.py" --wine "$WINE" --prefix "$WINEPREFIX" \

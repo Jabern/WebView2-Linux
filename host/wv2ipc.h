@@ -84,7 +84,7 @@ enum wv2_msg
     WV2_POST_MESSAGE_OBJECTS, /* JSON, frame id, object count, then per object: kind (-1 null, 0 file, 1 directory), read-write (0/1), Unix path, name */
 
     /* host -> Wine */
-    WV2_READY = 100,        /* version, browser version */
+    WV2_READY = 100,        /* version, browser version, profiles folder in the user data folder */
     WV2_CREATED,
     WV2_NAVIGATION_STARTING,/* req; url, user initiated, redirect, kind, navigation id -> WV2_REPLY: cancel */
     WV2_SOURCE_CHANGED,     /* url */

@@ -20,6 +20,8 @@ $CXX $FLAGS -o "$OUT/test_behavior.exe" "$ROOT/tests/native/test_behavior.cpp" \
   -L "$OUT" -lWebView2Loader -lole32 -loleaut32 -luser32 -luuid -lws2_32
 $CXX $FLAGS -o "$OUT/test_tls.exe" "$ROOT/tests/native/test_tls.cpp" \
   -L "$OUT" -lWebView2Loader -lole32 -loleaut32 -luser32 -luuid
+$CXX $FLAGS -o "$OUT/test_shared_folder.exe" "$ROOT/tests/native/test_shared_folder.cpp" \
+  -L "$OUT" -lWebView2Loader -lole32 -loleaut32 -luser32 -luuid
 $CXX $FLAGS -o "$OUT/test_options.exe" "$ROOT/tests/native/test_options.cpp" \
   -L "$OUT" -lWebView2Loader -lole32 -loleaut32 -luser32 -luuid -lshlwapi
 $CXX $FLAGS -o "$OUT/test_permissions.exe" "$ROOT/tests/native/test_permissions.cpp" \

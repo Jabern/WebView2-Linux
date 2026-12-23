@@ -67,7 +67,8 @@ To use Microsoft's loader and a Microsoft WebView2 runtime instead, for comparis
 ## Files it writes
 
 - The browser profile is in the user data folder the application chooses, in its
-  `EBWebView` folder, as with Microsoft's WebView2.
+  `EBWebView` folder, as with Microsoft's WebView2. Applications that use the same folder at
+  the same time have `EBWebView-2`, `EBWebView-3` and so on there.
 - The HTTP cache of each profile is in `~/.cache/wine-webview2/` (or
   `$XDG_CACHE_HOME/wine-webview2/`), outside the Wine prefix. A cache whose profile was
   deleted is removed the next time the host starts.

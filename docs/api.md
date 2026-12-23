@@ -74,7 +74,9 @@ still differs from Microsoft's WebView2.
   dismissed a few times is off. Chromium asks for an iframe's permission on
   behalf of the page around it and merges identical requests made together
   into one prompt, whose answer applies to all of them.
-- Files on disk: the profile is `<UDF>\EBWebView`, as with Edge. Chromium's
+- Files on disk: the profile is `<UDF>\EBWebView`, as with Edge. An application
+  that starts while another uses the folder gets `<UDF>\EBWebView-2` and so on,
+  and `ProfilePath` says so (see [known issues](known-issues.md)). Chromium's
   background services an embedded control has no use for are off (component
   updates such as DRM and speech engines, the optimization guide,
   translation, media router, metrics files, crash reports), so a new profile

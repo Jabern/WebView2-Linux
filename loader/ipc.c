@@ -136,6 +136,7 @@ struct host
     struct list views;      /* view 0: the environments */
     LONG next_req, next_view;
     WCHAR browser_version[64];
+    WCHAR profile_folder[32];   /* of its profiles, in the user data folder */
     BOOL ready;
     BOOL closed;
 };
@@ -286,6 +287,12 @@ static DWORD CALLBACK reader_thread( void *arg )
             MultiByteToWideChar( CP_UTF8, 0, chromium ? chromium + 9 : version, -1, host->browser_version,
                                  ARRAY_SIZE(host->browser_version) - 1 );
             free( version );
+            if (msg->count > 2)
+            {
+                char *folder = msg_str( msg, 2 );
+                MultiByteToWideChar( CP_UTF8, 0, folder, -1, host->profile_folder, ARRAY_SIZE(host->profile_folder) - 1 );
+                free( folder );
+            }
             EnterCriticalSection( &host->cs );
             host->ready = TRUE;
             LIST_FOR_EACH_ENTRY( target, &host->views, struct view_target, entry )
@@ -364,6 +371,7 @@ static struct host *host_spawn( const char *cache_path, const char *drive_c, con
         if (WINE_UNIX_CALL( unix_host_version, &version )) strcpy( buf, "156.0.0.0" );
         MultiByteToWideChar( CP_UTF8, 0, buf, -1, host->browser_version, ARRAY_SIZE(host->browser_version) - 1 );
     }
+    wcscpy( host->profile_folder, L"EBWebView" );
     list_init( &host->views );
     InitializeCriticalSectionEx( &host->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     host->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": host.cs");
@@ -499,6 +507,12 @@ DWORD host_pid( struct host *host )
 const WCHAR *host_browser_version( struct host *host )
 {
     return host->browser_version;
+}
+
+/* EBWebView, or the folder of a second application on the same user data folder */
+const WCHAR *host_profile_folder( struct host *host )
+{
+    return host->profile_folder;
 }
 
 void host_register_view( struct host *host, UINT view, HWND window )

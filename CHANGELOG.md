@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A second application on a user data folder that is in use gets a WebView: it failed to create
+  one before, and left an empty browser window open. It has a profile of its own, so its
+  sign-ins and cookies are not the first application's. A browser no longer stays behind for up
+  to 15 seconds after both have closed.
+
 ## v0.1.9
 
 - CreateCoreWebView2EnvironmentWithOptions completes before it returns, on the caller's thread,

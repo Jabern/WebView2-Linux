@@ -2552,9 +2552,10 @@ static HRESULT STDMETHODCALLTYPE webview_get_Profile( ICoreWebView2_29 *iface, I
         ICoreWebView2Environment7_get_UserDataFolder( (ICoreWebView2Environment7 *)webview->env, &folder );
         if (!in_private && folder)
         {
-            len = wcslen( folder ) + wcslen( L"\\EBWebView\\" ) + wcslen( profile_name ) + 1;
+            const WCHAR *profiles = host_profile_folder( webview->host );
+            len = wcslen( folder ) + wcslen( profiles ) + wcslen( profile_name ) + 3;
             if ((path = malloc( len * sizeof(WCHAR) )))
-                swprintf( path, len, L"%ls\\EBWebView\\%ls", folder, profile_name );
+                swprintf( path, len, L"%ls\\%ls\\%ls", folder, profiles, profile_name );
         }
         if (folder) CoTaskMemFree( folder );
         hr = profile_create( webview->host, webview->view, profile_name, path ? path : L"", in_private,
