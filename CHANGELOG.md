@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.11
 
 - A page no longer stays grey after its window was minimized and restored. When an application
   painted its own windows over a page that does not change, that stayed on top of it.
