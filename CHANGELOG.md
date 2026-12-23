@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A page is no longer grey after its window was minimized and restored, until the next time: when
+  an application painted its windows late, over a page that does not change, it stayed on top.
+
 ## v0.1.10
 
 - Fixed a crash: a second application (or a second copy of one) on a user data folder that is in

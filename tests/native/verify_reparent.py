@@ -109,6 +109,23 @@ class X:
             px = (r, g, b)
         return px
 
+    def paint_over(self, w):
+        """Fill a window and those in it with grey, as an application's window around the page may"""
+        self.lib.XCreateGC.restype = ctypes.c_void_p
+        self.lib.XCreateGC.argtypes = [ctypes.c_void_p, W, ctypes.c_ulong, ctypes.c_void_p]
+        self.lib.XSetForeground.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        self.lib.XSetSubwindowMode.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        self.lib.XFillRectangle.argtypes = [ctypes.c_void_p, W, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_uint, ctypes.c_uint]
+        self.lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.XFreeGC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        gc = self.lib.XCreateGC(self.dpy, w, 0, None)
+        self.lib.XSetForeground(self.dpy, gc, 0xf5f5f5)
+        self.lib.XSetSubwindowMode(self.dpy, gc, 1)  # IncludeInferiors
+        self.lib.XFillRectangle(self.dpy, w, gc, 0, 0, 4000, 4000)
+        self.lib.XFreeGC(self.dpy, gc)
+        self.lib.XSync(self.dpy, 0)
+
     def geometry(self, w):
         a = Attr()
         if not self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)):
@@ -223,17 +240,21 @@ def main() -> int:
                     area = x.shape_area(sh, kind)
                     check(area is None or area == full, f"{name}: a layered child is not cut by its {what} shape",
                           f"{what} area {area} of {full}")
+            # an application paints its windows late after a restore, over a page that does not change
+            if name == "restore_pane" and child:
+                x.paint_over(child)
             # and the page shows in it (green)
             # it may still be black: a moved page is drawn a moment later
             # (the test goes on 2.5 s after it wrote the line, which is read up to 0.3 s later)
             while True:
                 px = x.center_pixel(child) if child else None
-                if (px and px[1] > 200) or not child or time.time() > until:
+                green = px is not None and px[1] > 200 and px[0] < 80 and px[2] < 80
+                if green or not child or time.time() > until:
                     break
                 time.sleep(0.05)
-            check(px is not None and px[1] > 200 and px[0] < 80 and px[2] < 80,
+            check(green,
                   f"{name}: the page shows in the WebView's X window", f"pixel {px}")
-            if child and not (px and px[1] > 200):
+            if child and not green:
                 x.dump(child, top)
             # mapped is not enough: its shapes must leave all of it (it is inside its parents here)
             g = x.geometry(child) if child else None

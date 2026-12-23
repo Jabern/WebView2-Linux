@@ -14,6 +14,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <X11/extensions/Xdamage.h>
 #undef Status
 #include <dirent.h>
 #include <ftw.h>
@@ -116,6 +117,7 @@ static Msg make_msg(uint32_t type, uint32_t view, uint32_t req, std::vector<std:
 static int ipc_fd = -1;
 static std::mutex ipc_write_lock;
 static Display* watch_display = nullptr;
+static bool damage_supported = false;
 static std::mutex hidden_extension_views_lock;
 static std::set<uint32_t> hidden_extension_view_ids;
 // Browser windows the page opened that belong to no WebView (popups the application left to
@@ -12243,6 +12245,10 @@ class Client : public CefClient,
     }
     hlog("browser_created view=%u hidden=%d", view_, v->hidden_extension_tab ? 1 : 0);
     v->devtools_registration = browser->GetHost()->AddDevToolsMessageObserver(this);
+    if (watch_display && !v->hidden_extension_tab && browser->GetHost()->GetWindowHandle()) {
+      XSelectInput(watch_display, browser->GetHost()->GetWindowHandle(), VisibilityChangeMask);
+      XFlush(watch_display);
+    }
     devtools_call(v, "Page.enable", nullptr, nullptr);
     if (!v->hidden_extension_tab) apply_profile_state(v);
     devtools_call(v, "Runtime.enable", nullptr, nullptr);
@@ -13995,6 +14001,39 @@ static void resize_view(uint32_t view_id, int w, int h) {
   XFlush(d);
 }
 
+// Chromium's X window has an alpha channel, unlike the one it is in: the X server keeps it apart
+// and copies it into that one when Chromium draws. A window around it that paints itself later,
+// after it was minimized and restored, stays on top of a page that does not change. Tell the
+// server to copy it again.
+static void page_copy_again(uint32_t view_id) {
+  auto it = views.find(view_id);
+  if (it == views.end() || !it->second->browser) return;
+  ::Window win = it->second->browser->GetHost()->GetWindowHandle(), root, parent, *children = nullptr;
+  unsigned int count = 0;
+  if (!win || !damage_supported || !XQueryTree(watch_display, win, &root, &parent, &children, &count)) return;
+  for (unsigned int i = 0; i < count; i++) {
+    int x, y;
+    unsigned int w, h, border, depth;
+    if (!XGetGeometry(watch_display, children[i], &root, &x, &y, &w, &h, &border, &depth)) continue;
+    XRectangle all = {0, 0, (unsigned short)w, (unsigned short)h};   // (a larger one has no effect)
+    XserverRegion region = XFixesCreateRegion(watch_display, &all, 1);
+    XDamageAdd(watch_display, children[i], region);
+    XFixesDestroyRegion(watch_display, region);
+  }
+  XFlush(watch_display);
+  if (children) XFree(children);
+}
+
+static void page_visible(::Window win) {
+  for (const auto& kv : views) {
+    if (!kv.second->browser || kv.second->browser->GetHost()->GetWindowHandle() != win) continue;
+    hlog("page_visible view=%u", kv.first);
+    // the application may paint late
+    for (int ms : {0, 50, 150, 400, 800, 1500, 3000})
+      CefPostDelayedTask(TID_UI, base::BindOnce(&page_copy_again, kv.first), ms);
+  }
+}
+
 static void watch_parents() {
   for (;;) {
     XEvent ev;
@@ -14089,6 +14128,11 @@ static void watch_parents() {
         CefPostTask(TID_UI, base::BindOnce(&action_ui_click_on_ui, view_id, clicked_ext,
                                            anchor_x, anchor_y, button_w, button_h, has_anchor));
       }
+      continue;
+    }
+    if (ev.type == VisibilityNotify) {
+      if (ev.xvisibility.state != VisibilityFullyObscured)
+        CefPostTask(TID_UI, base::BindOnce(&page_visible, ev.xvisibility.window));
       continue;
     }
     if (ev.type != ConfigureNotify) continue;
@@ -16029,6 +16073,17 @@ __attribute__((no_stack_protector)) int main(int argc, char* argv[]) {
     fprintf(stderr, "wv2host: can't open the X display\n");
     return 1;
   }
+  // a window may go before a request about it arrives: Xlib would end the process for that
+  XSetErrorHandler([](Display*, XErrorEvent* e) {
+    hlog("x_error code=%d request=%d.%d window=%lx", e->error_code, e->request_code, e->minor_code, e->resourceid);
+    return 0;
+  });
+  int event_base, error_base, major = 5, minor = 0;
+  damage_supported = XFixesQueryExtension(watch_display, &event_base, &error_base) &&
+                     XFixesQueryVersion(watch_display, &major, &minor) &&
+                     XDamageQueryExtension(watch_display, &event_base, &error_base);
+  major = minor = 1;
+  damage_supported = damage_supported && XDamageQueryVersion(watch_display, &major, &minor);
   std::thread(watch_parents).detach();
 
   CefSettings settings;
