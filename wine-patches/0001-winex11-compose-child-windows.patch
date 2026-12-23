@@ -1874,7 +1874,7 @@ index 1411401d..1d8edcf0 100644
  
      if ((is_managed = is_window_managed( hwnd, swp_flags, fullscreen ))) make_owner_managed( hwnd );
  
-@@ -3308,6 +3674,17 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -3308,6 +3674,20 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
  
      old_rects = data->rects;
      was_fullscreen = data->is_fullscreen;
@@ -1889,10 +1889,13 @@ index 1411401d..1d8edcf0 100644
 +                    new_rects->client.bottom - new_rects->client.top != old_rects.client.bottom - old_rects.client.top ||
 +                    (parent && parent != NtUserGetDesktopWindow() &&
 +                     (new_rects->client.left != old_rects.client.left || new_rects->client.top != old_rects.client.top));
++    /* or when it is minimized or restored: data->rects keeps the place it had before, so the
++     * rects above are the same once it is restored, but the windows below were clipped away */
++    if (swp_flags & SWP_STATECHANGED) sync_children = TRUE;
      if (!(new_style & WS_MINIMIZE) || is_virtual_desktop()) data->rects = *new_rects;
      data->is_fullscreen = fullscreen;
      data->is_resizable = !!(swp_flags & WINE_SWP_RESIZABLE);
-@@ -3336,6 +3713,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -3336,6 +3716,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
      if (!data->whole_window)
      {
          release_win_data( data );
@@ -1900,7 +1903,7 @@ index 1411401d..1d8edcf0 100644
          return;
      }
  
-@@ -3343,6 +3721,11 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -3343,6 +3724,11 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
      if (!(data->managed && (swp_flags & SWP_STATECHANGED) && (new_style & (WS_MINIMIZE|WS_MAXIMIZE))))
      {
          sync_window_position( data, swp_flags, &old_rects );
@@ -1912,7 +1915,7 @@ index 1411401d..1d8edcf0 100644
  #ifdef HAVE_LIBXSHAPE
          if (IsRectEmpty( &old_rects.window ) != IsRectEmpty( &new_rects->window ))
              sync_empty_window_shape( data, surface );
-@@ -3373,6 +3756,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+@@ -3373,6 +3759,7 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
      XFlush( data->display );  /* make sure changes are done before we start painting again */
      release_win_data( data );
  
@@ -1920,7 +1923,7 @@ index 1411401d..1d8edcf0 100644
      if (was_fullscreen) NtUserClipCursor( NULL );
  }
  
-@@ -3520,12 +3904,18 @@ void X11DRV_SetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWO
+@@ -3520,12 +3907,18 @@ void X11DRV_SetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWO
  void X11DRV_UpdateLayeredWindow( HWND hwnd, BYTE alpha, UINT flags )
  {
      struct x11drv_win_data *data;

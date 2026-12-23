@@ -84,7 +84,7 @@ class X:
         return bool(self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a))) and a.map_state == 2
 
     def shape_area(self, w, kind):
-        """area of a window's shape (0 ShapeBounding, 1 ShapeClip); None without the Shape extension"""
+        """area of a window's shape (0 ShapeBounding, 1 ShapeClip, 2 ShapeInput); None without the Shape extension"""
         if not self.xext:
             return None
         n, order = ctypes.c_int(), ctypes.c_int()
@@ -122,6 +122,22 @@ class X:
     def event_masks(self, w):
         a = Attr()
         return a.all_event_masks if self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)) else 0
+
+    def dump(self, child, top):
+        """how the windows are when the page does not show"""
+        for w in [child] + (self.ancestors(child) or []):
+            a = Attr()
+            if self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)):
+                print(f"  up {w:x}{' (top)' if w == top else ''} {a.width}x{a.height}+{a.x}+{a.y} map {a.map_state}")
+        todo = [(child, 0)]
+        while todo:
+            w, depth = todo.pop()
+            a = Attr()
+            if not self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)):
+                continue
+            print(f"  {'  ' * depth}in {w:x} {a.width}x{a.height}+{a.x}+{a.y} map {a.map_state} "
+                  f"clip area {self.shape_area(w, 1)} pixel {self.center_pixel(w)}")
+            todo += [(c, depth + 1) for c in self.tree(w)[1]]
 
     def ancestors(self, w):
         out = []
@@ -186,6 +202,10 @@ def main() -> int:
             up = x.ancestors(child) if child else None
             check(up is not None and top in up, f"{name}: the WebView's X window is in its top-level window",
                   line)
+            # (a busy window manager shows a new window late)
+            until = time.time() + 1.7
+            while child and not x.viewable(child) and time.time() < until:
+                time.sleep(0.05)
             check(child and x.viewable(child), f"{name}: the WebView's X window is shown", f"{line} ancestors {up}")
             # a neighbour's X window has the size its window has
             nb = ids.get("neighbour", 0)
@@ -205,7 +225,7 @@ def main() -> int:
                           f"{what} area {area} of {full}")
             # and the page shows in it (green)
             # it may still be black: a moved page is drawn a moment later
-            until = time.time() + 3
+            # (the test goes on 2.5 s after it wrote the line, which is read up to 0.3 s later)
             while True:
                 px = x.center_pixel(child) if child else None
                 if (px and px[1] > 200) or not child or time.time() > until:
@@ -213,6 +233,8 @@ def main() -> int:
                 time.sleep(0.05)
             check(px is not None and px[1] > 200 and px[0] < 80 and px[2] < 80,
                   f"{name}: the page shows in the WebView's X window", f"pixel {px}")
+            if child and not (px and px[1] > 200):
+                x.dump(child, top)
             # mapped is not enough: its shapes must leave all of it (it is inside its parents here)
             g = x.geometry(child) if child else None
             full = g[2] * g[3] if g else -1
@@ -220,6 +242,11 @@ def main() -> int:
                 area = x.shape_area(child, kind) if child else 0
                 check(area is None or area == full, f"{name}: the WebView's X window is not cut by its {what} shape",
                       f"{what} area {area} of {full}")
+            # restored: as much of it shows, and takes clicks, as its 600x400 pane leaves
+            for kind, what in ((1, "clip"), (2, "input")) if name == "restore_pane" else ():
+                area = x.shape_area(child, kind) if child else 0
+                check(area is None or area == 600 * 400, f"{name}: the WebView's {what} shape is back",
+                      f"area {area} of {600 * 400}")
             # Wine selects key and button events on its top-level windows; watching it as a host
             # window instead would cut them to StructureNotify, and the window would stop answering
             wanted = 0x1 | 0x4  # KeyPressMask | ButtonPressMask

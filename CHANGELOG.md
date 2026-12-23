@@ -7,6 +7,9 @@
   and an empty browser window opened over it. It now gets its WebView, with a profile of its own:
   its sign-ins and cookies are not the first application's. A browser no longer stays behind for
   up to 15 seconds after both have closed.
+- Fixed: a page stayed black, and got no clicks, after its window was minimized and restored in
+  some cases, such as a pane floated in a window of its own. It also happened to a new window the
+  window manager was slow to show. The fix is in the Wine patches.
 - `ICoreWebView2`'s `FrameNavigationStarting` and `FrameNavigationCompleted` are raised, for
   iframes at any depth. Applications could subscribe to them, but were never called, so an
   iframe address they meant to block was loaded. Every iframe navigation completes once under

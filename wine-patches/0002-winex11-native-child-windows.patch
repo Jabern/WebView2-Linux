@@ -118,10 +118,10 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
      if (is_managed) window_set_managed( data, TRUE );
  
      old_rects = data->rects;
-@@ -3582,6 +3611,8 @@
-                     new_rects->client.bottom - new_rects->client.top != old_rects.client.bottom - old_rects.client.top ||
-                     (parent && parent != NtUserGetDesktopWindow() &&
-                      (new_rects->client.left != old_rects.client.left || new_rects->client.top != old_rects.client.top));
+@@ -3585,6 +3614,8 @@
+     /* or when it is minimized or restored: data->rects keeps the place it had before, so the
+      * rects above are the same once it is restored, but the windows below were clipped away */
+     if (swp_flags & SWP_STATECHANGED) sync_children = TRUE;
 +    /* X child windows below are shown and hidden with this window */
 +    if (swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) sync_children = TRUE;
      if (!(new_style & WS_MINIMIZE) || is_virtual_desktop()) data->rects = *new_rects;

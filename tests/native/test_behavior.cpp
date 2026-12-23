@@ -2671,6 +2671,12 @@ static void test_reparent(View& v)
                                 floating, nullptr, GetModuleHandleW(nullptr), nullptr);
     v.controller->put_ParentWindow(pane);
     step("float_pane", pane);
+    // minimized and restored: the WebView is cut away with it, and must come back. (A window
+    // manager slow to show a new window has Wine minimize and restore it, too.)
+    ShowWindow(floating, SW_MINIMIZE);
+    pump_ms(700);
+    ShowWindow(floating, SW_RESTORE);
+    step("restore_pane", pane);
     // docked back into a holder below the neighbour: first where the dock cuts it off
     // (clipped), then laid out: the holder moves up, which moves the pane with it, and the
     // WebView is resized
