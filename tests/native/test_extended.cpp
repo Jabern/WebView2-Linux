@@ -2607,6 +2607,7 @@ int wmain(int argc, wchar_t** argv)
                     ScriptResultDone* isoCreate = new ScriptResultDone();
                     wv22->ExecuteScriptWithResult(
                         L"(function(){var f=document.createElement('iframe');f.name='isoFrame';"
+                        L"f.onload=()=>{window.isoLoaded=true;};"
                         L"f.src='https://ext.test/frame-isolated.html';document.body.appendChild(f);return 'added';})()", isoCreate);
                     wait_until([&]{ return isoCreate->done; }, 5000);
                     isoCreate->Release();
@@ -2614,7 +2615,10 @@ int wmain(int argc, wchar_t** argv)
                     for (int attempt = 0; attempt < 80; attempt++) {
                         ScriptResultDone* is = new ScriptResultDone();
                         wv22->ExecuteScriptWithResult(
-                            L"(() => { const f=document.querySelector('iframe[name=isoFrame]');"
+                            // not before its page is there: Chromium keeps the window of an empty
+                            // iframe that was looked into, and runs no new document scripts in it
+                            L"(() => { if (!window.isoLoaded) return 'loading';"
+                            L" const f=document.querySelector('iframe[name=isoFrame]');"
                             L" const st=JSON.parse(document.documentElement.getAttribute('data-ext-state') || '{}');"
                             L" if (!f || !f.contentDocument) return JSON.stringify({wait:true});"
                             L" const fs=JSON.parse(f.contentDocument.documentElement.getAttribute('data-ext-state') || '{}');"

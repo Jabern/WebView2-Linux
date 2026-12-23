@@ -23,8 +23,9 @@ documentation. Fixes are welcome; each item says what an application would notic
 - `IsZoomControlEnabled`, `IsStatusBarEnabled`, `IsBuiltInErrorPageEnabled`,
   `IsSwipeNavigationEnabled` and `IsPinchZoomEnabled` can be set and read back but are not
   applied. (`IsScriptEnabled`, `IsWebMessageEnabled` and `AreHostObjectsAllowed` are.)
-- While a `NavigationStarting` handler runs, the other WebViews of the application do not
-  update, and calls to them complete once the handler has returned.
+- While a `NavigationStarting` or `FrameNavigationStarting` handler runs, the other WebViews of
+  the application do not update, and calls to them complete once the handler has returned. (With
+  Microsoft's WebView2 calls on the handler's own thread wait too; those on others do not.)
 - `FrameNavigationStarting`, and `NavigationStarting` of the frame, are raised for an iframe
   with `srcdoc` or an `about:` address when it is already loading: setting `Cancel` has no
   effect.

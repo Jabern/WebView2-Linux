@@ -1607,6 +1607,10 @@ static DWORD WINAPI frame_connection_thread(void* param)
     } else if (is("/redirect")) frame_server_answer(c, "302 Found", "Location: /target\r\n", "");
     else if (is("/nothing")) frame_server_answer(c, "204 No Content", "", "");
     else if (is("/image")) frame_server_answer(c, "200 OK", html, "<img src='/slow.png'>");
+    else if (is("/worker.js")) frame_server_answer(c, "200 OK", "Content-Type: text/javascript\r\n",
+        "oninstall = () => skipWaiting(); onactivate = (e) => e.waitUntil(clients.claim());"
+        "onfetch = (e) => { if (e.request.url.includes('/worker-page')) e.respondWith(new Response("
+        "'<title>worker page</title>', {headers: {'Content-Type': 'text/html'}})); };");
     else if (is("/page")) frame_server_answer(c, "200 OK", html, server->page);
     else frame_server_answer(c, "200 OK", html, "<p>frame");
     return 0;
@@ -1683,6 +1687,7 @@ static void test_frame_navigation_pairs(View& v)
         {L"no content, then srcdoc", L"<iframe id=f src='@/a'></iframe>", L"f.src = '@/nothing'", L"f.srcdoc = 'x'", L"S1 C1:ok | S2 C2:9 | S3 C3:ok"},
         {L"replaced while waiting", L"<iframe id=f src='@/a'></iframe>", L"f.src = '@/slow'", L"f.src = '@/b'", L"S1 C1:ok | S2 | C2:9 S3 C3:ok |"},
         {L"srcdoc while waiting", L"<iframe id=f src='@/a'></iframe>", L"f.src = '@/slow'", L"f.srcdoc = 'x'", L"S1 C1:ok | S2 | C2:9 S3 C3:ok |"},
+        {L"removed during its first load", L"<iframe id=f src='@/slow'></iframe>", L"f.remove()", nullptr, L"S1 | C1:9 |"},
         {L"removed while waiting", L"<iframe id=f src='@/a'></iframe>", L"f.src = '@/slow'", L"f.remove()", L"S1 C1:ok | S2 | C2:9 |"},
         {L"replaced while its images load", L"<iframe id=f></iframe>", L"f.src = '@/image'", L"f.src = '@/b'", L"S1 C1:ok | S2 | S3 C2:9 C3:ok |"},
         {L"cancelled while the page's images load", L"<iframe id=f></iframe>", L"f.src = '@/image'", L"f.src = '@/cancel'", L"S1 C1:ok | S2 | S3 C3:14 | C2:ok"},
@@ -1723,6 +1728,47 @@ static void test_frame_navigation_pairs(View& v)
     }
     v.webview->remove_FrameNavigationStarting(starting_token);
     v.webview->remove_FrameNavigationCompleted(completed_token);
+    closesocket(server.listener);
+}
+
+// ---------------------------------------------------------------------------
+// A NavigationStarting handler that pumps messages for a while (a dialog of the application):
+// nothing completes on its thread meanwhile, and the browser goes on for the others
+
+// A cancelled navigation does not load, wherever its page would come from
+static void test_cancel_worker_page(View& v)
+{
+    static FrameServer server;
+    if (!frame_server_start(server)) { check(false, L"cancel: local server starts"); return; }
+    const std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    server.page = "<title>start</title>";
+    navigate(v, base + L"/page");
+    std::wstring r = exec_async(v, L"navigator.serviceWorker.register('/worker.js').then(() => navigator.serviceWorker.ready)"
+                                   L".then(() => new Promise((f) => navigator.serviceWorker.controller ? f() :"
+                                   L" navigator.serviceWorker.oncontrollerchange = f)).then(() => window.__r = 'controlled',"
+                                   L" (e) => window.__r = String(e));");
+    check(r == L"\"controlled\"", L"cancel: a service worker controls the page", r);
+    navigate(v, base + L"/worker-page?allowed");
+    r = exec(v, L"document.title");
+    check(r == L"\"worker page\"", L"cancel: the worker answers a navigation", r);
+    navigate(v, base + L"/page");
+    for (int wait : {0, 1500}) {
+        v.on_starting = [&](ICoreWebView2NavigationStartingEventArgs* args) {
+            if (wait) pump_ms(wait);
+            args->put_Cancel(TRUE);
+        };
+        size_t n = v.navs.size();
+        navigate(v, base + L"/worker-page");
+        v.on_starting = nullptr;
+        pump_ms(700);
+        r = exec(v, L"document.title + ' ' + location.pathname");
+        check(r == L"\"start /page\"", wait ? L"cancel: a worker's page does not load, after a wait"
+                                            : L"cancel: a worker's page does not load", r);
+        check(v.navs.size() > n && v.navs[n].completed && !v.navs[n].success, L"cancel: and completes as failed");
+        if (r != L"\"start /page\"") navigate(v, base + L"/page");
+    }
+    exec_async(v, L"navigator.serviceWorker.getRegistrations().then((l) => Promise.all(l.map((x) => x.unregister())))"
+                  L".then(() => window.__r = 1);");
     closesocket(server.listener);
 }
 
@@ -2393,6 +2439,7 @@ int wmain(int argc, wchar_t** argv)
         {L"release_in_handler", test_release_in_handler},
         {L"frame_navigation_events", test_frame_navigation_events},
         {L"frame_navigation_pairs", test_frame_navigation_pairs},
+        {L"cancel_worker_page", test_cancel_worker_page},
         {L"settings_defaults", test_settings_defaults},
         {L"close_while_waited_on", test_close_while_waited_on},
         {L"release_without_close", test_release_without_close},
