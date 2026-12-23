@@ -135,15 +135,20 @@ if [ -z "$gone" ]; then
     exit 1
 fi
 echo "== reparent and dock test =="
-clear_profiles wv2_behavior_test_
-rm -f "$ART/reparent-host.log"
-WV2HOST_LOG="$ART/reparent-host.log" python3 "$HERE/verify_reparent.py" --wine "$WINE" --prefix "$WINEPREFIX" \
-    --log "$ART/reparent.log" > "$ART/reparent.out" 2>&1 || true
-grep -E '^FAIL|SUMMARY|^  test:' "$ART/reparent.out"
-if ! grep -q '^REPARENT_RESULT PASS$' "$ART/reparent.out"; then
-    echo "REPARENT TEST FAILED"
-    exit 1
-fi
+rm -f "$ART"/reparent*.log "$ART"/reparent*.out
+# Chromium draws in another window with a GPU than without
+for gpu in "" --disable-gpu; do
+    clear_profiles wv2_behavior_test_
+    echo "GPU: ${gpu:-as found}"
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="$WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS $gpu" \
+        WV2HOST_LOG="$ART/reparent$gpu-host.log" python3 "$HERE/verify_reparent.py" --wine "$WINE" \
+        --prefix "$WINEPREFIX" --log "$ART/reparent$gpu.log" > "$ART/reparent$gpu.out" 2>&1 || true
+    grep -E '^FAIL|SUMMARY|^  test:' "$ART/reparent$gpu.out"
+    if ! grep -q '^REPARENT_RESULT PASS$' "$ART/reparent$gpu.out"; then
+        echo "REPARENT TEST FAILED"
+        exit 1
+    fi
+done
 echo "== TLS certificate metadata test =="
 python3 "$HERE/verify_tls_cert.py" --wine "$WINE" --prefix "$WINEPREFIX" \
     --log "$ART/tls.log"

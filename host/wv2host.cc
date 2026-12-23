@@ -14636,6 +14636,8 @@ static void resize_view(uint32_t view_id, int w, int h) {
 // change. The server tells what is drawn in both: when the outer one changes where Chromium did
 // not draw at that time, have the server copy the page again. Something painted right after
 // Chromium drew looks like the server's own copy, so what was drawn is copied once more later.
+// Without a GPU Chromium has no window of its own and draws in the browser's: anything drawn there
+// may be over the page, so once it is still, Chromium is asked to draw it again.
 struct PageWindow {
   uint32_t view = 0;
   std::map<::Window, Damage> inner;                      // Chromium's
@@ -14643,7 +14645,9 @@ struct PageWindow {
   std::vector<XRectangle> own;                           // copies asked for here, not reported yet
   int left = 0, top = 0, right = 0, bottom = 0;          // to copy once more
   bool settling = false;
-  std::chrono::steady_clock::time_point changed, since, covered;
+  bool asked = false;                                    // Chromium, to draw again
+  Time answered = 0;
+  std::chrono::steady_clock::time_point changed, since, covered, asked_at;
 };
 static std::mutex page_windows_lock;
 static std::map<::Window, PageWindow> page_windows;      // by the browser's window
@@ -14652,8 +14656,25 @@ static bool rect_inside(const XRectangle& a, const XRectangle& b) {
   return b.x <= a.x && b.y <= a.y && b.x + b.width >= a.x + a.width && b.y + b.height >= a.y + a.height;
 }
 
-static void page_copy(PageWindow& p, int left, int top, int right, int bottom) {
+static void page_draw_again(::Window win, PageWindow& p) {
+  ::Window root;
+  int x, y;
+  unsigned int w, h, border, depth;
+  if (!XGetGeometry(watch_display, win, &root, &x, &y, &w, &h, &border, &depth)) return;
+  XEvent ev = {};
+  ev.xexpose.type = Expose;
+  ev.xexpose.window = win;
+  ev.xexpose.width = w;
+  ev.xexpose.height = h;
+  XSendEvent(watch_display, win, False, ExposureMask, &ev);
+  XFlush(watch_display);
+  p.asked = true;
+  p.asked_at = std::chrono::steady_clock::now();
+}
+
+static void page_copy(::Window win, PageWindow& p, int left, int top, int right, int bottom) {
   p.own.clear();
+  if (p.inner.empty()) return page_draw_again(win, p);
   for (const auto& kv : p.inner) {
     ::Window root;
     int x, y;
@@ -14673,7 +14694,7 @@ static void page_copy(PageWindow& p, int left, int top, int right, int bottom) {
 static void page_uncover(::Window win) {
   std::lock_guard<std::mutex> lock(page_windows_lock);
   auto it = page_windows.find(win);
-  if (it != page_windows.end()) page_copy(it->second, 0, 0, 32767, 32767);
+  if (it != page_windows.end()) page_copy(win, it->second, 0, 0, 32767, 32767);
 }
 
 static void page_settle(::Window win) {
@@ -14688,7 +14709,7 @@ static void page_settle(::Window win) {
     return;
   }
   p.settling = false;
-  page_copy(p, p.left, p.top, p.right, p.bottom);
+  page_copy(win, p, p.left, p.top, p.right, p.bottom);
 }
 
 static void page_changed(::Window win, PageWindow& p, int left, int top, int right, int bottom) {
@@ -14756,7 +14777,14 @@ static bool page_window_event(const XEvent& ev) {
     return true;
   }
   PageWindow& p = it->second;
-  if (p.inner.empty()) return true;
+  if (p.inner.empty()) {
+    // its answer, in one part for each that is visible
+    if (p.asked && std::chrono::steady_clock::now() - p.asked_at < std::chrono::seconds(1)) p.answered = d.timestamp;
+    p.asked = false;
+    if (d.timestamp - p.answered <= 15) return true;
+    page_changed(d.drawable, p, 0, 0, 32767, 32767);
+    return true;
+  }
   for (const auto& r : p.drawn)
     if (d.timestamp - r.first <= 20 && rect_inside(d.area, r.second)) return true;   // the server's copy, made at once
   page_changed(d.drawable, p, 0, 0, 32767, 32767);

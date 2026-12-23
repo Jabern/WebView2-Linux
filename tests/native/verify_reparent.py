@@ -131,8 +131,9 @@ class X:
         browser = self.tree(w)[1]
         inner = self.tree(browser[0])[1] if browser else []
         g = self.geometry(inner[0]) if inner else None
-        if not g:
-            return False
+        if not g:   # drawn without a GPU: Chromium has no window of its own
+            self.paint_over(w)
+            return bool(browser)
         fixes, damage = ctypes.CDLL("libXfixes.so.3"), ctypes.CDLL("libXdamage.so.1")
         a, b = ctypes.c_int(), ctypes.c_int()
         for lib, ext, major in ((fixes, "XFixes", 5), (damage, "XDamage", 1)):
