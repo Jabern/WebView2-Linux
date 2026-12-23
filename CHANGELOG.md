@@ -4,6 +4,16 @@
 
 - A page is no longer grey after its window was minimized and restored, until the next time: when
   an application painted its windows late, over a page that does not change, it stayed on top.
+- Iframes of another site than their page work like others: scripts added with
+  `AddScriptToExecuteOnDocumentCreated` run in them, `chrome.webview` and host objects are there,
+  and the frame's `ExecuteScript` completes. They have a process of their own, which these did not
+  reach.
+- Iframes are told apart by their DevTools id. Two with the same name, or without one, could be
+  taken for one frame, also from one page to the next. An iframe no longer loses its frame object
+  when a navigation to another site has no page, and one without a name has an empty `Name`.
+- An application's own `Target.setAutoAttach` works next to the host's.
+- Security: a page on its way to another site could call for a moment under that site's address, and
+  get host objects an application had added to the iframe for that site only.
 
 ## v0.1.10
 

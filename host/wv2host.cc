@@ -761,11 +761,12 @@ struct View {
   std::map<uint32_t, std::string> frame_identifiers;
   // the page's script contexts, from Runtime.executionContextCreated: what a binding call
   // comes from is taken from these, never from what the page says
-  struct ScriptContext { std::string frame_ident, name; bool is_default = false; };
+  struct ScriptContext { std::string frame_ident, name; bool is_default = false; std::string origin; std::string frame_key; };
   std::map<int, ScriptContext> contexts;
   // DevTools frame id -> our frame id, learned by a token the host sends to the frame
   std::map<std::string, uint32_t> devtools_frames;
-  std::map<std::string, uint32_t> hello_tokens;            // token -> our frame id
+  std::map<std::string, std::pair<uint32_t, std::string>> hello_tokens;   // token -> our frame id, or a NewFrame's key
+  bool hellos_posted = false;
   std::deque<std::pair<std::string, int>> unplaced_calls;  // payload, context, until their frame is known
   std::set<uint32_t> frame_load_failed;
   std::set<uint32_t> frame_dom_sent;
@@ -803,6 +804,27 @@ struct View {
     std::string session, url;
     uint32_t frame = 0, parent = 0;   // the frame, or the worker, that created it
   };
+  // Iframes with a process of their own (of another site), through DevTools sessions attached
+  // to them before their page runs: what the page's session is given is given to each
+  struct DocumentScript { int message = 0; std::string id, source, world; };
+  std::vector<DocumentScript> document_scripts;       // in the page's session, without our bootstrap
+  struct FrameSession {
+    std::string target, parent;                       // DevTools' frame id; the session it was attached in
+    std::string attached;                             // the event's parameters
+    bool app = false;                                 // the application was told of it
+    std::string bootstrap;                            // its id in this session
+    std::map<int, std::string> scripts;               // DocumentScript::message -> its id in this session
+    std::map<int, int> contexts;                      // script context -> its number in View::contexts
+  };
+  std::map<std::string, FrameSession> frame_sessions;
+  // numbers of the sessions' contexts: each process counts its own from 1
+  std::map<int, std::pair<std::string, int>> session_contexts;
+  int next_session_context = -1;
+  std::map<std::string, std::function<void(bool, CefRefPtr<CefDictionaryValue>)>> session_callbacks;  // session#id
+  CefRefPtr<CefDictionaryValue> user_agent_params, media_params;   // as last given to the page's session
+  struct AppAttach { bool waits = false; CefRefPtr<CefListValue> filter; };
+  std::map<std::string, AppAttach> app_attach;        // the application's Target.setAutoAttach, by session
+  std::map<std::string, std::string> worker_parents;  // worker session -> the session it was attached in
   bool workers_attached = false;
   uint32_t next_worker_id = 1;
   int next_session_msg = 1 << 30;
@@ -825,10 +847,21 @@ struct View {
   std::vector<uint32_t> sw_list_requests;
   std::map<std::string, ProfileWorker> profile_workers;   // by target id
   std::map<std::string, std::pair<std::string, std::string>> sw_versions;   // target id -> registration, version
-  struct FrameReplacement { std::string old_key; uint32_t id = 0; };
-  std::map<std::string, FrameReplacement> frame_replacements;
-  std::map<uint32_t, std::string> frame_replacement_by_id;
-  std::map<uint32_t, std::string> frame_logical_keys;
+  // A CefFrame lasts until its iframe gets another process or page. Which iframe a new one
+  // belongs to DevTools tells, whose frame ids stay: Page.frameAttached follows for a new iframe,
+  // Page.frameStartedNavigating in the same task for one that navigates.
+  // (ScriptContext::frame_key: the CefFrame a script context said it is in)
+  struct NewFrame {
+    CefRefPtr<CefFrame> frame;
+    std::string key;
+    bool fresh = true;
+    std::vector<std::function<void()>> events;        // its loading, to be told once it is known
+  };
+  std::deque<NewFrame> new_frames;                    // not known yet
+  std::map<std::string, CefRefPtr<CefFrame>> frame_objects;   // those in frame_ids
+  std::map<uint32_t, uint32_t> frame_parents;
+  std::string last_linked;                            // the last one Page.frameStartedNavigating placed
+  std::set<uint32_t> frame_orphans;                   // without a CefFrame, but not gone
   std::mutex gestures_lock;
   uint64_t last_user_gesture = 0;
   std::map<uint32_t, uint64_t> frame_gestures;
@@ -2950,19 +2983,20 @@ static void devtools_then(View* v, const std::string& method, CefRefPtr<CefDicti
   };
 }
 
+using SessionReply = std::function<void(bool, CefRefPtr<CefDictionaryValue>)>;
 static void devtools_session_send_now(uint32_t view, const std::string& session, const std::string& method,
-                                      CefRefPtr<CefDictionaryValue> params);
+                                      CefRefPtr<CefDictionaryValue> params, SessionReply done);
 
-// A DevTools command, in the page's session or one attached to a target (a worker); its
-// reply is dropped. It is sent from a task of its own: these are mostly sent while a
+// A DevTools command, in the page's session or one attached to a target (a worker, an iframe);
+// its reply is dropped, or in a target's session goes to done. It is sent from a task of its own: these are mostly sent while a
 // DevTools message is being delivered, and Chromium refuses commands sent from there.
 static void devtools_session_send(View* v, const std::string& session, const std::string& method,
-                                  CefRefPtr<CefDictionaryValue> params) {
-  CefPostTask(TID_UI, base::BindOnce(&devtools_session_send_now, v->id, session, method, params));
+                                  CefRefPtr<CefDictionaryValue> params, SessionReply done = nullptr) {
+  CefPostTask(TID_UI, base::BindOnce(&devtools_session_send_now, v->id, session, method, params, done));
 }
 
 static void devtools_session_send_now(uint32_t view, const std::string& session, const std::string& method,
-                                      CefRefPtr<CefDictionaryValue> params) {
+                                      CefRefPtr<CefDictionaryValue> params, SessionReply done) {
   auto it = views.find(view);
   if (it == views.end()) return;
   View* v = it->second;
@@ -2975,9 +3009,10 @@ static void devtools_session_send_now(uint32_t view, const std::string& session,
   CefRefPtr<CefDictionaryValue> msg = CefDictionaryValue::Create();
   int id = v->next_session_msg++;
   v->own_session_ids.insert(session + "#" + std::to_string(id));
+  if (done) v->session_callbacks[session + "#" + std::to_string(id)] = done;
   msg->SetInt("id", id);
   msg->SetString("method", method);
-  msg->SetDictionary("params", params ? params : CefDictionaryValue::Create());
+  msg->SetDictionary("params", params ? params->Copy(false) : CefDictionaryValue::Create());
   if (!session.empty()) msg->SetString("sessionId", session);
   CefRefPtr<CefValue> value = CefValue::Create();
   value->SetDictionary(msg);
@@ -2986,6 +3021,228 @@ static void devtools_session_send_now(uint32_t view, const std::string& session,
 }
 
 static void workers_auto_attach(View* v, const std::string& session);
+
+// Runtime.evaluate in one of View::contexts
+static void context_evaluate(View* v, int context, const std::string& js) {
+  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+  p->SetString("expression", js);
+  auto it = v->session_contexts.find(context);
+  p->SetInt("contextId", it != v->session_contexts.end() ? it->second.second : context);
+  if (it != v->session_contexts.end()) devtools_session_send(v, it->second.first, "Runtime.evaluate", p);
+  else devtools_call(v, "Runtime.evaluate", p, nullptr);
+}
+
+static void run_in_context(uint32_t view_id, int context, std::string js) {
+  auto it = views.find(view_id);
+  if (it != views.end() && it->second->contexts.count(context)) context_evaluate(it->second, context, js);
+}
+
+static void frame_sessions_send(View* v, const std::string& method, CefRefPtr<CefDictionaryValue> params) {
+  for (const auto& kv : v->frame_sessions) devtools_session_send(v, kv.first, method, params);
+}
+
+static void session_remove_script(View* v, const std::string& session, const std::string& id) {
+  if (id.empty()) return;
+  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+  p->SetString("identifier", id);
+  devtools_session_send(v, session, "Page.removeScriptToEvaluateOnNewDocument", p);
+}
+
+static void session_add_script(View* v, const std::string& session, const View::DocumentScript& script) {
+  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+  p->SetString("source", script.source);
+  if (!script.world.empty()) {
+    p->SetString("worldName", script.world);
+    CefRefPtr<CefDictionaryValue> b = CefDictionaryValue::Create();
+    b->SetString("name", "__wv2_binding");
+    b->SetString("executionContextName", script.world);
+    devtools_session_send(v, session, "Runtime.addBinding", b);
+  }
+  devtools_session_send(v, session, "Page.addScriptToEvaluateOnNewDocument", p,
+      [view = v->id, session, message = script.message](bool ok, CefRefPtr<CefDictionaryValue> r) {
+        auto it = views.find(view);
+        if (it == views.end() || !ok || !r) return;
+        View* v = it->second;
+        auto s = v->frame_sessions.find(session);
+        if (s == v->frame_sessions.end()) return;
+        std::string id = r->GetString("identifier").ToString();
+        for (const auto& d : v->document_scripts)
+          if (d.message == message) { s->second.scripts[message] = id; return; }
+        session_remove_script(v, session, id);   // removed meanwhile
+      });
+}
+
+// Page.addScriptToEvaluateOnNewDocument for the page and all its iframes; returns the message id
+static int document_script_add(View* v, const std::string& source, const std::string& world) {
+  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+  p->SetString("source", source);
+  if (!world.empty()) p->SetString("worldName", world);
+  int id = 0;
+  devtools_call(v, "Page.addScriptToEvaluateOnNewDocument", p, &id);
+  if (!id) return 0;
+  v->document_scripts.push_back({id, "", source, world});
+  for (const auto& kv : v->frame_sessions) session_add_script(v, kv.first, v->document_scripts.back());
+  return id;
+}
+
+// the page's session answered: the script's id there, which is the one the application knows
+static void document_script_added(View* v, int message, const std::string& id) {
+  for (auto it = v->document_scripts.begin(); it != v->document_scripts.end(); ++it) {
+    if (it->message != message) continue;
+    if (id.empty()) v->document_scripts.erase(it);
+    else it->id = id;
+    return;
+  }
+}
+
+static void document_script_remove(View* v, const std::string& id) {
+  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+  p->SetString("identifier", id);
+  devtools_call(v, "Page.removeScriptToEvaluateOnNewDocument", p, nullptr);
+  for (auto it = v->document_scripts.begin(); it != v->document_scripts.end(); ++it) {
+    if (id.empty() || it->id != id) continue;
+    for (auto& kv : v->frame_sessions) {
+      auto known = kv.second.scripts.find(it->message);
+      if (known == kv.second.scripts.end()) continue;   // its answer is on the way
+      session_remove_script(v, kv.first, known->second);
+      kv.second.scripts.erase(known);
+    }
+    v->document_scripts.erase(it);
+    return;
+  }
+}
+
+static std::string bootstrap_script(const View* view);
+
+static void session_add_bootstrap(View* v, const std::string& session) {
+  auto s = v->frame_sessions.find(session);
+  if (s == v->frame_sessions.end()) return;
+  session_remove_script(v, session, s->second.bootstrap);
+  s->second.bootstrap.clear();
+  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+  p->SetString("source", bootstrap_script(v));
+  devtools_session_send(v, session, "Page.addScriptToEvaluateOnNewDocument", p,
+      [view = v->id, session](bool ok, CefRefPtr<CefDictionaryValue> r) {
+        auto it = views.find(view);
+        if (it == views.end() || !ok || !r) return;
+        auto s = it->second->frame_sessions.find(session);
+        if (s == it->second->frame_sessions.end()) return;
+        session_remove_script(it->second, session, s->second.bootstrap);   // two were on the way
+        s->second.bootstrap = r->GetString("identifier").ToString();
+      });
+}
+
+static void session_context_gone(View* v, View::FrameSession& s, int context) {
+  auto c = s.contexts.find(context);
+  if (c == s.contexts.end()) return;
+  v->contexts.erase(c->second);
+  v->session_contexts.erase(c->second);
+  s.contexts.erase(c);
+}
+
+// An iframe got a process of its own; it waits until it is told to run. FALSE for a further
+// session of it, which the application attached.
+static bool app_wants_target(View* v, const std::string& session, const std::string& type);
+
+static bool frame_attached(View* v, const std::string& parent, CefRefPtr<CefDictionaryValue> params,
+                           const std::string& target) {
+  std::string session = params->GetString("sessionId").ToString();
+  if (session.empty()) return false;
+  for (const auto& kv : v->frame_sessions) if (kv.second.target == target) return false;
+  View::FrameSession& s = v->frame_sessions[session];
+  s.target = target;
+  s.parent = parent;
+  s.app = app_wants_target(v, parent, "iframe");
+  CefRefPtr<CefValue> event = CefValue::Create();
+  event->SetDictionary(params->Copy(false));
+  s.attached = CefWriteJSON(event, JSON_WRITER_DEFAULT).ToString();
+  bool wait = s.app && v->app_attach[parent].waits;
+  hlog("frame_session view=%u session=%s", v->id, session.c_str());
+  CefRefPtr<CefDictionaryValue> b = CefDictionaryValue::Create();
+  b->SetString("name", "__wv2_binding");
+  devtools_session_send(v, session, "Page.enable", nullptr);
+  devtools_session_send(v, session, "Runtime.addBinding", b);
+  devtools_session_send(v, session, "Runtime.enable", nullptr);
+  if (v->user_agent_params) devtools_session_send(v, session, "Network.setUserAgentOverride", v->user_agent_params);
+  if (v->media_params) devtools_session_send(v, session, "Emulation.setEmulatedMedia", v->media_params);
+  if (!v->script_applied) {
+    CefRefPtr<CefDictionaryValue> off = CefDictionaryValue::Create();
+    off->SetBool("value", true);
+    devtools_session_send(v, session, "Emulation.setScriptExecutionDisabled", off);
+  }
+  session_add_bootstrap(v, session);
+  for (const auto& script : v->document_scripts) session_add_script(v, session, script);
+  workers_auto_attach(v, session);
+  if (!wait) devtools_session_send(v, session, "Runtime.runIfWaitingForDebugger", nullptr);
+  return true;
+}
+
+static void worker_detached(View* v, const std::string& session);
+static void runtime_event(View* v, const std::string& method, CefRefPtr<CefDictionaryValue> params);
+
+// Sessions attached in this one end with it, without an event each
+static void session_children_detached(View* v, const std::string& session);
+
+static void frame_detached(View* v, const std::string& session) {
+  session_children_detached(v, session);
+  auto it = v->frame_sessions.find(session);
+  if (it == v->frame_sessions.end()) return;
+  for (const auto& c : it->second.contexts) {
+    v->contexts.erase(c.second);
+    v->session_contexts.erase(c.second);
+  }
+  v->frame_sessions.erase(it);
+  v->app_attach.erase(session);
+  const std::string prefix = session + "#";
+  for (auto c = v->session_callbacks.lower_bound(prefix); c != v->session_callbacks.end() && c->first.rfind(prefix, 0) == 0;)
+    c = v->session_callbacks.erase(c);
+  for (auto c = v->own_session_ids.lower_bound(prefix); c != v->own_session_ids.end() && c->rfind(prefix, 0) == 0;)
+    c = v->own_session_ids.erase(c);
+  runtime_event(v, "frames settled", CefDictionaryValue::Create());   // a crashed iframe may be gone now
+}
+
+static void session_children_detached(View* v, const std::string& session) {
+  std::vector<std::string> frames, workers;
+  for (const auto& kv : v->frame_sessions) if (kv.second.parent == session) frames.push_back(kv.first);
+  for (const auto& kv : v->worker_parents) if (kv.second == session) workers.push_back(kv.first);
+  for (const auto& child : frames) frame_detached(v, child);
+  for (const auto& child : workers) worker_detached(v, child);
+}
+
+// The script contexts and binding calls of an iframe's session go the way of the page's
+static void frame_session_event(View* v, const std::string& session, const std::string& method,
+                                CefRefPtr<CefDictionaryValue> params) {
+  if (!params) return;
+  if (method == "Page.frameAttached" || method == "Page.frameStartedNavigating") {
+    runtime_event(v, method, params);
+    return;
+  }
+  if (method.rfind("Runtime.", 0) != 0) return;
+  View::FrameSession& s = v->frame_sessions[session];
+  CefRefPtr<CefDictionaryValue> p = params->Copy(false);
+  if (method == "Runtime.executionContextCreated") {
+    CefRefPtr<CefDictionaryValue> context = p->GetDictionary("context");
+    if (!context) return;
+    int id = context->GetInt("id"), number = v->next_session_context--;
+    session_context_gone(v, s, id);
+    s.contexts[id] = number;
+    v->session_contexts[number] = {session, id};
+    context->SetInt("id", number);
+  } else if (method == "Runtime.executionContextDestroyed") {
+    session_context_gone(v, s, p->GetInt("executionContextId"));
+    return;
+  } else if (method == "Runtime.executionContextsCleared") {
+    while (!s.contexts.empty()) session_context_gone(v, s, s.contexts.begin()->first);
+    return;
+  } else if (method == "Runtime.bindingCalled") {
+    auto c = s.contexts.find(p->GetInt("executionContextId"));
+    if (c == s.contexts.end()) return;
+    p->SetInt("executionContextId", c->second);
+  } else {
+    return;
+  }
+  runtime_event(v, method, p);
+}
 
 static void sw_list_flush(View* v) {
   for (uint32_t req : v->sw_list_requests) send_msg(make_msg(WV2_SW_LIST_RESULT, v->id, req));
@@ -3084,7 +3341,22 @@ static void profile_watch_start(View* v, uint32_t flags) {
   }
 }
 
-// Workers start paused: attach to dedicated workers only, in the page and in workers
+// Whether the application's Target.setAutoAttach asks for a type of target; without a filter
+// it asks for all but these two
+static bool app_wants_target(View* v, const std::string& session, const std::string& type) {
+  auto a = v->app_attach.find(session);
+  if (a == v->app_attach.end()) return false;
+  CefRefPtr<CefListValue> filter = a->second.filter;
+  if (!filter) return type != "browser" && type != "tab";
+  for (size_t i = 0; i < filter->GetSize(); i++) {
+    CefRefPtr<CefDictionaryValue> e = filter->GetDictionary(i);
+    if (e && (!e->HasKey("type") || e->GetString("type").ToString() == type)) return !e->GetBool("exclude");
+  }
+  return false;
+}
+
+// Workers and iframes with a process of their own start paused: attach to these only, in the
+// page, in such iframes and in workers
 static void workers_auto_attach(View* v, const std::string& session) {
   CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
   p->SetBool("autoAttach", true);
@@ -3099,10 +3371,24 @@ static void workers_auto_attach(View* v, const std::string& session) {
     filter->SetDictionary(n++, e);
   };
   if (v->workers_attached) include("worker");
+  if (!v->worker_sessions.count(session)) include("iframe");
   // a service worker of the page starts paused too, so chrome.webview is there before its script
   if (session.empty() && (v->profile_watch & 1)) include("service_worker");
+  // A session has one such setting: what the application asked for goes along
+  auto app = v->app_attach.find(session);
+  if (app != v->app_attach.end() && app->second.filter) {
+    for (size_t i = 0; i < app->second.filter->GetSize(); i++)
+      if (CefRefPtr<CefDictionaryValue> e = app->second.filter->GetDictionary(i)) filter->SetDictionary(n++, e->Copy(false));
+  }
+  bool all = app != v->app_attach.end() && !app->second.filter;
+  if (all) {
+    for (const char* type : {"browser", "tab"}) {
+      include(type);
+      filter->GetDictionary(n - 1)->SetBool("exclude", true);
+    }
+  }
   CefRefPtr<CefDictionaryValue> rest = CefDictionaryValue::Create();
-  rest->SetBool("exclude", true);
+  rest->SetBool("exclude", !all);
   filter->SetDictionary(n, rest);
   p->SetList("filter", filter);
   devtools_session_send(v, session, "Target.setAutoAttach", p);
@@ -3154,6 +3440,7 @@ static void worker_attached(View* v, const std::string& parent_session, CefRefPt
   uint32_t id = v->next_worker_id++;
   v->workers[id] = w;
   v->worker_sessions[session] = id;
+  v->worker_parents[session] = parent_session;
   CefRefPtr<CefDictionaryValue> b = CefDictionaryValue::Create();
   b->SetString("name", "__wv2_worker");
   devtools_session_send(v, session, "Runtime.addBinding", b);
@@ -3400,6 +3687,7 @@ static void failures_watch_start(View* v) {
 }
 
 static void worker_detached(View* v, const std::string& session) {
+  if (v->worker_parents.erase(session)) session_children_detached(v, session);
   auto s = v->worker_sessions.find(session);
   if (s == v->worker_sessions.end()) return;
   uint32_t id = s->second;
@@ -3411,6 +3699,55 @@ static void worker_detached(View* v, const std::string& session) {
 // DevTools messages that carry a session (workers, and sessions the application attached
 // for CallDevToolsProtocolMethodForSession), and replies to devtools_session_send: TRUE
 // when handled here, FALSE to let CEF pass it on as an event or a method result
+// FALSE for an event of the page's session, which CEF passes on
+static bool app_session_event(View* v, const std::string& session, const std::string& method,
+                              CefRefPtr<CefDictionaryValue> params) {
+  if (session.empty()) return false;
+  CefRefPtr<CefValue> value = CefValue::Create();
+  value->SetDictionary(params->Copy(false));
+  send_msg(make_msg(WV2_CDP_EVENT, v->id, 0, {method, CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString(), session}));
+  return true;
+}
+
+// The application's commands that would undo what this host set in a session it shares with it.
+// TRUE when done here.
+static bool app_shared_command(View* v, const std::string& session, const std::string& method,
+                               CefRefPtr<CefDictionaryValue> params) {
+  if (!session.empty() && !v->frame_sessions.count(session)) return false;
+  if (method == "Page.disable" || method == "Runtime.disable") return true;
+  if (method == "Runtime.removeBinding" && params->GetString("name").ToString() == "__wv2_binding") return true;
+  if (method == "Target.detachFromTarget") {
+    auto s = v->frame_sessions.find(params->GetString("sessionId").ToString());
+    if (s == v->frame_sessions.end()) return false;
+    s->second.app = false;
+    return true;
+  }
+  if (method != "Target.setAutoAttach") return false;
+  if (params->GetBool("autoAttach"))
+    v->app_attach[session] = {params->GetBool("waitForDebuggerOnStart"),
+                              params->GetType("filter") == VTYPE_LIST ? params->GetList("filter")->Copy() : nullptr};
+  else
+    v->app_attach.erase(session);
+  workers_auto_attach(v, session);
+  // those attached for us already
+  bool wanted = app_wants_target(v, session, "iframe");
+  for (auto& kv : v->frame_sessions) {
+    if (kv.second.parent != session || kv.second.app == wanted) continue;
+    kv.second.app = wanted;
+    CefRefPtr<CefDictionaryValue> gone = CefDictionaryValue::Create();
+    gone->SetString("sessionId", kv.first);
+    gone->SetString("targetId", kv.second.target);
+    CefRefPtr<CefValue> event = CefValue::Create();
+    event->SetDictionary(gone);
+    send_msg(make_msg(WV2_CDP_EVENT, v->id, 0,
+                      {wanted ? "Target.attachedToTarget" : "Target.detachedFromTarget",
+                       wanted ? kv.second.attached : CefWriteJSON(event, JSON_WRITER_DEFAULT).ToString(), session}));
+    // it may still wait for the application
+    if (!wanted) devtools_session_send(v, kv.first, "Runtime.runIfWaitingForDebugger", nullptr);
+  }
+  return true;
+}
+
 static bool workers_devtools_message(View* v, const std::string& text) {
   bool has_session = text.find("\"sessionId\"") != std::string::npos;
   // an event, not a message with such a text in it
@@ -3441,7 +3778,16 @@ static bool workers_devtools_message(View* v, const std::string& text) {
   if (d->HasKey("id")) {
     int id = d->GetInt("id");
     if (session.empty()) return v->own_root_ids.erase(id) != 0;
-    if (v->own_session_ids.erase(session + "#" + std::to_string(id))) return true;
+    const std::string key = session + "#" + std::to_string(id);
+    if (v->own_session_ids.erase(key)) {
+      auto cb = v->session_callbacks.find(key);
+      if (cb != v->session_callbacks.end()) {
+        auto done = cb->second;
+        v->session_callbacks.erase(cb);
+        done(!d->HasKey("error"), d->GetDictionary("result"));
+      }
+      return true;
+    }
     auto req = v->session_cdp_requests.find(id);
     if (req != v->session_cdp_requests.end()) {
       bool ok = !d->HasKey("error");
@@ -3451,14 +3797,19 @@ static bool workers_devtools_message(View* v, const std::string& text) {
       v->session_cdp_requests.erase(req);
       return true;
     }
-    return v->worker_sessions.count(session) != 0;
+    return v->worker_sessions.count(session) != 0 || v->frame_sessions.count(session) != 0;
   }
   std::string method = d->GetString("method").ToString();
   CefRefPtr<CefDictionaryValue> params = d->GetDictionary("params");
   bool worker_session = v->worker_sessions.count(session) != 0;
-  if (params && method == "Target.attachedToTarget" && (session.empty() || worker_session)) {
+  bool frame_session = v->frame_sessions.count(session) != 0;
+  if (params && method == "Target.attachedToTarget" && (session.empty() || worker_session || frame_session)) {
     CefRefPtr<CefDictionaryValue> info = params->GetDictionary("targetInfo");
     std::string type = info ? info->GetString("type").ToString() : "";
+    if (type == "iframe" && frame_attached(v, session, params, info->GetString("targetId").ToString())) {
+      if (!v->frame_sessions[params->GetString("sessionId").ToString()].app) return true;
+      return app_session_event(v, session, method, params);
+    }
     if (type == "worker" && v->workers_attached) {
       worker_attached(v, session, params);
       return true;
@@ -3467,17 +3818,35 @@ static bool workers_devtools_message(View* v, const std::string& text) {
       profile_worker_attached(v, params);
       return true;
     }
+    // the application's: it asked for them to run
+    auto app = v->app_attach.find(session);
+    if (app != v->app_attach.end() && !app->second.waits && params->GetBool("waitingForDebugger"))
+      devtools_session_send(v, params->GetString("sessionId").ToString(), "Runtime.runIfWaitingForDebugger", nullptr);
   }
   if (params && method == "Target.detachedFromTarget" &&
       v->worker_sessions.count(params->GetString("sessionId").ToString())) {
     worker_detached(v, params->GetString("sessionId").ToString());
     return true;
   }
+  if (params && method == "Target.detachedFromTarget" &&
+      v->frame_sessions.count(params->GetString("sessionId").ToString())) {
+    std::string gone = params->GetString("sessionId").ToString();
+    bool told = v->frame_sessions[gone].app;
+    frame_detached(v, gone);
+    return !told || app_session_event(v, session, method, params);
+  }
   if (worker_session) {
     if (params && method == "Runtime.bindingCalled" && params->GetString("name").ToString() == "__wv2_worker")
       send_msg(make_msg(WV2_WORKER_MESSAGE, v->id, 0,
                         {std::to_string(v->worker_sessions[session]), params->GetString("payload").ToString()}));
     return true;
+  }
+  if (frame_session) {
+    frame_session_event(v, session, method, params);
+    auto s = v->frame_sessions.find(session);
+    if (s == v->frame_sessions.end() || !s->second.app ||
+        (method == "Runtime.bindingCalled" && params && params->GetString("name").ToString() == "__wv2_binding"))
+      return true;
   }
   if (session.empty()) return false;
   // an application session's event
@@ -3680,10 +4049,7 @@ static std::string random_token();
 static void give_frame_names(View* v, uint32_t frame_id, int context_id) {
   auto it = v->frame_host_objects.find(frame_id);
   if (!frame_id || it == v->frame_host_objects.end() || it->second.empty()) return;
-  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
-  p->SetString("expression", frame_names_js(it->second));
-  p->SetInt("contextId", context_id);
-  devtools_call(v, "Runtime.evaluate", p, nullptr);
+  context_evaluate(v, context_id, frame_names_js(it->second));
 }
 
 // Sends each frame a token, which it returns from its own
@@ -3693,26 +4059,47 @@ static void send_frame_hellos(uint32_t view_id) {
   auto it = views.find(view_id);
   if (it == views.end() || !it->second || !it->second->browser) return;
   View* v = it->second;
-  std::vector<std::pair<uint32_t, CefRefPtr<CefFrame>>> frames;
-  frames.emplace_back(0, v->browser->GetMainFrame());
-  for (const auto& kv : v->frame_refs) frames.emplace_back(kv.first, kv.second);
-  if (v->hello_tokens.size() > 256) v->hello_tokens.clear();
+  v->hellos_posted = false;
+  if (v->hello_tokens.size() > 1024) v->hello_tokens.clear();
+  auto hello = [v](CefRefPtr<CefFrame> frame, uint32_t id, const std::string& key) {
+    if (!frame || !frame->IsValid()) return;
+    std::string token = random_token();
+    v->hello_tokens[token] = {id, key};
+    frame->ExecuteJavaScript("window.__wv2_hello && window.__wv2_hello('" + token + "')", "", 0);
+  };
+  hello(v->browser->GetMainFrame(), 0, "");
+  for (const auto& kv : v->frame_objects) hello(kv.second, 0, kv.first);
+  for (const auto& f : v->new_frames) hello(f.frame, 0, f.key);
+}
+
+// A new page in a known iframe: which of its CefFrames is it in?
+static void send_page_hello(uint32_t view_id, std::string ident) {
+  auto it = views.find(view_id);
+  if (it == views.end() || !it->second) return;
+  View* v = it->second;
+  auto known = v->devtools_frames.find(ident);
+  if (known == v->devtools_frames.end() || !known->second) return;
+  std::vector<std::pair<std::string, CefRefPtr<CefFrame>>> frames;
+  for (const auto& kv : v->frame_ids)
+    if (kv.second == known->second) frames.emplace_back(kv.first, v->frame_objects[kv.first]);
+  if (v->hello_tokens.size() > 1024) v->hello_tokens.clear();
   for (auto& f : frames) {
     if (!f.second || !f.second->IsValid()) continue;
     std::string token = random_token();
-    v->hello_tokens[token] = f.first;
+    v->hello_tokens[token] = {0, f.first};
     f.second->ExecuteJavaScript("window.__wv2_hello && window.__wv2_hello('" + token + "')", "", 0);
   }
+}
+
+static void post_frame_hellos(View* v) {
+  if (v->hellos_posted) return;
+  v->hellos_posted = true;
+  CefPostTask(TID_UI, base::BindOnce(&send_frame_hellos, v->id));
 }
 
 static void run_in_frame(View* v, uint32_t frame_id, const std::string& js) {
   CefRefPtr<CefFrame> frame = view_frame(v, frame_id);
   if (frame) frame->ExecuteJavaScript(js, "", 0);
-}
-
-static void run_in_frame_by_view(uint32_t view_id, uint32_t frame_id, std::string js) {
-  auto it = views.find(view_id);
-  if (it != views.end()) run_in_frame(it->second, frame_id, js);
 }
 
 // A synchronous host object call, from the frame the renderer named
@@ -3728,7 +4115,13 @@ static void sync_call_ui(int fd, int browser_id, std::string frame_ident, std::s
       if (fit == v->frame_ids.end()) break;
       frame_id = fit->second;
     }
-    CefRefPtr<CefFrame> frame = view_frame(v, frame_id);
+    // the caller's address: the iframe may show the next page already
+    CefRefPtr<CefFrame> frame = main;
+    if (frame_id) {
+      auto object = v->frame_objects.find(frame_ident);
+      if (object == v->frame_objects.end() || !object->second) break;
+      frame = object->second;
+    }
     sync_call_send(fd, v->id, frame_id, frame ? unmap_file_url(frame->GetURL().ToString()) : "", object, member, args);
     return;
   }
@@ -3755,10 +4148,7 @@ static void extension_run_in_frame(View* v, uint32_t frame_id, const std::string
     const View::ScriptContext& c = kv.second;
     if (c.is_default || !idents.count(c.frame_ident) || c.name.rfind("wv2-ext-", 0) != 0) continue;
     if (!ext_id.empty() && c.name != "wv2-ext-" + ext_id) continue;
-    CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
-    p->SetString("expression", js);
-    p->SetInt("contextId", kv.first);
-    devtools_call(v, "Runtime.evaluate", p, nullptr);
+    context_evaluate(v, kv.first, js);
   }
 }
 
@@ -3770,10 +4160,7 @@ static std::string extension_id_of_key(const std::string& key) {
 static void extension_set_context_frame_id_ui(uint32_t view_id, int context_id, uint32_t frame_id) {
   auto it = views.find(view_id);
   if (it == views.end() || !it->second || !it->second->browser) return;
-  CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
-  params->SetString("expression", "window.__wv2_frame_id = " + std::to_string(frame_id) + ";");
-  params->SetInt("contextId", context_id);
-  it->second->browser->GetHost()->ExecuteDevToolsMethod(0, "Runtime.evaluate", params);
+  context_evaluate(it->second, context_id, "window.__wv2_frame_id = " + std::to_string(frame_id) + ";");
 }
 
 static CefRefPtr<CefCookieManager> view_cookie_manager(View* v) {
@@ -4045,16 +4432,12 @@ static void register_hidden_extension_relay(View* v) {
 }
 
 static void register_extension_script(View* v, const std::string& ext_id, const std::string& wrapper) {
-  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
-  p->SetString("source", wrapper);
-  p->SetString("worldName", "wv2-ext-" + ext_id);
   // the extension's world gets a binding of its own, so its calls come from that world
   CefRefPtr<CefDictionaryValue> b = CefDictionaryValue::Create();
   b->SetString("name", "__wv2_binding");
   b->SetString("executionContextName", "wv2-ext-" + ext_id);
   devtools_call(v, "Runtime.addBinding", b, nullptr);
-  int id = 0;
-  devtools_call(v, "Page.addScriptToEvaluateOnNewDocument", p, &id);
+  int id = document_script_add(v, wrapper, "wv2-ext-" + ext_id);
   if (id) {
     v->extension_script_requests[id] = ext_id;
     if (v->hidden_extension_tab) v->hidden_pending_scripts++;
@@ -8957,9 +9340,7 @@ static void remove_extension_scripts(View* v, const std::string& ext_id) {
   auto it = v->extensions.find(ext_id);
   if (it == v->extensions.end()) return;
   for (const auto& identifier : it->second.script_ids) {
-    CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
-    p->SetString("identifier", identifier);
-    devtools_call(v, "Page.removeScriptToEvaluateOnNewDocument", p, nullptr);
+    document_script_remove(v, identifier);
   }
   it->second.script_ids.clear();
 }
@@ -8978,6 +9359,7 @@ static void apply_script_enabled(View* view) {
   CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
   p->SetBool("value", !view->script_enabled);
   devtools_call(view, "Emulation.setScriptExecutionDisabled", p, nullptr);
+  frame_sessions_send(view, "Emulation.setScriptExecutionDisabled", p);
 }
 
 static void register_bootstrap(View* view) {
@@ -12198,22 +12580,6 @@ class Client : public CefClient,
       if (it != v->frame_ids.end() && v->frame_names[it->second] != new_name) {
         uint32_t fid = it->second;
         v->frame_names[fid] = new_name;
-        // the frame that replaces this one on its next navigation has the new name: find it by that
-        auto lk = v->frame_logical_keys.find(fid);
-        if (lk != v->frame_logical_keys.end()) {
-          std::string renamed = lk->second.substr(0, lk->second.find('|')) + "|" + new_name;
-          auto rb = v->frame_replacement_by_id.find(fid);
-          if (rb != v->frame_replacement_by_id.end()) {
-            auto rp = v->frame_replacements.find(rb->second);
-            if (rp != v->frame_replacements.end()) {
-              auto entry = rp->second;
-              v->frame_replacements.erase(rp);
-              v->frame_replacements[renamed] = entry;
-            }
-            rb->second = renamed;
-          }
-          lk->second = renamed;
-        }
         send_msg(make_msg(WV2_FRAME_NAME_CHANGED, view_, 0, {std::to_string(it->second), new_name}));
       }
       return true;
@@ -12270,6 +12636,7 @@ class Client : public CefClient,
       return;
     }
     register_bootstrap(v);
+    workers_auto_attach(v, "");
   }
 
   bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, int, const CefString& url,
@@ -12486,77 +12853,239 @@ class Client : public CefClient,
     if (!id.empty() && id != "-4") return id;
     return std::to_string(reinterpret_cast<uintptr_t>(frame.get()));
   }
-  static std::string frame_replacement_key(View* v, CefRefPtr<CefFrame> frame) {
-    std::string parent = "main";
-    CefRefPtr<CefFrame> p = frame ? frame->GetParent() : nullptr;
-    if (p && !p->IsMain()) {
-      auto it = v->frame_ids.find(frame_key(p));
-      parent = it != v->frame_ids.end() ? std::to_string(it->second) : frame_key(p);
-    }
-    return parent + "|" + (frame ? frame->GetName().ToString() : "");
+  // CEF makes up a name for an iframe without one
+  static std::string frame_name(CefRefPtr<CefFrame> frame) {
+    std::string name = frame->GetName().ToString();
+    return name.rfind("<!--framePath", 0) == 0 ? "" : name;
   }
+  static constexpr uint32_t kUnknownParent = UINT32_MAX;
+  static uint32_t frame_parent(View* v, CefRefPtr<CefFrame> frame) {
+    CefRefPtr<CefFrame> p = frame ? frame->GetParent() : nullptr;
+    if (!p) return kUnknownParent;
+    if (p->IsMain()) return 0;
+    auto it = v->frame_ids.find(frame_key(p));
+    return it != v->frame_ids.end() ? it->second : kUnknownParent;
+  }
+  static uint32_t parent_of(View* v, uint32_t id) {
+    auto it = v->frame_parents.find(id);
+    return it != v->frame_parents.end() ? it->second : 0;
+  }
+  // identifiers are the process and a token of the frame
+  static bool parents_process(CefRefPtr<CefFrame> frame) {
+    CefRefPtr<CefFrame> p = frame->GetParent();
+    if (!p) return true;
+    std::string a = frame->GetIdentifier().ToString(), b = p->GetIdentifier().ToString();
+    return a.substr(0, a.find('-')) == b.substr(0, b.find('-'));
+  }
+  static bool navigating(View* v, uint32_t id) {
+    auto it = v->frame_navs.find(id);
+    return it != v->frame_navs.end() && it->second.pending;
+  }
+  static bool frame_may_be(View* v, const View::NewFrame& f, uint32_t id) {
+    uint32_t parent = frame_parent(v, f.frame);
+    return (parent == kUnknownParent || parent == parent_of(v, id)) && (navigating(v, id) || v->frame_orphans.count(id));
+  }
+  static std::deque<View::NewFrame>::iterator new_frame(View* v, const std::string& key) {
+    auto f = v->new_frames.begin();
+    while (f != v->new_frames.end() && f->key != key) ++f;
+    return f;
+  }
+
+  static std::string frame_ident(View* v, uint32_t id) {
+    for (const auto& kv : v->devtools_frames) if (kv.second == id) return kv.first;
+    return "";
+  }
+  // It was taken for another iframe's: back to those not known
+  std::deque<View::NewFrame>::iterator frame_unlink(View* v, const std::string& key) {
+    uint32_t id = v->frame_ids[key];
+    CefRefPtr<CefFrame> frame = v->frame_objects[key];
+    hlog("frame_unlinked view=%u id=%u key=%s", view_, id, key.c_str());
+    v->frame_ids.erase(key);
+    v->frame_objects.erase(key);
+    if (v->frame_identifiers[id] == key) {
+      v->frame_refs.erase(id);
+      v->frame_identifiers.erase(id);
+      v->frame_orphans.insert(id);
+      for (const auto& kv : v->frame_ids) {
+        if (kv.second != id) continue;
+        v->frame_orphans.erase(id);
+        frame_use(v, id, kv.first, v->frame_objects[kv.first]);
+        break;
+      }
+    }
+    v->new_frames.push_back({frame, key});
+    v->new_frames.back().fresh = false;
+    return std::prev(v->new_frames.end());
+  }
+
+  // the new CefFrame is the known iframe's
+  void frame_link(View* v, std::deque<View::NewFrame>::iterator f, uint32_t id, bool has_page = false) {
+    CefRefPtr<CefFrame> frame = f->frame;
+    std::string key = f->key;
+    auto events = std::move(f->events);
+    v->new_frames.erase(f);
+    v->frame_ids[key] = id;   // the old one stays until it is destroyed
+    v->frame_objects[key] = frame;
+    v->frame_orphans.erase(id);
+    // until its page is there the iframe is the old one: the navigation may come to nothing
+    if (has_page || !events.empty() || !v->frame_refs.count(id)) frame_use(v, id, key, frame);
+    // it takes the name its element has now: setting both together is how a page renames a frame
+    std::string name = frame_name(frame);
+    if (!name.empty() && name != v->frame_names[id]) {
+      v->frame_names[id] = name;
+      send_msg(make_msg(WV2_FRAME_NAME_CHANGED, view_, 0, {std::to_string(id), name}));
+    }
+    v->frame_load_failed.erase(id);
+    hlog("frame_replaced view=%u id=%u key=%s", view_, id, key.c_str());
+    // it says itself whose it is, once its page is there
+    std::string token = random_token();
+    v->hello_tokens[token] = {0, key};
+    frame->ExecuteJavaScript("window.__wv2_hello && window.__wv2_hello('" + token + "')", "", 0);
+    for (auto& event : events) event();
+    frames_settled(v);
+  }
+  void frame_use(View* v, uint32_t id, const std::string& key, CefRefPtr<CefFrame> frame) {
+    v->frame_refs[id] = frame;
+    v->frame_identifiers[id] = key;
+    mark_frame(v, id, frame);
+  }
+
+  // the new CefFrame is a new iframe's
+  void frame_register(View* v, std::deque<View::NewFrame>::iterator f, const std::string& ident,
+                      uint32_t known_parent = kUnknownParent) {
+    CefRefPtr<CefFrame> frame = f->frame;
+    std::string key = f->key;
+    auto events = std::move(f->events);
+    v->new_frames.erase(f);
+    uint32_t id = v->next_frame_id++, parent = frame_parent(v, frame);
+    if (parent == kUnknownParent) parent = known_parent == kUnknownParent ? 0 : known_parent;
+    v->frame_ids[key] = id;
+    v->frame_objects[key] = frame;
+    v->frame_parents[id] = parent;
+    if (!ident.empty()) v->devtools_frames[ident] = id;
+    std::string name = frame_name(frame);
+    v->frame_names[id] = name;
+    hlog("frame_created view=%u id=%u key=%s frame=%s name=%s", view_, id, key.c_str(), ident.c_str(), name.c_str());
+    frame_use(v, id, key, frame);
+    // a frame inside an iframe is reported on its parent frame (ICoreWebView2Frame7)
+    send_msg(make_msg(WV2_FRAME_CREATED, view_, 0,
+        {std::to_string(id), name, frame->GetURL().ToString(), std::to_string(parent)}));
+    for (auto& event : events) event();
+    frames_settled(v);
+  }
+
+  // iframes kept because a new CefFrame could have been theirs
+  void frames_settled(View* v) {
+    place_calls(v);
+    std::vector<uint32_t> gone;
+    for (uint32_t id : v->frame_orphans)
+      if (!frame_may_return(v, id)) gone.push_back(id);
+    for (uint32_t id : gone) frame_gone(v, id);
+  }
+  // A crashed iframe has no CefFrame until it navigates, and its session stays attached
+  static bool frame_may_return(View* v, uint32_t id) {
+    for (const auto& f : v->new_frames) {
+      uint32_t parent = frame_parent(v, f.frame);
+      if (parent == kUnknownParent || parent == parent_of(v, id)) return true;
+    }
+    for (const auto& kv : v->frame_sessions) {
+      auto it = v->devtools_frames.find(kv.second.target);
+      if (it != v->devtools_frames.end() && it->second == id) return true;
+    }
+    return false;
+  }
+  void frame_gone(View* v, uint32_t id) {
+    v->frame_orphans.erase(id);
+    v->frame_names.erase(id);
+    v->frame_refs.erase(id);
+    v->frame_identifiers.erase(id);
+    v->frame_parents.erase(id);
+    v->frame_load_failed.erase(id);
+    for (auto it = v->devtools_frames.begin(); it != v->devtools_frames.end();)
+      it = it->second == id && id ? v->devtools_frames.erase(it) : std::next(it);
+    frame_navs_end(v, id);
+    send_msg(make_msg(WV2_FRAME_DESTROYED, view_, 0, {std::to_string(id)}));
+  }
+
+  // Without a word from DevTools: the only iframe it can be, or else (last) a new one
+  void frame_settle(const std::string& key, bool last) {
+    View* v = view();
+    if (!v) return;
+    auto f = new_frame(v, key);
+    if (f == v->new_frames.end()) return;
+    f->fresh = false;
+    uint32_t candidate = 0, siblings = 0, only = 0, parent = frame_parent(v, f->frame);
+    int candidates = 0;
+    if (parent != kUnknownParent) {
+      for (const auto& kv : v->frame_names) {
+        if (parent_of(v, kv.first) != parent) continue;
+        siblings++;
+        only = kv.first;
+        if (frame_may_be(v, *f, kv.first)) { candidates++; candidate = kv.first; }
+      }
+      if (last && candidates > 1) {
+        // by where it went, if only one went there
+        std::string url = f->frame->GetURL().ToString();
+        int there = 0;
+        for (const auto& kv : v->frame_names)
+          if (frame_may_be(v, *f, kv.first) && v->frame_navs[kv.first].pending_url == url) { there++; candidate = kv.first; }
+        if (there == 1) candidates = 1;
+      }
+      bool certain = last && candidates == 1;   // (a new iframe is known by now)
+      if (!candidates && siblings == 1) { candidates = 1; candidate = only; }
+      if (certain || (candidates == 1 && !parents_process(f->frame))) { frame_link(v, f, candidate); return; }
+    }
+    if (last) frame_register(v, f, "");
+    else post_frame_hellos(v);
+  }
+
+  void frame_tree_event(const std::string& method, CefRefPtr<CefDictionaryValue> params) {
+    View* v = view();
+    if (!v || !params) return;
+    std::string ident = params->GetString("frameId").ToString();
+    auto known = v->devtools_frames.find(ident);
+    if (method == "Page.frameStartedNavigating") {
+      if (v->new_frames.empty()) return;
+      auto f = std::prev(v->new_frames.end());
+      if (!f->fresh || known == v->devtools_frames.end() || !known->second) return;
+      uint32_t parent = frame_parent(v, f->frame);
+      if (parent == kUnknownParent || parent == parent_of(v, known->second)) {
+        std::string key = f->key;
+        frame_link(v, f, known->second);
+        v->last_linked = key;
+      }
+    } else if (method == "Page.frameAttached" && known == v->devtools_frames.end()) {
+      auto p = v->devtools_frames.find(params->GetString("parentFrameId").ToString());
+      uint32_t parent = p != v->devtools_frames.end() ? p->second : 0;
+      // one process has one iframe on the way at a time, the last
+      for (auto f = v->new_frames.end(); f != v->new_frames.begin();) {
+        --f;
+        uint32_t have = frame_parent(v, f->frame);
+        if ((have != kUnknownParent && have != parent) || !parents_process(f->frame)) continue;
+        frame_register(v, f, ident, parent);
+        return;
+      }
+      // or it was just taken for a navigating iframe's
+      if (!v->last_linked.empty() && v->frame_ids.count(v->last_linked)) {
+        CefRefPtr<CefFrame> frame = v->frame_objects[v->last_linked];
+        std::string key = v->last_linked;
+        v->last_linked.clear();
+        if (parents_process(frame) && frame_parent(v, frame) == parent)
+          frame_register(v, frame_unlink(v, key), ident, parent);
+      }
+    }
+  }
+
   void OnFrameCreated(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame) override {
     View* v = view();
     if (!v || !frame || frame->IsMain()) return;
     std::string key = frame_key(frame);
-    if (key.empty()) return;
-    if (v->frame_ids.count(key)) return;
-    std::string rkey = frame_replacement_key(v, frame);
-    uint32_t reused = 0;
-    auto rit = v->frame_replacements.find(rkey);
-    if (rit != v->frame_replacements.end()) {
-      reused = rit->second.id;
-      v->frame_replacements.erase(rit);
-      v->frame_replacement_by_id.erase(reused);
-    } else {
-      // CEF may create the replacement frame object before calling OnBeforeBrowse on the old one.
-      for (const auto& entry : v->frame_logical_keys) {
-        if (entry.second == rkey && v->frame_refs.count(entry.first)) {
-          reused = entry.first;
-          break;
-        }
-      }
-    }
-    if (reused) {
-      v->frame_ids[key] = reused;   // keep any old alias key mapping to the same WebView2 frame
-      v->frame_refs[reused] = frame;
-      v->frame_identifiers[reused] = frame->GetIdentifier().ToString();
-      {
-        // the frame is replaced when it navigates to another site, and takes the name its
-        // element has then: setting both together is how a page renames a frame
-        std::string name = frame->GetName().ToString();
-        std::string& known = v->frame_names[reused];
-        if (!name.empty() && name != known) {
-          known = name;
-          send_msg(make_msg(WV2_FRAME_NAME_CHANGED, view_, 0, {std::to_string(reused), name}));
-        }
-      }
-      v->frame_logical_keys[reused] = rkey;
-      v->frame_load_failed.erase(reused);
-      hlog("frame_replaced view=%u id=%u key=%s ident=%s", view_, reused, key.c_str(),
-           v->frame_identifiers[reused].c_str());
-      mark_frame(v, reused, frame);
-      return;
-    }
-    uint32_t id = v->next_frame_id++;
-    v->frame_ids[key] = id;
-    v->frame_refs[id] = frame;
-    v->frame_identifiers[id] = frame->GetIdentifier().ToString();
-    std::string name = frame->GetName().ToString();
-    v->frame_names[id] = name;
-    v->frame_logical_keys[id] = rkey;
-    hlog("frame_created view=%u id=%u key=%s ident=%s name=%s", view_, id, key.c_str(),
-         v->frame_identifiers[id].c_str(), name.c_str());
-    mark_frame(v, id, frame);
-    // a frame inside an iframe is reported on its parent frame (ICoreWebView2Frame7)
-    uint32_t parent_id = 0;
-    CefRefPtr<CefFrame> parent = frame->GetParent();
-    if (parent && !parent->IsMain()) {
-      auto pit = v->frame_ids.find(frame_key(parent));
-      if (pit != v->frame_ids.end()) parent_id = pit->second;
-    }
-    send_msg(make_msg(WV2_FRAME_CREATED, view_, 0,
-        {std::to_string(id), name, frame->GetURL().ToString(), std::to_string(parent_id)}));
+    if (key.empty() || v->frame_ids.count(key) || new_frame(v, key) != v->new_frames.end()) return;
+    v->new_frames.push_back({frame, key});
+    CefRefPtr<Client> self(this);
+    CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<Client> c, std::string k) { c->frame_settle(k, false); }, self, key));
+    CefPostDelayedTask(TID_UI, base::BindOnce([](CefRefPtr<Client> c, std::string k) { c->frame_settle(k, true); },
+                                              self, key), 2000);
   }
   void OnFrameAttached(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, bool) override {
     View* v = view();
@@ -12567,7 +13096,7 @@ class Client : public CefClient,
     v->frame_refs[it->second] = frame;
     v->frame_identifiers[it->second] = frame->GetIdentifier().ToString();
     mark_frame(v, it->second, frame);
-    std::string name = frame->GetName().ToString();
+    std::string name = frame_name(frame);
     if (v->frame_names[it->second] != name) {
       v->frame_names[it->second] = name;
       send_msg(make_msg(WV2_FRAME_NAME_CHANGED, view_, 0, {std::to_string(it->second), name}));
@@ -12577,14 +13106,26 @@ class Client : public CefClient,
     View* v = view();
     if (!v || !frame || frame->IsMain()) return;
     std::string key = frame_key(frame);
+    auto unknown = new_frame(v, key);
+    if (unknown != v->new_frames.end()) {
+      v->new_frames.erase(unknown);
+      frames_settled(v);
+      return;
+    }
     auto it = v->frame_ids.find(key);
     if (it == v->frame_ids.end()) return;
     uint32_t id = it->second;
-    auto primary = v->frame_identifiers.find(id);
-    if (primary != v->frame_identifiers.end() && primary->second != key) {
-      // An old CEF frame identifier for a frame object that was already replaced by navigation.
-      v->frame_ids.erase(it);
+    v->frame_ids.erase(it);
+    v->frame_objects.erase(key);
+    if (v->frame_identifiers[id] != key) {   // the last page's
       hlog("frame_alias_removed view=%u id=%u key=%s", view_, id, key.c_str());
+      return;
+    }
+    // a navigation that came to nothing leaves the page that was there
+    for (const auto& kv : v->frame_ids) {
+      if (kv.second != id) continue;
+      hlog("frame_kept view=%u id=%u key=%s", view_, id, kv.first.c_str());
+      frame_use(v, id, kv.first, v->frame_objects[kv.first]);
       return;
     }
     if (v->failures_watched) {
@@ -12592,22 +13133,15 @@ class Client : public CefClient,
       v->gone_frames.push_front({v->frame_names[id], nav == v->frame_navs.end() ? "" : nav->second.current_url});
       if (v->gone_frames.size() > 64) v->gone_frames.pop_back();
     }
-    auto pending = v->frame_replacement_by_id.find(id);
-    if (pending != v->frame_replacement_by_id.end()) {
-      // The CEF frame object is being replaced by the navigation; keep the WebView2 frame identity.
-      v->frame_ids.erase(it);
+    if (frame_may_return(v, id)) {
       v->frame_refs.erase(id);
+      v->frame_identifiers.erase(id);
       v->frame_load_failed.erase(id);
-      hlog("frame_replace_detach view=%u id=%u", view_, id);
+      v->frame_orphans.insert(id);
+      hlog("frame_orphan view=%u id=%u", view_, id);
       return;
     }
-    v->frame_ids.erase(it);
-    v->frame_names.erase(id);
-    v->frame_refs.erase(id);
-    v->frame_identifiers.erase(id);
-    v->frame_logical_keys.erase(id);
-    frame_navs_end(v, id);
-    send_msg(make_msg(WV2_FRAME_DESTROYED, view_, 0, {std::to_string(id)}));
+    frame_gone(v, id);
   }
 
   // CefDownloadHandler
@@ -12720,9 +13254,16 @@ class Client : public CefClient,
     if (v && frame && !v->hidden_extension_tab) profile_note_origin(v, frame->GetURL().ToString());
     if (!frame->IsMain()) {
       if (v) {
+        auto unknown = new_frame(v, frame_key(frame));
+        if (unknown != v->new_frames.end()) {
+          CefRefPtr<Client> self(this);
+          unknown->events.push_back([self, frame] { self->OnLoadStart(nullptr, frame, TT_LINK); });
+          post_frame_hellos(v);
+          return;
+        }
         auto it = v->frame_ids.find(frame_key(frame));
         if (it != v->frame_ids.end()) {
-          mark_frame(v, it->second, frame);
+          frame_use(v, it->second, it->first, frame);
           v->frame_load_failed.erase(it->second);
           v->frame_dom_sent.erase(it->second);
           if (v->hidden_extension_tab || !v->created_sent) return;
@@ -12788,6 +13329,12 @@ class Client : public CefClient,
     View* v = view();
     if (!v || !v->created_sent) return;
     if (!frame->IsMain()) {
+      auto unknown = new_frame(v, frame_key(frame));
+      if (unknown != v->new_frames.end()) {
+        CefRefPtr<Client> self(this);
+        unknown->events.push_back([self, frame, status] { self->OnLoadEnd(nullptr, frame, status); });
+        return;
+      }
       auto it = v->frame_ids.find(frame_key(frame));
       if (it == v->frame_ids.end()) return;
       if (v->frame_load_failed.erase(it->second)) return;
@@ -12813,6 +13360,16 @@ class Client : public CefClient,
                    const CefString& failed_url) override {
     View* v = view();
     if (!v || !v->created_sent) return;
+    if (!frame->IsMain()) {
+      auto unknown = new_frame(v, frame_key(frame));
+      if (unknown != v->new_frames.end()) {
+        CefRefPtr<Client> self(this);
+        unknown->events.push_back([self, frame, error, url = failed_url.ToString()] {
+          self->OnLoadError(nullptr, frame, error, "", url);
+        });
+        return;
+      }
+    }
     if (error == ERR_ABORTED) {
       // a cancelled or stopped navigation: complete it if it is the one we are tracking
       std::string url = failed_url.ToString();
@@ -12935,23 +13492,17 @@ class Client : public CefClient,
     if (!frame->IsMain()) {
       uint32_t fid = 0;
       std::string old_key = frame_key(frame);
+      if (new_frame(v, old_key) != v->new_frames.end()) frame_settle(old_key, true);
       auto fit = v->frame_ids.find(old_key);
       if (fit != v->frame_ids.end()) fid = fit->second;
       if (!fid) return false;
       {
-        std::string current_name = frame->GetName().ToString();
+        std::string current_name = frame_name(frame);
         auto name_it = v->frame_names.find(fid);
         if (name_it == v->frame_names.end() || name_it->second != current_name) {
           v->frame_names[fid] = current_name;
           send_msg(make_msg(WV2_FRAME_NAME_CHANGED, view_, 0, {std::to_string(fid), current_name}));
         }
-      }
-      auto primary = v->frame_identifiers.find(fid);
-      bool is_alias = primary != v->frame_identifiers.end() && primary->second != old_key;
-      if (!is_alias) {
-        std::string rkey = frame_replacement_key(v, frame);
-        v->frame_replacements[rkey] = {old_key, fid};
-        v->frame_replacement_by_id[fid] = rkey;
       }
       Msg reply;
       // one series of ids with the main frame's navigations; a redirect keeps its id
@@ -13307,6 +13858,9 @@ class Client : public CefClient,
         auto ext = v->extensions.find(ext_id);
         if (ext != v->extensions.end() && !identifier.empty())
           ext->second.script_ids.push_back(identifier);
+        document_script_added(v, message_id, identifier);
+      } else {
+        document_script_added(v, message_id, "");
       }
       if (v->hidden_extension_tab && v->hidden_pending_scripts > 0) {
         v->hidden_pending_scripts--;
@@ -13328,6 +13882,7 @@ class Client : public CefClient,
         if (v->pending_setup) v->pending_setup--;
         send_created(v);
       } else {
+        document_script_added(v, message_id, identifier);
         send_msg(make_msg(WV2_REPLY, view_, req, {identifier}));
       }
       return;
@@ -13391,11 +13946,26 @@ class Client : public CefClient,
     std::string m = method.ToString();
     std::string params_text(static_cast<const char*>(params), size);
     send_msg(make_msg(WV2_CDP_EVENT, view_, 0, {m, params_text, ""}));
+    devtools_event(m, params_text);
+  }
+
+  // an event of the page's session, or of an iframe's with its script contexts renumbered
+  void devtools_event(const std::string& m, const std::string& params_text) {
+    std::lock_guard<std::recursive_mutex> state(state_lock);
+    if (m == "frames settled") {
+      if (View* v = view()) frames_settled(v);
+      return;
+    }
+    if (m == "Page.frameAttached" || m == "Page.frameStartedNavigating") {
+      CefRefPtr<CefValue> parsed = CefParseJSON(params_text, JSON_PARSER_RFC);
+      if (parsed && parsed->GetType() == VTYPE_DICTIONARY) frame_tree_event(m, parsed->GetDictionary());
+      return;
+    }
     if (m == "Page.domContentEventFired") {
       View* dv = view();
       send_msg(make_msg(WV2_DOM_CONTENT_LOADED, view_, 0, {std::to_string(dv ? dv->nav_current : 0)}));
     } else if (m == "Runtime.executionContextCreated") {
-      CefRefPtr<CefValue> parsed = CefParseJSON(std::string(static_cast<const char*>(params), size), JSON_PARSER_RFC);
+      CefRefPtr<CefValue> parsed = CefParseJSON(params_text, JSON_PARSER_RFC);
       if (parsed && parsed->GetType() == VTYPE_DICTIONARY) {
         CefRefPtr<CefDictionaryValue> pd = parsed->GetDictionary();
         CefRefPtr<CefDictionaryValue> context = pd ? pd->GetDictionary("context") : nullptr;
@@ -13410,13 +13980,17 @@ class Client : public CefClient,
             View::ScriptContext& sc = v->contexts[context_id];
             sc.frame_ident = frame_ident;
             sc.name = name;
+            sc.origin = context->GetString("origin").ToString();
             sc.is_default = aux->GetBool("isDefault");
           }
-          if (v && aux && aux->GetBool("isDefault") && !v->devtools_frames.count(frame_ident))
-            CefPostTask(TID_UI, base::BindOnce(&send_frame_hellos, view_));
+          if (v && aux && aux->GetBool("isDefault") && (!v->devtools_frames.count(frame_ident) || !v->new_frames.empty()))
+            post_frame_hellos(v);
           if (v && aux && aux->GetBool("isDefault")) {
             auto known = v->devtools_frames.find(frame_ident);
-            if (known != v->devtools_frames.end()) give_frame_names(v, known->second, context_id);
+            if (known != v->devtools_frames.end()) {
+              give_frame_names(v, known->second, context_id);
+              if (known->second) CefPostTask(TID_UI, base::BindOnce(&send_page_hello, view_, frame_ident));
+            }
           }
           if (v && !frame_ident.empty()) {
             for (const auto& kv : v->frame_identifiers)
@@ -13436,17 +14010,18 @@ class Client : public CefClient,
       if (v && parsed && parsed->GetType() == VTYPE_DICTIONARY)
         v->contexts.erase(parsed->GetDictionary()->GetInt("executionContextId"));
     } else if (m == "Runtime.executionContextsCleared") {
-      if (View* v = view()) v->contexts.clear();
+      // (those of iframes with a process of their own have numbers below 0)
+      if (View* v = view()) v->contexts.erase(v->contexts.lower_bound(0), v->contexts.end());
     } else if (m == "Runtime.bindingCalled") {
-      CefRefPtr<CefValue> parsed = CefParseJSON(std::string(static_cast<const char*>(params), size), JSON_PARSER_RFC);
+      CefRefPtr<CefValue> parsed = CefParseJSON(params_text, JSON_PARSER_RFC);
       if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) return;
       CefRefPtr<CefDictionaryValue> p = parsed->GetDictionary();
       if (p->GetString("name") != "__wv2_binding") return;
       binding_called(p->GetString("payload").ToString(), p->GetInt("executionContextId"));
     } else if (m == "Runtime.exceptionThrown") {
-      hlog("js_exception view=%u params=%.600s", view_, std::string(static_cast<const char*>(params), size).c_str());
+      hlog("js_exception view=%u params=%.600s", view_, params_text.c_str());
     } else if (m == "Runtime.consoleAPICalled") {
-      hlog("js_console view=%u params=%.400s", view_, std::string(static_cast<const char*>(params), size).c_str());
+      hlog("js_console view=%u params=%.400s", view_, params_text.c_str());
     }
   }
 
@@ -13495,15 +14070,31 @@ class Client : public CefClient,
   // script context that made it: the page can write anything in the payload itself.
   // An extension's content scripts run in a world of their own, "wv2-ext-<id>"; its pages
   // run in the main world of a frame at its own address.
-  bool binding_source(View* v, int context_id, uint32_t* frame_id, std::string* ext_id, bool* main_world) {
+  bool binding_source(View* v, int context_id, uint32_t* frame_id, std::string* ext_id, bool* main_world,
+                      std::string* source) {
     if (!v) return false;
     auto cit = v->contexts.find(context_id);
     if (cit == v->contexts.end()) return false;
     const View::ScriptContext& c = cit->second;
     auto fit = v->devtools_frames.find(c.frame_ident);
     if (fit == v->devtools_frames.end()) return false;
+    // a frame not known yet may be this iframe's, and the address known for it the last page's
+    for (const auto& f : v->new_frames)
+      if (fit->second && frame_may_be(v, f, fit->second)) return false;
     *frame_id = fit->second;
     CefRefPtr<CefFrame> frame = view_frame(v, fit->second);
+    // The page that calls, which may be the last one, still running: its address is what the
+    // application is told, and what an iframe's host objects are given by
+    if (fit->second && c.is_default) {
+      auto object = v->frame_objects.find(c.frame_key);
+      auto id = v->frame_ids.find(c.frame_key);
+      if (object == v->frame_objects.end() || id == v->frame_ids.end() || id->second != fit->second) return false;
+      frame = object->second;
+    }
+    *source = frame ? unmap_file_url(frame->GetURL().ToString()) : "";
+    if (c.origin.rfind("http", 0) == 0 && origin_of(*source) != origin_of(c.origin)) {
+      if (source->rfind("http", 0) == 0) *source = origin_of(c.origin);
+    }
     *main_world = c.is_default;
     ext_id->clear();
     if (c.name.rfind("wv2-ext-", 0) == 0 && !c.is_default) {
@@ -13518,7 +14109,15 @@ class Client : public CefClient,
     return true;
   }
 
-  void binding_called(const std::string& payload, int context_id) {
+  // calls that came before their frame was known
+  void place_calls(View* v) {
+    std::deque<std::pair<std::string, int>> calls;
+    calls.swap(v->unplaced_calls);
+    for (auto& call : calls)
+      if (v->contexts.count(call.second)) binding_called(call.first, call.second, true);
+  }
+
+  void binding_called(const std::string& payload, int context_id, bool again = false) {
     CefRefPtr<CefValue> parsed = CefParseJSON(payload, JSON_PARSER_RFC);
     if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) return;
     CefRefPtr<CefDictionaryValue> d = parsed->GetDictionary();
@@ -13530,25 +14129,53 @@ class Client : public CefClient,
       auto cit = v->contexts.find(context_id);
       if (hit == v->hello_tokens.end() || cit == v->contexts.end() || !cit->second.is_default) return;
       std::string ident = cit->second.frame_ident;
-      v->devtools_frames[ident] = hit->second;
-      give_frame_names(v, hit->second, context_id);
+      uint32_t id = hit->second.first;
+      std::string key = hit->second.second;
       v->hello_tokens.erase(hit);
-      // calls that came before their frame was known
-      std::deque<std::pair<std::string, int>> calls;
-      calls.swap(v->unplaced_calls);
-      for (auto& call : calls) {
-        auto cc = v->contexts.find(call.second);
-        if (cc != v->contexts.end() && cc->second.frame_ident == ident) binding_called(call.first, call.second);
-        else v->unplaced_calls.push_back(call);
+      if (!key.empty()) {
+        cit->second.frame_key = key;
+        if (v->last_linked == key) v->last_linked.clear();
+        auto f = new_frame(v, key);
+        auto known = v->devtools_frames.find(ident);
+        if (f == v->new_frames.end()) {
+          auto have = v->frame_ids.find(key);
+          if (have == v->frame_ids.end()) return;
+          if (known == v->devtools_frames.end()) {
+            if (frame_ident(v, have->second).empty()) {
+              v->devtools_frames[ident] = have->second;
+              give_frame_names(v, have->second, context_id);
+            } else {
+              f = frame_unlink(v, key);
+              frame_register(v, f, ident);
+            }
+          } else if (known->second && known->second != have->second) {
+            f = frame_unlink(v, key);
+            frame_link(v, f, known->second, true);
+          }
+          place_calls(v);
+          return;
+        }
+        if (known != v->devtools_frames.end() && known->second) frame_link(v, f, known->second, true);
+        else if (known == v->devtools_frames.end()) frame_register(v, f, ident);
+        return;
       }
+      if (!v->devtools_frames.count(ident)) {
+        v->devtools_frames[ident] = id;
+        give_frame_names(v, id, context_id);
+      }
+      place_calls(v);
       return;
     }
     uint32_t frame_id = 0;
-    std::string source_ext;
+    std::string source_ext, source;
     bool main_world = false;
-    if (!binding_source(v, context_id, &frame_id, &source_ext, &main_world)) {
+    bool waits = !again && std::any_of(v->unplaced_calls.begin(), v->unplaced_calls.end(),
+                                       [&](const auto& call) { return call.second == context_id; });
+    if (waits || !binding_source(v, context_id, &frame_id, &source_ext, &main_world, &source)) {
       if (v->contexts.count(context_id) && v->unplaced_calls.size() < 256) {
         v->unplaced_calls.emplace_back(payload, context_id);
+        // its token may have come before the frame's script that returns it
+        if (!again && !waits) post_frame_hellos(v);
       } else {
         hlog("binding_unknown_context view=%u context=%d t=%s", view_, context_id, t.c_str());
       }
@@ -13759,10 +14386,8 @@ class Client : public CefClient,
       return;
     }
     if (t == "msg") {
-      CefRefPtr<CefFrame> frame = view_frame(v, frame_id);
-      std::string url = frame ? unmap_file_url(frame->GetURL().ToString()) : "";  // file:///C:/..., as Source has it
       send_msg(make_msg(WV2_WEB_MESSAGE, view_, 0,
-          {url, d->HasKey("d") ? json_text_of(payload, "d", d->GetValue("d"))
+          {source, d->HasKey("d") ? json_text_of(payload, "d", d->GetValue("d"))
                                : std::string("undefined"),  // postMessage(undefined), as Edge reports it
            std::to_string(frame_id)}));
       return;
@@ -13771,22 +14396,27 @@ class Client : public CefClient,
     int id = d->GetInt("id");
     uint32_t view_id = view_;
     std::string args = CefWriteJSON(d->GetValue("a"), JSON_WRITER_DEFAULT).ToString();
-    CefRefPtr<CefFrame> call_frame = view_frame(v, frame_id);
-    std::string call_url = call_frame ? unmap_file_url(call_frame->GetURL().ToString()) : "";
     request_async(make_msg(WV2_HOST_OBJECT_CALL, view_, 0,
                            {d->GetString("o").ToString(), d->GetString("m").ToString(), args,
-                            std::to_string(frame_id), call_url}),
-                  [view_id, id, frame_id](const Msg& reply) {
+                            std::to_string(frame_id), source}),
+                  [view_id, id, context_id](const Msg& reply) {
                     std::string js = "window.__wv2 && window.__wv2.resolve(" + std::to_string(id) + "," +
                                      (reply.num(0) ? "true," + (reply.str(1).empty() ? std::string("null") : reply.str(1))
                                                    : "false," + json_quote(reply.str(1))) + ")";
-                    CefPostTask(TID_UI, base::BindOnce(&run_in_frame_by_view, view_id, frame_id, js));
+                    CefPostTask(TID_UI, base::BindOnce(&run_in_context, view_id, context_id, js));   // not in the next page
                   });
   }
 
   uint32_t view_;
   IMPLEMENT_REFCOUNTING(Client);
 };
+
+static void runtime_event(View* v, const std::string& method, CefRefPtr<CefDictionaryValue> params) {
+  if (!v->client) return;
+  CefRefPtr<CefValue> value = CefValue::Create();
+  value->SetDictionary(params);
+  v->client->devtools_event(method, CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString());
+}
 
 static uint32_t extension_create_hidden_tab_view(ExtensionRuntime* rt, uint32_t tab_id, int window_id,
                                                  bool active, const std::string& url) {
@@ -14181,6 +14811,8 @@ static void apply_user_agent(View* v, const std::string& ua) {
   meta->SetBool("wow64", false);
   p->SetDictionary("userAgentMetadata", meta);
   devtools_call(v, "Network.setUserAgentOverride", p, nullptr);
+  v->user_agent_params = p;
+  frame_sessions_send(v, "Network.setUserAgentOverride", p);
 }
 
 static std::string user_agent_suffix;
@@ -14448,6 +15080,8 @@ static void apply_color_scheme(View* v, int scheme) {
   features->SetDictionary(0, f);
   params->SetList("features", features);
   devtools_call(v, "Emulation.setEmulatedMedia", params, nullptr);
+  v->media_params = params;
+  frame_sessions_send(v, "Emulation.setEmulatedMedia", params);
 }
 
 static void apply_profile_state(View* v) {
@@ -14695,17 +15329,12 @@ static void handle_msg(Msg m) {
     }
     case WV2_ADD_DOCUMENT_SCRIPT: {
       hlog("add_document_script view=%u script=%.80s", m.view, m.str(0).c_str());
-      CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
-      p->SetString("source", m.str(0));
-      int id;
-      devtools_call(v, "Page.addScriptToEvaluateOnNewDocument", p, &id);
+      int id = document_script_add(v, m.str(0), "");
       v->document_script_requests[id] = m.req;
       break;
     }
     case WV2_REMOVE_DOCUMENT_SCRIPT: {
-      CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
-      p->SetString("identifier", m.str(0));
-      devtools_call(v, "Page.removeScriptToEvaluateOnNewDocument", p, nullptr);
+      document_script_remove(v, m.str(0));
       break;
     }
     case WV2_SET_HOST_OBJECTS: {
@@ -14752,6 +15381,9 @@ static void handle_msg(Msg m) {
         if (web_messages != v->web_messages) {
           v->web_messages = web_messages;
           register_bootstrap(v);  // takes effect in new documents
+          std::vector<std::string> sessions;
+          for (const auto& kv : v->frame_sessions) sessions.push_back(kv.first);
+          for (const auto& session : sessions) session_add_bootstrap(v, session);
         }
       }
       break;
@@ -14760,6 +15392,7 @@ static void handle_msg(Msg m) {
       if ((v->event_flags & 1024) && !v->workers_attached) {
         v->workers_attached = true;
         workers_auto_attach(v, "");
+        for (const auto& kv : v->frame_sessions) workers_auto_attach(v, kv.first);
       }
       if (v->event_flags & 8192) failures_watch_start(v);
       break;
@@ -15097,6 +15730,10 @@ static void handle_msg(Msg m) {
       if (!params.empty() && params != "null") {
         CefRefPtr<CefValue> parsed = CefParseJSON(params, JSON_PARSER_RFC);
         if (parsed && parsed->GetType() == VTYPE_DICTIONARY) dict = parsed->GetDictionary();
+      }
+      if (app_shared_command(v, m.str(2), method, dict)) {
+        send_msg(make_msg(WV2_CDP_RESULT, m.view, m.req, {"1", "{}"}));
+        break;
       }
       if (!m.str(2).empty() && v->browser) {   // CallDevToolsProtocolMethodForSession
         int id = (1 << 29) + (v->next_session_msg++ & ((1 << 29) - 1));

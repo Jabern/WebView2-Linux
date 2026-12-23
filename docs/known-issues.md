@@ -54,11 +54,13 @@ documentation. Fixes are welcome; each item says what an application would notic
   sign-ins, cookies, storage and cache. They stay on disk, and which one an application gets
   depends only on which are free when it starts. Where the folder's file system has no file
   locks, the second application still fails to create a WebView.
-- In iframes of another site than their page, which have a process of their own,
-  `AddScriptToExecuteOnDocumentCreated` scripts, `chrome.webview` and host objects are missing,
-  and the frame's `ExecuteScript` never completes.
-- An iframe of a new page with the same name and place as one of the page before keeps its frame
-  object; WebView2 destroys it and raises `FrameCreated` again.
+- An application that paints a window over a page more than three seconds after it was restored,
+  or without having been minimized, covers it until the page changes.
+- `Target.setAutoAttach` always works with `flatten`, together with the host's own. Workers that
+  the host follows for `DedicatedWorkerCreated` and the like are not reported to the application's
+  DevTools events. `Page.disable` and `Runtime.disable` succeed without an effect.
+- `RemoveScriptToExecuteOnDocumentCreated` also takes effect in the next page of an iframe of
+  another site that is there already; WebView2 goes on running the script in it.
 - The question before a link opens another application is a plain message box in English, without
   "always allow". It names the site of the page, also when an iframe in the page is behind the
   link, and `InitiatingOrigin` is the origin of the frame that goes to the link, not of another

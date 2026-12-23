@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <wchar.h>
 #include <set>
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <map>
@@ -1609,6 +1610,12 @@ static DWORD WINAPI frame_connection_thread(void* param)
     } else if (is("/redirect")) frame_server_answer(c, "302 Found", "Location: /target\r\n", "");
     else if (is("/external")) frame_server_answer(c, "302 Found", "Location: wv2probe:redirected\r\n", "");
     else if (is("/nothing")) frame_server_answer(c, "204 No Content", "", "");
+    else if (is("/away")) frame_server_answer(c, "302 Found",
+        "Location: http://localhost:" + std::to_string(server->port) + "/ok?away\r\n", "");
+    else if (is("/home")) frame_server_answer(c, "302 Found",
+        "Location: http://127.0.0.1:" + std::to_string(server->port) + "/ok?home\r\n", "");
+    else if (is("/nest")) frame_server_answer(c, "200 OK", html,
+        "<p>nest<iframe src='http://127.0.0.1:" + std::to_string(server->port) + "/ok?inner'></iframe>");
     else if (is("/image")) frame_server_answer(c, "200 OK", html, "<img src='/slow.png'>");
     else if (is("/worker.js")) frame_server_answer(c, "200 OK", "Content-Type: text/javascript\r\n",
         "oninstall = () => skipWaiting(); onactivate = (e) => e.waitUntil(clients.claim());"
@@ -1773,6 +1780,325 @@ static void test_cancel_worker_page(View& v)
     exec_async(v, L"navigator.serviceWorker.getRegistrations().then((l) => Promise.all(l.map((x) => x.unregister())))"
                   L".then(() => window.__r = 1);");
     closesocket(server.listener);
+}
+
+// An iframe of another site has a process of its own. Scripts, messages and host objects reach
+// it as they reach any other.
+static void test_cross_site_frames(View& v)
+{
+    static FrameServer server;
+    if (!frame_server_start(server)) { check(false, L"cross-site iframe: server"); return; }
+    const std::string port = std::to_string(server.port);
+    const std::wstring base = L"http://127.0.0.1:" + std::wstring(port.begin(), port.end());
+    static std::vector<ICoreWebView2Frame*> frames;
+    static std::wstring log;
+    EventRegistrationToken created_token, message_token;
+    ICoreWebView2_4* v4 = nullptr;
+    if (FAILED(v.webview->QueryInterface(IID_ICoreWebView2_4, (void**)&v4))) { check(false, L"cross-site iframe: ICoreWebView2_4"); return; }
+    v4->add_FrameCreated(Handler<ICoreWebView2FrameCreatedEventHandler>([](ICoreWebView2*, ICoreWebView2FrameCreatedEventArgs* a) {
+        ICoreWebView2Frame* f = nullptr;
+        ICoreWebView2Frame2* f2 = nullptr;
+        EventRegistrationToken t;
+        a->get_Frame(&f);
+        frames.push_back(f);
+        if (SUCCEEDED(f->QueryInterface(IID_ICoreWebView2Frame2, (void**)&f2))) {
+            f2->add_WebMessageReceived(Handler<ICoreWebView2FrameWebMessageReceivedEventHandler>(
+                [](ICoreWebView2Frame* f, ICoreWebView2WebMessageReceivedEventArgs* e) {
+                    LPWSTR j = nullptr, source = nullptr;
+                    e->get_WebMessageAsJson(&j);
+                    e->get_Source(&source);
+                    log += L"[" + std::wstring(j ? j : L"") + L" " + (source ? source : L"") + L" #" +
+                           std::to_wstring(std::find(frames.begin(), frames.end(), f) - frames.begin()) + L"]";
+                    CoTaskMemFree(j);
+                    CoTaskMemFree(source);
+                    return S_OK;
+                }), &t);
+            f2->Release();
+        }
+        return S_OK;
+    }), &created_token);
+    v.webview->add_WebMessageReceived(Handler<ICoreWebView2WebMessageReceivedEventHandler>(
+        [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* e) {
+            LPWSTR j = nullptr;
+            e->get_WebMessageAsJson(&j);
+            log += L"[page " + std::wstring(j ? j : L"") + L"]";
+            CoTaskMemFree(j);
+            return S_OK;
+        }), &message_token);
+    std::wstring script_id;
+    bool added = false;
+    v.webview->AddScriptToExecuteOnDocumentCreated(
+        L"window.injected = (window.injected || 0) + 1; window.early = !document.querySelector('p');"
+        L" if (window !== top) chrome.webview.postMessage('document script');",
+        Handler<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>([&](HRESULT, LPCWSTR id) {
+            script_id = id ? id : L"";
+            added = true;
+            return S_OK;
+        }));
+    wait_until([&]{ return added; }, 3000);
+    auto run = [&](ICoreWebView2Frame* f, LPCWSTR js) -> std::wstring {
+        auto result = std::make_shared<std::wstring>(L"no answer");
+        ICoreWebView2Frame2* f2 = nullptr;
+        if (FAILED(f->QueryInterface(IID_ICoreWebView2Frame2, (void**)&f2))) return L"no frame2";
+        f2->ExecuteScript(js, Handler<ICoreWebView2ExecuteScriptCompletedHandler>([result](HRESULT hr, LPCWSTR r) {
+            *result = FAILED(hr) ? L"failed" : r ? r : L"null";
+            return S_OK;
+        }));
+        f2->Release();
+        wait_until([&]{ return *result != L"no answer"; }, 4000);
+        return *result;
+    };
+    auto post = [&](ICoreWebView2Frame* f, LPCWSTR text) {
+        ICoreWebView2Frame2* f2 = nullptr;
+        if (SUCCEEDED(f->QueryInterface(IID_ICoreWebView2Frame2, (void**)&f2))) { f2->PostWebMessageAsString(text); f2->Release(); }
+    };
+    auto clear = [&]{ for (auto f : frames) f->Release(); frames.clear(); log.clear(); };
+    const std::string other = "http://localhost:" + port, same = "http://127.0.0.1:" + port;
+    const std::wstring wother(other.begin(), other.end());
+    server.page = "<title>start</title><iframe name=a src='" + other + "/ok'></iframe><iframe name=b src='" + other + "/ok?b'></iframe>";
+    navigate(v, base + L"/page");
+    wait_until([&]{ return frames.size() == 2 && log.find(L'[') != log.rfind(L'['); }, 5000);
+    check(frames.size() == 2, L"cross-site iframe: FrameCreated", std::to_wstring(frames.size()));
+    check(log.find(L"[\"document script\" " + wother + L"/ok #0]") != std::wstring::npos &&
+          log.find(L"[\"document script\" " + wother + L"/ok?b #1]") != std::wstring::npos && log.find(L"[page") == std::wstring::npos,
+          L"cross-site iframe: a message of each, from its frame object", log);
+    if (frames.size() == 2) {
+        ICoreWebView2Frame *a = frames[0], *b = frames[1];
+        std::wstring r = run(a, L"[location.search, window.injected, window.early]") + run(b, L"[location.search, window.injected, window.early]");
+        check(r == L"[\"\",1,true][\"?b\",1,true]", L"cross-site iframe: document script and ExecuteScript, each in its own", r);
+        r = run(a, L"navigator.userAgent.includes('Edg/') && navigator.userAgent") ;
+        check(r == exec(v, L"navigator.userAgent"), L"cross-site iframe: the page's user agent", r);
+        run(a, L"chrome.webview.addEventListener('message', (e) => chrome.webview.postMessage('a got ' + e.data)); 1");
+        run(b, L"chrome.webview.addEventListener('message', (e) => chrome.webview.postMessage('b got ' + e.data)); 1");
+        log.clear();
+        post(b, L"hello");
+        pump_ms(600);
+        check(log == L"[\"b got hello\" " + wother + L"/ok?b #1]", L"cross-site iframe: PostWebMessage reaches one", log);
+        VARIANT value;
+        VariantInit(&value);
+        value.vt = VT_DISPATCH;
+        value.pdispVal = nullptr;
+        CLSID clsid;
+        if (SUCCEEDED(CLSIDFromProgID(L"Scripting.Dictionary", &clsid)))
+            CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_IDispatch, (void**)&value.pdispVal);
+        const std::wstring allowed = wother;
+        LPCWSTR origins[] = {allowed.c_str()};
+        HRESULT hr = a->AddHostObjectToScriptWithOrigins(L"thing", &value, 1, origins);
+        VariantClear(&value);
+        log.clear();
+        run(a, L"chrome.webview.hostObjects.thing.Count.then((x) => chrome.webview.postMessage(x), (x) => chrome.webview.postMessage('no: ' + x)); 1");
+        pump_ms(600);
+        check(SUCCEEDED(hr) && log == L"[0 " + wother + L"/ok #0]", L"cross-site iframe: host object", log);
+        log.clear();
+        // to the page's own site and back: other processes, the same iframe
+        const std::wstring wsame(same.begin(), same.end());
+        exec(v, L"document.querySelector('iframe').src = '" + wsame + L"/ok?same'");
+        pump_ms(1000);
+        r = run(a, L"[location.search, window.injected, typeof chrome.webview]");
+        exec(v, L"document.querySelector('iframe').src = '" + wother + L"/ok?back'");
+        pump_ms(1000);
+        r += run(a, L"[location.search, window.injected, typeof chrome.webview]");
+        check(r == L"[\"?same\",1,\"object\"][\"?back\",1,\"object\"]", L"cross-site iframe: to the page's site and back", r);
+    }
+    // Iframes of the same name, or without one, are told apart, also when one takes another's
+    // name before it goes to another site
+    for (int kind = 0; kind < 3; kind++) {
+        const char* names[] = {"name=x", "", "name=x"};
+        clear();
+        server.page = "<title>start</title><iframe " + std::string(names[kind]) + " src='" + other + "/ok?1'></iframe><iframe " +
+                      std::string(kind == 2 ? "name=y" : names[kind]) + " src='" + other + "/ok?2'></iframe>";
+        navigate(v, base + L"/page?" + std::to_wstring(kind));
+        wait_until([&]{ return frames.size() == 2 && log.find(L"/ok?1 #0]") != std::wstring::npos && log.find(L"/ok?2 #1]") != std::wstring::npos; }, 5000);
+        pump_ms(300);
+        const std::wstring what = kind == 0 ? L"same name" : kind == 1 ? L"no name" : L"taken name";
+        if (frames.size() != 2) { check(false, (L"cross-site iframe: two frames, " + what).c_str(), std::to_wstring(frames.size())); continue; }
+        std::wstring r = run(frames[0], L"location.search") + run(frames[1], L"location.search");
+        check(r == L"\"?1\"\"?2\"", (L"cross-site iframe: told apart, " + what).c_str(), r);
+        if (kind == 2) run(frames[1], L"window.name = 'x'; 1");
+        exec(v, L"document.querySelectorAll('iframe')[1].contentWindow.location = '" + std::wstring(same.begin(), same.end()) + L"/ok?3'");
+        pump_ms(1000);
+        r = run(frames[0], L"location.search") + run(frames[1], L"location.search");
+        check(r == L"\"?1\"\"?3\"", (L"cross-site iframe: told apart after one went to another site, " + what).c_str(), r);
+        exec(v, L"document.querySelectorAll('iframe')[1].contentWindow.location = '" + wother + L"/ok?4'");
+        pump_ms(1000);
+        r = run(frames[0], L"location.search") + run(frames[1], L"location.search");
+        check(r == L"\"?1\"\"?4\"", (L"cross-site iframe: and back, " + what).c_str(), r);
+    }
+    // two iframes that a redirect sends to another site, at the same time
+    clear();
+    server.page = "<title>start</title><iframe src='/ok?1'></iframe><iframe src='" + other + "/ok?2'></iframe>";
+    navigate(v, base + L"/page?redirect");
+    wait_until([&]{ return frames.size() == 2 && log.find(L"/ok?1 #0]") != std::wstring::npos && log.find(L"/ok?2 #1]") != std::wstring::npos; }, 5000);
+    if (frames.size() == 2) {
+        log.clear();
+        exec(v, L"{ const f = document.querySelectorAll('iframe'); f[0].src = '/away'; f[1].src = '" + wother + L"/home'; } 1");
+        pump_ms(1500);
+        std::wstring r = run(frames[0], L"[location.search, window.injected]") + run(frames[1], L"[location.search, window.injected]");
+        check(r == L"[\"?away\",1][\"?home\",1]" && frames.size() == 2, L"cross-site iframe: redirected to another site", r);
+        check(log.find(wother + L"/ok?away #0]") != std::wstring::npos && log.find(L"/ok?home #1]") != std::wstring::npos,
+              L"cross-site iframe: messages after a redirect", log);
+        // a navigation to another site that has no page leaves the one there
+        exec(v, L"document.querySelectorAll('iframe')[1].contentWindow.location = '" + wother + L"/nothing'; 1");
+        pump_ms(800);
+        r = run(frames[1], L"location.search");
+        check(r == L"\"?home\"" && frames.size() == 2, L"cross-site iframe: 204 of another site keeps the page", r);
+    } else check(false, L"cross-site iframe: two frames before a redirect");
+    // an iframe in one of another site has them too
+    clear();
+    {
+        std::wstring id;
+        bool done = false;
+        v.webview->AddScriptToExecuteOnDocumentCreated(
+            L"if (location.search === '?inner') parent.postMessage([window.injected, typeof chrome.webview], '*');"
+            L" else window.addEventListener('message', (e) => { window.inner = e.data; });",
+            Handler<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>([&](HRESULT, LPCWSTR i) {
+                id = i ? i : L"";
+                done = true;
+                return S_OK;
+            }));
+        wait_until([&]{ return done; }, 3000);
+        server.page = "<title>start</title><iframe src='" + other + "/nest'></iframe>";
+        navigate(v, base + L"/page?nest");
+        wait_until([&]{ return !frames.empty(); }, 3000);
+        pump_ms(1000);
+        std::wstring r = frames.empty() ? L"no frame" : run(frames[0], L"window.inner");
+        check(r == L"[1,\"object\"]", L"cross-site iframe: an iframe in it", r);
+        v.webview->RemoveScriptToExecuteOnDocumentCreated(id.c_str());
+        // removed while the iframe is there: not in its next page, in the same process
+        v.webview->RemoveScriptToExecuteOnDocumentCreated(script_id.c_str());
+        if (!frames.empty()) {
+            run(frames[0], L"location = '/ok?next'; 1");
+            pump_ms(800);
+            r = run(frames[0], L"[location.search, typeof window.injected, typeof chrome.webview]");
+            // (Edge goes on running it in such an iframe)
+            check(r == L"[\"?next\",\"undefined\",\"object\"]" || r == L"[\"?next\",\"number\",\"object\"]", L"cross-site iframe: a script removed while it is there", r);
+        }
+    }
+    // the application's own Target.setAutoAttach, next to all this
+    {
+        static int attached, detached;
+        attached = detached = 0;
+        ICoreWebView2DevToolsProtocolEventReceiver *on = nullptr, *off = nullptr;
+        EventRegistrationToken on_token, off_token;
+        v.webview->GetDevToolsProtocolEventReceiver(L"Target.attachedToTarget", &on);
+        v.webview->GetDevToolsProtocolEventReceiver(L"Target.detachedFromTarget", &off);
+        on->add_DevToolsProtocolEventReceived(Handler<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2DevToolsProtocolEventReceivedEventArgs*) { attached++; return S_OK; }), &on_token);
+        off->add_DevToolsProtocolEventReceived(Handler<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2DevToolsProtocolEventReceivedEventArgs*) { detached++; return S_OK; }), &off_token);
+        auto call = [&](LPCWSTR params) {
+            bool done = false;
+            v.webview->CallDevToolsProtocolMethod(L"Target.setAutoAttach", params,
+                Handler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>([&](HRESULT, LPCWSTR) { done = true; return S_OK; }));
+            wait_until([&]{ return done; }, 3000);
+        };
+        pump_ms(300);
+        const int before = attached;
+        call(L"{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}");
+        pump_ms(500);
+        check(before == 0 && attached == 1, L"cross-site iframe: the application's auto-attach reports the one there",
+              std::to_wstring(before) + L" " + std::to_wstring(attached));
+        for (int on_now = 1; on_now >= 0; on_now--) {
+            if (!on_now) call(L"{\"autoAttach\":false,\"waitForDebuggerOnStart\":false,\"flatten\":true}");
+            clear();
+            attached = 0;
+            server.page = "<title>start</title><iframe src='" + other + "/ok?auto'></iframe>";
+            navigate(v, base + L"/page?auto" + std::to_wstring(on_now));
+            wait_until([&]{ return !frames.empty(); }, 3000);
+            pump_ms(800);
+            std::wstring r = frames.empty() ? L"no frame" : run(frames[0], L"[location.search, typeof chrome.webview]");
+            check(r == L"[\"?auto\",\"object\"]" && attached == on_now,
+                  on_now ? L"cross-site iframe: with the application's auto-attach" : L"cross-site iframe: after it is turned off",
+                  r + L" " + std::to_wstring(attached));
+            if (on_now) check(detached == 1, L"cross-site iframe: the application's auto-attach reports one that went",
+                              std::to_wstring(detached));
+        }
+        on->remove_DevToolsProtocolEventReceived(on_token);
+        off->remove_DevToolsProtocolEventReceived(off_token);
+        on->Release();
+        off->Release();
+    }
+    // an iframe that keeps navigating, to addresses without a page, while others are added
+    clear();
+    {
+        server.page = "<title>start</title><iframe src='" + other + "/ok?busy'></iframe>";
+        navigate(v, base + L"/page?busy");
+        wait_until([&]{ return !frames.empty(); }, 3000);
+        pump_ms(500);
+        if (!frames.empty()) run(frames[0], L"setInterval(() => { location = '/nothing?' + Math.random(); chrome.webview.postMessage('busy'); }, 1); 1");
+        exec(v, L"let n = 0; const t = setInterval(() => { if (++n > 40) return clearInterval(t);"
+                L" const f = document.createElement('iframe'); f.src = '/ok?new' + n; document.body.append(f); }, 15); 1");
+        wait_until([&]{ return frames.size() == 41; }, 8000);
+        pump_ms(1500);
+        check(frames.size() == 41, L"cross-site iframe: iframes added next to a busy one", std::to_wstring(frames.size()));
+        size_t wrong = 0, messages = 0;
+        for (size_t at = 0; (at = log.find(L"[\"busy\" ", at)) != std::wstring::npos; at++, messages++)
+            if (log.compare(at + 8, wother.size() + 12, wother + L"/ok?busy #0]") != 0) wrong++;
+        check(messages > 0 && wrong == 0, L"cross-site iframe: a busy one's messages are its own",
+              std::to_wstring(wrong) + L" of " + std::to_wstring(messages));
+        wrong = 0;
+        for (size_t i = 1; i < frames.size(); i++)
+            if (run(frames[i], L"location.search") != L"\"?new" + std::to_wstring(i) + L"\"") wrong++;
+        check(wrong == 0 && !frames.empty() && run(frames[0], L"location.search") == L"\"?busy\"",
+              L"cross-site iframe: each frame object keeps its iframe next to a busy one", std::to_wstring(wrong));
+    }
+    // a page that goes to a trusted site, and calls until it is gone, is not taken for that site
+    {
+        const std::wstring trusted = std::wstring(same.begin(), same.end());
+        int stole = 0, posed = 0, posted = 0, answered = 0;
+        for (int round = 0; round < 8; round++) {
+            clear();
+            server.page = "<title>start</title><iframe src='" + other + "/ok?evil'></iframe>";
+            navigate(v, base + L"/page?evil" + std::to_wstring(round));
+            wait_until([&]{ return !frames.empty(); }, 3000);
+            pump_ms(300);
+            if (frames.empty()) continue;
+            VARIANT value;
+            VariantInit(&value);
+            value.vt = VT_DISPATCH;
+            value.pdispVal = nullptr;
+            CLSID clsid;
+            if (SUCCEEDED(CLSIDFromProgID(L"Scripting.Dictionary", &clsid)))
+                CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_IDispatch, (void**)&value.pdispVal);
+            LPCWSTR origins[] = {trusted.c_str()};
+            frames[0]->AddHostObjectToScriptWithOrigins(L"secret", &value, 1, origins);
+            VariantClear(&value);
+            run(frames[0], (L"const post = (x) => chrome.webview.postMessage(x);"
+                L"const ask = () => { post('evil'); try { const n = chrome.webview.hostObjects.sync.secret.Count;"
+                L" if (typeof n === 'number') post('stole'); } catch (e) {}"
+                L" chrome.webview.hostObjects.secret.Count.then((n) => { if (typeof n === 'number') post('stole'); }, () => {}); };"
+                L"addEventListener('pagehide', () => { for (let i = 0; i < 20; i++) ask(); });"
+                L"setInterval(ask, 1); location = '" + trusted + L"/ok?trusted" + std::to_wstring(round) + L"'; 1").c_str());
+            pump_ms(900);
+            for (size_t at = 0; (at = log.find(L"[\"evil\" ", at)) != std::wstring::npos; at++) {
+                posted++;
+                if (log.compare(at + 8, trusted.size(), trusted) == 0) posed++;
+            }
+            if (log.find(L"[\"stole\"") != std::wstring::npos) stole++;
+            log.clear();
+            run(frames[0], L"chrome.webview.hostObjects.secret.Count.then((n) => chrome.webview.postMessage('trusted ' + n), () => {}); 1");
+            pump_ms(300);
+            if (log.find(L"[\"trusted 0\" " + trusted) != std::wstring::npos) answered++;
+        }
+        check(posted > 0 && posed == 0, L"cross-site iframe: a page on its way to a trusted site keeps its own address",
+              std::to_wstring(posed) + L" of " + std::to_wstring(posted));
+        check(stole == 0, L"cross-site iframe: and does not get that site's host object", std::to_wstring(stole));
+        check(answered == 8, L"cross-site iframe: which that site gets", std::to_wstring(answered));
+    }
+    // a document script removed before
+    clear();
+    server.page = "<title>start</title><iframe src='" + other + "/nest'></iframe>";
+    navigate(v, base + L"/page?2");
+    wait_until([&]{ return !frames.empty(); }, 3000);
+    pump_ms(800);
+    if (!frames.empty()) {
+        std::wstring r = run(frames[0], L"[typeof window.injected, typeof chrome.webview, location.pathname]");
+        check(r == L"[\"undefined\",\"object\",\"/nest\"]", L"cross-site iframe: a removed document script stays out", r);
+    }
+    clear();
+    v4->remove_FrameCreated(created_token);
+    v4->Release();
+    v.webview->remove_WebMessageReceived(message_token);
 }
 
 // ProcessFailed for the processes of pages, iframes and the GPU: the view stays and loads again
@@ -2771,6 +3097,7 @@ int wmain(int argc, wchar_t** argv)
         {L"process_failed", test_process_failed},
         {L"external_links", test_external_links},
         {L"settings_defaults", test_settings_defaults},
+        {L"cross_site_frames", test_cross_site_frames},
         {L"close_while_waited_on", test_close_while_waited_on},
         {L"release_without_close", test_release_without_close},
         {L"release_on_other_thread", test_release_on_other_thread},
