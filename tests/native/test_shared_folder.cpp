@@ -185,15 +185,18 @@ struct App {
         si.cb = sizeof(si);
         CreateProcessW(nullptr, &command[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &process);
     }
+    // Waits for the application's report. Right after the file appears it may not open yet: its
+    // writer is still renaming it.
     bool report() {
-        std::wstring path = folder + L"\\" + name + L".txt";
-        if (!wait_for(90000, [&] { return exists(path); })) return false;
+        return wait_for(90000, [&] { return read_report(); });
+    }
+    bool read_report() {
         std::wstring text;
-        if (FILE* f = _wfopen(path.c_str(), L"rb")) {
-            wchar_t c;
-            while (fread(&c, sizeof(c), 1, f) == 1) text += c;
-            fclose(f);
-        }
+        FILE* f = _wfopen((folder + L"\\" + name + L".txt").c_str(), L"rb");
+        if (!f) return false;
+        wchar_t c;
+        while (fread(&c, sizeof(c), 1, f) == 1) text += c;
+        fclose(f);
         std::wstring* fields[] = {&hr, &profile, &before, &after};
         size_t at = 0;
         for (std::wstring* field : fields) {
