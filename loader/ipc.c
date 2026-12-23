@@ -199,7 +199,6 @@ void host_reply_default( struct host *host, const struct msg *msg )
     case WV2_BASIC_AUTH_REQUEST:
     case WV2_SERVER_CERT_ERROR:      /* 1 is CANCEL: 0 would be ALWAYS_ALLOW */
     case WV2_CLIENT_CERT_REQUEST:
-    case WV2_LAUNCH_EXTERNAL_URI:
     case WV2_SCREEN_CAPTURE_STARTING:
         value = 1;
         break;

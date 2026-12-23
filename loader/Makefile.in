@@ -1,6 +1,6 @@
 MODULE    = webview2loader.dll
 UNIXLIB   = webview2loader.so
-IMPORTS   = oleaut32 ole32 shell32 user32 comdlg32 uuid
+IMPORTS   = oleaut32 ole32 shell32 user32 shlwapi comdlg32 uuid
 
 SOURCES = \
 	args.c \

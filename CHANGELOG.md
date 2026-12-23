@@ -13,6 +13,11 @@
   its own id, also one that is cancelled, replaced, or ends without a page.
 - `ProcessFailed` is raised when the process of a page, of an iframe or of the GPU crashes, so
   an application can reload the page. Before, only the end of the whole browser was reported.
+- Links for other applications (`mailto:` and the like) work: the user is asked, and the link
+  is opened with the application registered for it. Before, they did nothing. As with
+  WebView2, `LaunchingExternalUriScheme` is raised for iframes too and only when an application is
+  registered, `NavigationStarting` and `NavigationCompleted` are raised for such a link, and a
+  page cannot ask again by itself. Schemes the application registered are no longer taken for these.
 - `CallDevToolsProtocolMethod` can be called without a completed handler.
 
 ## v0.1.9

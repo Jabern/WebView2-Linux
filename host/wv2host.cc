@@ -284,7 +284,6 @@ static Msg default_reply(uint32_t type, uint32_t view) {
     case WV2_BASIC_AUTH_REQUEST:
     case WV2_SERVER_CERT_ERROR:   // 0 would be ALWAYS_ALLOW
     case WV2_CLIENT_CERT_REQUEST:
-    case WV2_LAUNCH_EXTERNAL_URI:
     case WV2_SCREEN_CAPTURE_STARTING:
       return make_msg(WV2_REPLY, view, 0, {"1"});
     case WV2_CONTEXT_MENU_REQUEST:
@@ -12089,6 +12088,19 @@ static void apply_user_agent(struct View* v, const std::string& ua);
 
 static void open_default_popup(uint32_t opener, std::string url, int width, int height);
 
+static bool is_custom_scheme(const std::string& scheme);
+
+// An address the browser has no page for: another application may
+static bool is_external_url(const std::string& url) {
+  std::string scheme = url.substr(0, url.find(':'));
+  std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  static const std::set<std::string> internal_schemes = {
+      "http", "https", "file", "filesystem", "data", "about", "blob", "chrome-extension", "ws", "wss",
+      "wv2-extension", "chrome", "chrome-error", "chrome-untrusted", "devtools", "view-source", "javascript"};
+  return !scheme.empty() && !internal_schemes.count(scheme) && !is_custom_scheme(scheme);
+}
+
 class Client : public CefClient,
                public CefLifeSpanHandler,
                public CefDisplayHandler,
@@ -12795,6 +12807,47 @@ class Client : public CefClient,
     nav_complete(id, false, error);
   }
 
+  // A link for another application (mailto: and the like). As in WebView2 it is a navigation that
+  // starts and ends without a page, and the application gets LaunchingExternalUriScheme. What
+  // is on the page stays, and goes on loading.
+  void external_navigation(View* v, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, const std::string& url,
+                           bool user_gesture, bool is_redirect) {
+    bool main = frame->IsMain(), direct = main && (request->GetTransitionType() & TT_DIRECT_LOAD_FLAG);
+    if (direct) user_gesture = true;   // Navigate
+    uint32_t fid = 0;
+    if (!main) {
+      auto it = v->frame_ids.find(frame_key(frame));
+      if (it != v->frame_ids.end()) fid = it->second;
+    }
+    Msg reply;
+    uint64_t id = ++v->nav_next;
+    hlog("external_uri view=%u frame=%u id=%llu gesture=%d url=%s", view_, fid, (unsigned long long)id, user_gesture,
+         url.c_str());
+    bool cancel = false;
+    if (main)
+      cancel = request_sync(make_msg(WV2_NAVIGATION_STARTING, view_, 0,
+                                     {url, user_gesture ? "1" : "0", is_redirect ? "1" : "0", "2", std::to_string(id)}),
+                            &reply, navigation_wait_ms) && reply.num(0) != 0;
+    else if (fid)
+      cancel = request_sync(make_msg(WV2_FRAME_NAVIGATION_STARTING, view_, 0,
+                                     {std::to_string(fid), url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
+                                      std::to_string(id)}),
+                            &reply, navigation_wait_ms) && reply.num(0) != 0;
+    if (!cancel) {
+      std::string origin;
+      if (!direct) {
+        origin = unmap_file_url(frame->GetURL().ToString());
+        size_t host = origin.find("://"), end = host == std::string::npos ? host : origin.find('/', host + 3);
+        if (host == std::string::npos) origin.clear();   // about:blank and data: have none
+        else if (end != std::string::npos) origin.erase(end + 1);
+      }
+      send_msg(make_msg(WV2_LAUNCH_EXTERNAL_URI, view_, 0, {url, origin, user_gesture ? "1" : "0"}));
+    }
+    int error = cancel ? ERR_ABORTED : ERR_CONNECTION_ABORTED;
+    if (main) nav_complete(id, false, error);
+    else if (fid) frame_nav_complete(fid, id, false, error);
+  }
+
   // CefRequestHandler
   bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
                       bool user_gesture, bool is_redirect) override {
@@ -12808,26 +12861,9 @@ class Client : public CefClient,
     }
     if (!v->created_sent) return false;  // not the initial about:blank
     std::string raw_url = request->GetURL().ToString();
-    if (frame->IsMain() && (v->event_flags & 256)) {
-      std::string scheme = raw_url.substr(0, raw_url.find(':'));
-      std::transform(scheme.begin(), scheme.end(), scheme.begin(),
-                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-      static const std::set<std::string> internal_schemes = {
-          "http", "https", "file", "data", "about", "blob", "chrome-extension",
-          "wv2-extension", "chrome", "chrome-error", "devtools", "view-source", "javascript"};
-      if (!internal_schemes.count(scheme)) {
-        std::string origin = (v->browser && v->browser->GetMainFrame())
-            ? v->browser->GetMainFrame()->GetURL().ToString() : "";
-        origin = unmap_file_url(origin);
-        Msg reply;
-        int cancel = 0;
-        if (request_sync(make_msg(WV2_LAUNCH_EXTERNAL_URI, view_, 0,
-                {raw_url, origin, user_gesture ? "1" : "0"}), &reply, 60000))
-          cancel = static_cast<int>(reply.num(0));
-        hlog("external_uri view=%u url=%s origin=%s cancel=%d", view_, raw_url.c_str(),
-             origin.c_str(), cancel);
-        return true;  // the app handles external URI schemes; never navigate in-page
-      }
+    if (is_external_url(raw_url)) {
+      external_navigation(v, frame, request, raw_url, user_gesture, is_redirect);
+      return true;
     }
     std::string mapped = map_file_url(raw_url);
     if (mapped != raw_url) {
@@ -15419,6 +15455,12 @@ class PermNotifyV8Handler : public CefV8Handler {
 // Wine, and passes them on to its child processes, which register them too.
 struct CustomScheme { std::string name; bool secure, authority; };
 static std::vector<CustomScheme> g_custom_schemes;
+
+static bool is_custom_scheme(const std::string& scheme) {
+  for (const auto& cs : g_custom_schemes)
+    if (cs.name == scheme) return true;
+  return false;
+}
 
 static void parse_custom_scheme(const std::string& spec) {
   size_t a = spec.find(','), b = a == std::string::npos ? a : spec.find(',', a + 1);

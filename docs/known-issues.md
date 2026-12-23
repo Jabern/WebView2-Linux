@@ -54,6 +54,13 @@ documentation. Fixes are welcome; each item says what an application would notic
   sign-ins, cookies, storage and cache. They stay on disk, and which one an application gets
   depends only on which are free when it starts. Where the folder's file system has no file
   locks, the second application still fails to create a WebView.
+- In iframes of another site than their page, which have a process of their own,
+  `AddScriptToExecuteOnDocumentCreated` scripts, `chrome.webview` and host objects are missing,
+  and the frame's `ExecuteScript` never completes.
+- An iframe of a new page with the same name and place as one of the page before keeps its frame
+  object; WebView2 destroys it and raises `FrameCreated` again.
+- The question before a link opens another application is a plain message box in English, without
+  "always allow".
 - `BrowserProcessExited` is never reported as a normal exit.
 - `ProcessFailed` has no exit code for a crashed iframe, and tells how the GPU process ended only
   on Linux 6.15 or newer. It is not raised for utility processes. The report of a page that does

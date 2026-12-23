@@ -124,7 +124,7 @@ enum wv2_msg
     WV2_FRAME_NAME_CHANGED, /* id, name */
     WV2_SERVER_CERT_ERROR,  /* req; uri, error status -> WV2_REPLY: action */
     WV2_CLIENT_CERT_REQUEST,/* req; host, port, is proxy -> WV2_REPLY: cancel, handled */
-    WV2_LAUNCH_EXTERNAL_URI,/* req; uri, initiating origin, user initiated -> WV2_REPLY: cancel */
+    WV2_LAUNCH_EXTERNAL_URI,/* uri, initiating origin (empty: the application), user initiated */
     WV2_RESOURCE_LOAD_COMPLETE, /* req; url, method, request headers, status, reason, response headers */
     WV2_FRAME_NAVIGATION_STARTING, /* req; frame id, url, user initiated, redirect, navigation id -> WV2_REPLY: cancel */
     WV2_FRAME_CONTENT_LOADING,  /* frame id, navigation id */

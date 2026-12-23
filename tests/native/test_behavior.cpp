@@ -1902,6 +1902,155 @@ static void test_process_failed(View& v)
     closesocket(server.listener);
 }
 
+// Links for other applications: a navigation that ends without a page, the event when an
+// application is registered for them, and nothing is opened without asking
+static void test_external_links(View& v)
+{
+    static FrameServer server;
+    if (!frame_server_start(server)) { check(false, L"external link: local server starts"); return; }
+    const std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring marker = std::wstring(temp) + L"wv2_external_link.txt";
+    DeleteFileW(marker.c_str());
+    const std::wstring command = L"cmd.exe /c echo %1>>" + marker;
+    const WCHAR* key = L"Software\\Classes\\wv2probe";
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, key, nullptr, REG_SZ, L"URL:probe", 20);
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, key, L"URL Protocol", REG_SZ, L"", 2);
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, (std::wstring(key) + L"\\shell\\open\\command").c_str(), nullptr, REG_SZ,
+                    command.c_str(), (DWORD)(command.size() + 1) * 2);
+
+    std::wstring log;
+    BOOL cancel = TRUE;
+    EventRegistrationToken t1, t2, t3, t4, t5;
+    ICoreWebView2_18* v18 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_18, (void**)&v18);
+    if (!v18) { check(false, L"external link: ICoreWebView2_18"); return; }
+    auto start = [&](const wchar_t* what, ICoreWebView2NavigationStartingEventArgs* a) {
+        LPWSTR uri = nullptr;
+        a->get_Uri(&uri);
+        log += std::wstring(what) + (uri ? uri : L"") + L" ";
+        CoTaskMemFree(uri);
+        return S_OK;
+    };
+    auto complete = [&](const wchar_t* what, ICoreWebView2NavigationCompletedEventArgs* a) {
+        COREWEBVIEW2_WEB_ERROR_STATUS status;
+        BOOL ok = TRUE;
+        a->get_WebErrorStatus(&status);
+        a->get_IsSuccess(&ok);
+        log += std::wstring(what) + (ok ? L"ok " : std::to_wstring(status) + L" ");
+        return S_OK;
+    };
+    server.page = "<title>start</title><iframe src='/ok'></iframe><a id=link href='wv2probe:link'>link</a>";
+    navigate(v, base + L"/page");
+    pump_ms(500);
+    v.webview->add_NavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* a) { return start(L"start:", a); }), &t1);
+    v.webview->add_NavigationCompleted(Handler<ICoreWebView2NavigationCompletedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* a) { return complete(L"end:", a); }), &t2);
+    v.webview->add_FrameNavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* a) { return start(L"frame start:", a); }), &t3);
+    v.webview->add_FrameNavigationCompleted(Handler<ICoreWebView2NavigationCompletedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* a) { return complete(L"frame end:", a); }), &t4);
+    v18->add_LaunchingExternalUriScheme(Handler<ICoreWebView2LaunchingExternalUriSchemeEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2LaunchingExternalUriSchemeEventArgs* a) {
+            LPWSTR uri = nullptr, origin = nullptr;
+            BOOL user = FALSE;
+            a->get_Uri(&uri);
+            a->get_InitiatingOrigin(&origin);
+            a->get_IsUserInitiated(&user);
+            std::wstring from = origin ? origin : L"null";
+            log += std::wstring(L"launch:") + (uri ? uri : L"") + (from == base + L"/" ? L",page" : L"," + from) +
+                   (user ? L",user " : L" ");
+            CoTaskMemFree(uri);
+            CoTaskMemFree(origin);
+            a->put_Cancel(cancel);
+            return S_OK;
+        }), &t5);
+    auto script = [&](const wchar_t* js, bool gesture) {
+        log.clear();
+        std::wstring p = std::wstring(L"{\"userGesture\":") + (gesture ? L"true" : L"false") + L",\"expression\":\"" + js + L"\"}";
+        v.webview->CallDevToolsProtocolMethod(L"Runtime.evaluate", p.c_str(), nullptr);
+        pump_ms(2500);
+    };
+    struct { const wchar_t* what; const wchar_t* js; bool gesture; const wchar_t* expected; } cases[] = {
+        {L"from a script", L"location.href='wv2probe:a'", false, L"start:wv2probe:a launch:wv2probe:a,page end:9 "},
+        {L"from a script again", L"location.href='wv2probe:b'", false, L"start:wv2probe:b launch:wv2probe:b,page end:9 "},
+        {L"clicked", L"document.getElementById('link').click()", true,
+         L"start:wv2probe:link launch:wv2probe:link,page,user end:9 "},
+        {L"no application", L"location.href='wv2nobody:x'", true, L"start:wv2nobody:x end:9 "},
+        {L"mailto", L"location.href='mailto:a@example.com'", true,
+         L"start:mailto:a@example.com launch:mailto:a@example.com,page,user end:9 "},
+        {L"in an iframe", L"frames[0].location.href='wv2probe:f'", true,
+         L"frame start:wv2probe:f launch:wv2probe:f,page,user frame end:9 "},
+    };
+    for (const auto& c : cases) {
+        script(c.js, c.gesture);
+        check(log == c.expected, (std::wstring(L"external link: ") + c.what).c_str(), log);
+    }
+    log.clear();
+    v.webview->Navigate(L"wv2probe:api");
+    pump_ms(1200);
+    check(log == L"start:wv2probe:api launch:wv2probe:api,,user end:9 ", L"external link: Navigate", log);
+    check(exec(v, L"document.title") == L"\"start\"", L"external link: the page stays");
+    check(GetFileAttributesW(marker.c_str()) == INVALID_FILE_ATTRIBUTES, L"external link: nothing is opened when cancelled");
+
+    if (!GetEnvironmentVariableW(L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", nullptr, 0)) {   // Edge's question is not a window to press
+        cancel = FALSE;
+        auto question = [] {
+            static HWND found;
+            found = nullptr;
+            EnumWindows([](HWND h, LPARAM) -> BOOL {
+                WCHAR title[100] = L"";
+                DWORD pid = 0;
+                GetWindowThreadProcessId(h, &pid);
+                GetWindowTextW(h, title, 100);
+                if (pid == GetCurrentProcessId() && IsWindowVisible(h) && !wcscmp(title, L"Open another application?")) found = h;
+                return !found;
+            }, 0);
+            return found;
+        };
+        auto answer = [&](int button) {
+            HWND h = question();
+            if (h) PostMessageW(h, WM_COMMAND, button, 0);
+            return h && wait_until([&]{ return !question(); }, 5000);
+        };
+        auto opened = [&] {
+            std::string text;
+            if (FILE* f = _wfopen(marker.c_str(), L"r")) {
+                char b[200];
+                while (fgets(b, sizeof(b), f)) text += b;
+                fclose(f);
+            }
+            return std::wstring(text.begin(), text.end());
+        };
+        script(L"location.href='wv2probe:refused'", true);
+        check(question() != nullptr, L"external link: the user is asked");
+        check(exec(v, L"1 + 1") == L"2", L"external link: the application goes on meanwhile");
+        script(L"location.href='wv2probe:second'", true);
+        check(answer(IDCANCEL), L"external link: one question at a time");
+        pump_ms(700);
+        check(opened().empty(), L"external link: nothing is opened when the user refuses", opened());
+        script(L"location.href='wv2probe:quiet'", false);
+        check(!question(), L"external link: no more questions the user did not cause");
+        script(L"location.href='wv2probe:open?q=\\\" x'", true);
+        check(answer(IDOK), L"external link: asked again after a click");
+        wait_until([&]{ return !opened().empty(); }, 5000);
+        check(opened().find(L"wv2probe:open?q=%22%20x") == 0, L"external link: opened when the user agrees, its address escaped", opened());
+        v18->remove_LaunchingExternalUriScheme(t5);
+        script(L"location.href='wv2probe:plain'", true);
+        check(answer(IDCANCEL), L"external link: asked without a handler too");
+    } else v18->remove_LaunchingExternalUriScheme(t5);
+    v.webview->remove_NavigationStarting(t1);
+    v.webview->remove_NavigationCompleted(t2);
+    v.webview->remove_FrameNavigationStarting(t3);
+    v.webview->remove_FrameNavigationCompleted(t4);
+    v18->Release();
+    DeleteFileW(marker.c_str());
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, key);
+    closesocket(server.listener);
+}
+
 static void test_settings_defaults(View& v)
 {
     wprintf(L"== settings defaults ==\n");
@@ -2571,6 +2720,7 @@ int wmain(int argc, wchar_t** argv)
         {L"frame_navigation_pairs", test_frame_navigation_pairs},
         {L"cancel_worker_page", test_cancel_worker_page},
         {L"process_failed", test_process_failed},
+        {L"external_links", test_external_links},
         {L"settings_defaults", test_settings_defaults},
         {L"close_while_waited_on", test_close_while_waited_on},
         {L"release_without_close", test_release_without_close},

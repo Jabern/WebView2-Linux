@@ -204,7 +204,13 @@ def main() -> int:
                     check(area is None or area == full, f"{name}: a layered child is not cut by its {what} shape",
                           f"{what} area {area} of {full}")
             # and the page shows in it (green)
-            px = x.center_pixel(child) if child else None
+            # it may still be black: a moved page is drawn a moment later
+            until = time.time() + 3
+            while True:
+                px = x.center_pixel(child) if child else None
+                if (px and px[1] > 200) or not child or time.time() > until:
+                    break
+                time.sleep(0.05)
             check(px is not None and px[1] > 200 and px[0] < 80 and px[2] < 80,
                   f"{name}: the page shows in the WebView's X window", f"pixel {px}")
             # mapped is not enough: its shapes must leave all of it (it is inside its parents here)

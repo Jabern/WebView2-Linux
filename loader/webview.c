@@ -19,6 +19,8 @@
  */
 
 #include "private.h"
+#include <shellapi.h>
+#include <shlwapi.h>
 #include "args.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(webview2);
@@ -1217,50 +1219,130 @@ static void client_cert_args_reply_done( void *context, BOOL cancel, BOOL handle
     free( pending );
 }
 
-static void external_uri_reply_done( void *context, BOOL cancel )
+/* Links for other applications. As in WebView2 nothing is opened without asking the user, and
+ * only what an application is registered for. */
+
+struct external_uri
 {
-    struct pending_reply *pending = context;
-    struct msg_writer w;
-    msg_start( &w, WV2_REPLY, pending->view, pending->req );
-    msg_add_int( &w, cancel );
-    host_send( pending->webview->host, &w );
-    ICoreWebView2_29_Release( &pending->webview->ICoreWebView2_19_iface );
-    free( pending );
+    HWND owner;
+    BOOL user_initiated;
+    WCHAR *origin;
+    WCHAR uri[1];
+};
+
+static LONG external_uri_asking;        /* one question at a time */
+static LONG external_uri_asked;         /* and after one, none that the user did not cause */
+
+static BOOL external_uri_has_application( const WCHAR *uri )
+{
+    /* addresses of files and of Windows itself, which Chromium never hands over either */
+    static const WCHAR * const denied[] = { L"afp", L"data", L"disk", L"disks", L"file", L"hcp", L"ie.http",
+        L"javascript", L"mk", L"ms-cxh", L"ms-cxh-full", L"ms-help", L"nntp", L"res", L"search", L"search-ms",
+        L"shell", L"vbscript", L"view-source", L"vnd.ms.radio" };
+    const WCHAR *colon = wcschr( uri, ':' );
+    WCHAR scheme[64];
+    DWORD size = 0;
+    UINT i;
+
+    if (!colon || colon - uri < 2 || colon - uri >= ARRAY_SIZE(scheme)) return FALSE;   /* c: is a drive */
+    memcpy( scheme, uri, (colon - uri) * sizeof(WCHAR) );
+    scheme[colon - uri] = 0;
+    for (i = 0; i < ARRAY_SIZE(denied); i++) if (!wcsicmp( scheme, denied[i] )) return FALSE;
+    return SUCCEEDED(AssocQueryStringW( ASSOCF_IS_PROTOCOL, ASSOCSTR_COMMAND, scheme, NULL, NULL, &size )) && size > 1;
+}
+
+static DWORD WINAPI external_uri_thread( void *param )
+{
+    struct external_uri *ext = param;
+    WCHAR text[1024], scheme[64], application[128];
+    DWORD size = ARRAY_SIZE(application);
+
+    lstrcpynW( scheme, ext->uri, min( ARRAY_SIZE(scheme), wcschr( ext->uri, ':' ) - ext->uri + 1 ) );
+    /* winebrowser hands it to the desktop, which knows the application */
+    if (FAILED(AssocQueryStringW( ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME, scheme, NULL, application, &size )) ||
+        !application[0] || !wcsicmp( application, L"winebrowser" ))
+        swprintf( application, ARRAY_SIZE(application), L"the application for %s links", scheme );
+    swprintf( text, ARRAY_SIZE(text), L"%.200s wants to open %s.\n\n%.300s%s", ext->origin[0] ? ext->origin : L"This page",
+              application, ext->uri, wcslen( ext->uri ) > 300 ? L"..." : L"" );
+    if (MessageBoxW( ext->owner, text, L"Open another application?",
+                     MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_SETFOREGROUND ) == IDOK)
+    {
+        CoInitializeEx( NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE );
+        if ((INT_PTR)ShellExecuteW( ext->owner, NULL, ext->uri, NULL, NULL, SW_SHOWNORMAL ) <= 32)
+            WARN( "can't open %s\n", debugstr_w( ext->uri ) );
+        CoUninitialize();
+    }
+    InterlockedExchange( &external_uri_asking, 0 );
+    free( ext->origin );
+    free( ext );
+    return 0;
+}
+
+static void external_uri_done( void *context, BOOL cancel )
+{
+    struct external_uri *ext = context;
+    HANDLE thread;
+
+    if (!cancel && !InterlockedCompareExchange( &external_uri_asking, 1, 0 ))
+    {
+        if ((!InterlockedExchange( &external_uri_asked, 1 ) || ext->user_initiated) &&
+            (thread = CreateThread( NULL, 0, external_uri_thread, ext, 0, NULL )))
+        {
+            CloseHandle( thread );
+            return;
+        }
+        InterlockedExchange( &external_uri_asking, 0 );
+    }
+    free( ext->origin );
+    free( ext );
+}
+
+/* as Chromium hands addresses over: nothing in them ends an argument of a command line */
+static WCHAR *external_uri_escape( const WCHAR *uri, WCHAR *out )
+{
+    static const WCHAR hex[] = L"0123456789ABCDEF";
+
+    for (; *uri; uri++)
+    {
+        if (*uri > ' ' && *uri < 0x7f && *uri != '"' && *uri != '\\' && *uri != '`' && *uri != '<' && *uri != '>' &&
+            *uri != '^' && *uri != '|' && *uri != '\'') *out++ = *uri;
+        else if (*uri < 0x80)
+        {
+            *out++ = '%';
+            *out++ = hex[*uri >> 4];
+            *out++ = hex[*uri & 15];
+        }
+    }
+    *out = 0;
+    return out;
 }
 
 static void external_uri_requested( struct webview *webview, const struct msg *msg )
 {
     WCHAR *uri = msg_wstr( msg, 0 ), *origin = msg_wstr( msg, 1 );
-    struct pending_reply *pending = NULL;
-    ICoreWebView2LaunchingExternalUriSchemeEventArgs *args = NULL;
+    ICoreWebView2LaunchingExternalUriSchemeEventArgs *args;
+    struct external_uri *ext;
 
-    if (event_has_handlers( &webview->launching_external_uri_scheme ) &&
-        (pending = malloc( sizeof(*pending) )))
+    if (!uri || !origin || !external_uri_has_application( uri ) ||
+        !(ext = malloc( offsetof( struct external_uri, uri[3 * wcslen( uri ) + 1] ) )))
     {
-        pending->webview = webview;
-        pending->view = msg->view;
-        pending->req = msg->req;
-        ICoreWebView2_29_AddRef( &webview->ICoreWebView2_19_iface );
-        if (SUCCEEDED(external_uri_args_create( uri ? uri : L"", origin ? origin : L"",
-                msg_int( msg, 2 ) != 0, external_uri_reply_done, pending, &args )))
-        {
-            event_invoke( &webview->launching_external_uri_scheme, webview_sender( webview ), (IUnknown *)args );
-            external_uri_args_complete( args );
-            ICoreWebView2LaunchingExternalUriSchemeEventArgs_Release( args );
-            goto done;
-        }
-        external_uri_reply_done( pending, TRUE );
+        free( uri );
+        free( origin );
+        return;
     }
-    else
+    external_uri_escape( uri, ext->uri );
+    ext->owner = webview->controller ? GetAncestor( controller_window( webview->controller ), GA_ROOT ) : NULL;
+    ext->origin = origin;
+    ext->user_initiated = !!msg_int( msg, 2 );
+    if (!event_has_handlers( &webview->launching_external_uri_scheme )) external_uri_done( ext, FALSE );
+    else if (SUCCEEDED(external_uri_args_create( uri, origin, ext->user_initiated, external_uri_done, ext, &args )))
     {
-        struct msg_writer w;
-        msg_start( &w, WV2_REPLY, msg->view, msg->req );
-        msg_add_int( &w, 0 );
-        host_send( webview->host, &w );
+        event_invoke( &webview->launching_external_uri_scheme, webview_sender( webview ), (IUnknown *)args );
+        external_uri_args_complete( args );
+        ICoreWebView2LaunchingExternalUriSchemeEventArgs_Release( args );
     }
-done:
+    else external_uri_done( ext, TRUE );
     free( uri );
-    free( origin );
 }
 
 static void client_cert_requested( struct webview *webview, const struct msg *msg )
