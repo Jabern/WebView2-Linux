@@ -208,7 +208,7 @@ static std::wstring run_script(ICoreWebView2* wv, const wchar_t* js)
     return r;
 }
 
-static std::string host_command_line(ICoreWebView2Environment* env)
+static std::string read_host_command_line(ICoreWebView2Environment* env)
 {
     ICoreWebView2Environment8* e8 = nullptr;
     std::string out;
@@ -242,6 +242,19 @@ static std::string host_command_line(ICoreWebView2Environment* env)
         infos->Release();
     }
     e8->Release();
+    return out;
+}
+
+// The process is there a moment before it runs the host: on a busy computer its command line
+// is still this test's, or empty
+static std::string host_command_line(ICoreWebView2Environment* env)
+{
+    std::string out;
+    for (int i = 0; i < 200; i++) {
+        out = read_host_command_line(env);
+        if (out.find("--ipc-fd=") != std::string::npos) break;
+        Sleep(50);
+    }
     return out;
 }
 
