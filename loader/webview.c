@@ -606,10 +606,13 @@ static void cdp_result( struct webview *webview, const struct msg *msg )
     {
         if (request->req != msg->req) continue;
         list_remove( &request->entry );
-        ICoreWebView2CallDevToolsProtocolMethodCompletedHandler_Invoke(
-                (ICoreWebView2CallDevToolsProtocolMethodCompletedHandler *)request->handler,
-                ok ? S_OK : E_INVALIDARG, ok ? text : NULL );
-        IUnknown_Release( request->handler );
+        if (request->handler)
+        {
+            ICoreWebView2CallDevToolsProtocolMethodCompletedHandler_Invoke(
+                    (ICoreWebView2CallDevToolsProtocolMethodCompletedHandler *)request->handler,
+                    ok ? S_OK : E_INVALIDARG, ok ? text : NULL );
+            IUnknown_Release( request->handler );
+        }
         free( request );
         break;
     }
@@ -1341,6 +1344,7 @@ static void webview_send_event_flags( struct webview *webview )
     if (event_has_handlers( &webview->dedicated_worker_created ) ||
         frames_have_worker_handlers( &webview->frames )) flags |= 1024;
     if (event_has_handlers( &webview->new_window_requested )) flags |= 2048;
+    if (event_has_handlers( &webview->process_failed )) flags |= 8192;
     msg_start( &w, WV2_SET_EVENT_FLAGS, webview->view, 0 );
     msg_add_int( &w, flags );
     host_send( webview->host, &w );
@@ -1569,13 +1573,28 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         {
             ICoreWebView2ProcessFailedEventArgs *args = NULL;
             if (SUCCEEDED(process_failed_args_create( COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
-                    COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED, 0, L"Browser process exited", L"", &args )))
+                    COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED, 0, L"Browser process exited", NULL, &args )))
             {
                 event_invoke( &webview->process_failed, webview_sender( webview ), (IUnknown *)args );
                 ICoreWebView2ProcessFailedEventArgs_Release( args );
             }
         }
         break;
+    case WV2_CHILD_PROCESS_FAILED:
+    {
+        ICoreWebView2FrameInfoCollection *frames = NULL;
+        ICoreWebView2ProcessFailedEventArgs *args;
+        if (msg_int( msg, 0 ) == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED)
+            frame_info_collection_create( msg, 3, &frames );
+        if (SUCCEEDED(process_failed_args_create( msg_int( msg, 0 ), msg_int( msg, 1 ), (int)msg_int( msg, 2 ), L"",
+                                                  frames, &args )))
+        {
+            event_invoke( &webview->process_failed, webview_sender( webview ), (IUnknown *)args );
+            ICoreWebView2ProcessFailedEventArgs_Release( args );
+        }
+        if (frames) ICoreWebView2FrameInfoCollection_Release( frames );
+        break;
+    }
     case WV2_STATUS_BAR_TEXT:
         replace_string( &webview->status_bar_text, msg_wstr( msg, 0 ) );
         event_invoke( &webview->status_bar_text_changed, webview_sender( webview ), NULL );
@@ -1666,9 +1685,12 @@ void webview_fail_pending( struct webview *webview )
     LIST_FOR_EACH_ENTRY_SAFE( cdp, next_cdp, &webview->cdp_requests, struct cdp_request, entry )
     {
         list_remove( &cdp->entry );
-        ICoreWebView2CallDevToolsProtocolMethodCompletedHandler_Invoke(
-                (ICoreWebView2CallDevToolsProtocolMethodCompletedHandler *)cdp->handler, hr, NULL );
-        IUnknown_Release( cdp->handler );
+        if (cdp->handler)
+        {
+            ICoreWebView2CallDevToolsProtocolMethodCompletedHandler_Invoke(
+                    (ICoreWebView2CallDevToolsProtocolMethodCompletedHandler *)cdp->handler, hr, NULL );
+            IUnknown_Release( cdp->handler );
+        }
         free( cdp );
     }
     LIST_FOR_EACH_ENTRY_SAFE( capture, next_capture, &webview->capture_requests, struct capture_request, entry )
@@ -1799,7 +1821,7 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     download_operations_clear( &webview->downloads );
     LIST_FOR_EACH_ENTRY_SAFE( cdp, next_cdp, &webview->cdp_requests, struct cdp_request, entry )
     {
-        IUnknown_Release( cdp->handler );
+        if (cdp->handler) IUnknown_Release( cdp->handler );
         free( cdp );
     }
     LIST_FOR_EACH_ENTRY_SAFE( capture, next_capture, &webview->capture_requests, struct capture_request, entry )
@@ -1920,7 +1942,6 @@ EVENT( WebMessageReceived, web_message_received, ICoreWebView2WebMessageReceived
 EVENT( DocumentTitleChanged, document_title_changed, ICoreWebView2DocumentTitleChangedEventHandler )
 EVENT( WebResourceRequested, web_resource_requested, ICoreWebView2WebResourceRequestedEventHandler )
 EVENT( DOMContentLoaded, dom_content_loaded, ICoreWebView2DOMContentLoadedEventHandler )
-EVENT( ProcessFailed, process_failed, ICoreWebView2ProcessFailedEventHandler )
 EVENT( FrameNavigationStarting, frame_navigation_starting, ICoreWebView2NavigationStartingEventHandler )
 EVENT( FrameNavigationCompleted, frame_navigation_completed, ICoreWebView2NavigationCompletedEventHandler )
 EVENT( FrameCreated, frame_created, ICoreWebView2FrameCreatedEventHandler )
@@ -1962,6 +1983,7 @@ static HRESULT STDMETHODCALLTYPE webview_remove_##name( ICoreWebView2_29 *iface,
     return hr; \
 }
 
+FLAG_EVENT( ProcessFailed, process_failed, ICoreWebView2ProcessFailedEventHandler )
 FLAG_EVENT( ScriptDialogOpening, script_dialog_opening, ICoreWebView2ScriptDialogOpeningEventHandler )
 FLAG_EVENT( NewWindowRequested, new_window_requested, ICoreWebView2NewWindowRequestedEventHandler )
 FLAG_EVENT( PermissionRequested, permission_requested, ICoreWebView2PermissionRequestedEventHandler )
@@ -2770,12 +2792,10 @@ static HRESULT call_cdp( struct webview *webview, LPCWSTR session, LPCWSTR metho
     HRESULT hr;
 
     if (!method_name) return E_INVALIDARG;
-    if (!handler) return E_POINTER;
     if (webview->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
     if (!(request = calloc( 1, sizeof(*request) ))) return E_OUTOFMEMORY;
     request->req = host_new_request( webview->host );
-    request->handler = (IUnknown *)handler;
-    IUnknown_AddRef( request->handler );
+    if ((request->handler = (IUnknown *)handler)) IUnknown_AddRef( request->handler );   /* optional */
     list_add_tail( &webview->cdp_requests, &request->entry );
     msg_start( &w, WV2_CDP_CALL, webview->view, request->req );
     msg_add_wstr( &w, method_name );
@@ -2784,7 +2804,7 @@ static HRESULT call_cdp( struct webview *webview, LPCWSTR session, LPCWSTR metho
     if (FAILED(hr = host_send( webview->host, &w )))
     {
         list_remove( &request->entry );
-        IUnknown_Release( request->handler );
+        if (request->handler) IUnknown_Release( request->handler );
         free( request );
     }
     return hr;

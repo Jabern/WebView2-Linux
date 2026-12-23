@@ -204,6 +204,7 @@ HRESULT execute_script_result_create_ex( BOOL succeeded, const WCHAR *json, cons
                                          ICoreWebView2ExecuteScriptResult **out );
 HRESULT frame_info_create( const WCHAR *name, const WCHAR *source, ICoreWebView2FrameInfo **out );
 HRESULT frame_info_collection_create_empty( ICoreWebView2FrameInfoCollection **out );
+HRESULT frame_info_collection_create( const struct msg *msg, UINT first, ICoreWebView2FrameInfoCollection **out );
 HRESULT process_infos_create( DWORD pid, void **out );
 HRESULT process_extended_infos_create( DWORD pid, void **out );
 HRESULT controller_options_create( ICoreWebView2ControllerOptions **out );
@@ -275,7 +276,7 @@ HRESULT pointer_info_create( ICoreWebView2PointerInfo **out );
 HRESULT print_settings_create( ICoreWebView2PrintSettings **out );
 HRESULT process_failed_args_create( COREWEBVIEW2_PROCESS_FAILED_KIND kind,
                                     COREWEBVIEW2_PROCESS_FAILED_REASON reason, int exit_code,
-                                    const WCHAR *description, const WCHAR *module_path,
+                                    const WCHAR *description, ICoreWebView2FrameInfoCollection *frames,
                                     ICoreWebView2ProcessFailedEventArgs **out );
 HRESULT object_collection_view_create( IUnknown **items, UINT count, ICoreWebView2ObjectCollectionView **out );
 HRESULT object_collection_view_create_empty( ICoreWebView2ObjectCollectionView **out );

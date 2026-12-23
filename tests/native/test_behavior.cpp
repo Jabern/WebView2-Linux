@@ -8,6 +8,8 @@
 #include <objbase.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <set>
+#include <memory>
 #include <string>
 #include <map>
 #include <vector>
@@ -1772,6 +1774,134 @@ static void test_cancel_worker_page(View& v)
     closesocket(server.listener);
 }
 
+// ProcessFailed for the processes of pages, iframes and the GPU: the view stays and loads again
+static void test_process_failed(View& v)
+{
+    static FrameServer server;
+    if (!frame_server_start(server)) { check(false, L"process failed: local server starts"); return; }
+    const std::wstring port = std::to_wstring(server.port), base = L"http://127.0.0.1:" + port;
+    std::wstring log;
+    EventRegistrationToken token, target_token;
+    v.webview->add_ProcessFailed(Handler<ICoreWebView2ProcessFailedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* a) {
+            COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+            COREWEBVIEW2_PROCESS_FAILED_REASON reason = COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
+            int code = 0;
+            LPWSTR text = nullptr;
+            ICoreWebView2ProcessFailedEventArgs2* a2 = nullptr;
+            ICoreWebView2FrameInfoCollection* frames = nullptr;
+            a->get_ProcessFailedKind(&kind);
+            a->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs2, (void**)&a2);
+            a2->get_Reason(&reason);
+            a2->get_ExitCode(&code);
+            a2->get_ProcessDescription(&text);
+            WCHAR line[100];
+            swprintf(line, 100, L"[kind %d reason %d", (int)kind, (int)reason);
+            log += line;
+            // an iframe's exit code is not known here
+            if (kind != COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED) {
+                swprintf(line, 100, L" code %x", (unsigned)code);
+                log += line;
+            }
+            log += std::wstring(L" '") + (text ? text : L"null") + L"'";
+            CoTaskMemFree(text);
+            HRESULT hr = a2->get_FrameInfosForFailedProcess(&frames);
+            if (FAILED(hr) || !frames) log += L" no frames";
+            else {
+                ICoreWebView2FrameInfoCollectionIterator* it = nullptr;
+                BOOL has = FALSE;
+                std::set<std::wstring> lines;
+                frames->GetIterator(&it);
+                while (SUCCEEDED(it->get_HasCurrent(&has)) && has) {
+                    ICoreWebView2FrameInfo* f = nullptr;
+                    LPWSTR name = nullptr, source = nullptr;
+                    it->GetCurrent(&f);
+                    f->get_Name(&name);
+                    f->get_Source(&source);
+                    std::wstring path = source ? source : L"";
+                    size_t slash = path.rfind(L'/');
+                    lines.insert(std::wstring(name ? name : L"null") + L"=" + (slash == std::wstring::npos ? path : path.substr(slash)));
+                    CoTaskMemFree(name);
+                    CoTaskMemFree(source);
+                    f->Release();
+                    it->MoveNext(&has);
+                }
+                for (const auto& l : lines) log += L" " + l;
+                it->Release();
+                frames->Release();
+            }
+            a2->Release();
+            log += L"]";
+            return S_OK;
+        }), &token);
+    int target_events = 0;
+    ICoreWebView2DevToolsProtocolEventReceiver* receiver = nullptr;
+    v.webview->GetDevToolsProtocolEventReceiver(L"Target.targetCreated", &receiver);
+    receiver->add_DevToolsProtocolEventReceived(Handler<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2DevToolsProtocolEventReceivedEventArgs*) { target_events++; return S_OK; }), &target_token);
+    auto cdp = [&](const std::wstring& session, LPCWSTR method, const std::wstring& params) {
+        auto result = std::make_shared<std::wstring>(L"pending");
+        ICoreWebView2_11* v11 = nullptr;
+        v.webview->QueryInterface(IID_ICoreWebView2_11, (void**)&v11);
+        v11->CallDevToolsProtocolMethodForSession(session.c_str(), method, params.c_str(),
+            Handler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>([result](HRESULT, LPCWSTR r) {
+                *result = r ? r : L"";
+                return S_OK;
+            }));
+        v11->Release();
+        wait_until([&]{ return *result != L"pending"; }, 1000);
+        return *result;
+    };
+
+    server.page = "<title>start</title><iframe name=one src='http://localhost:" + std::to_string(server.port) + "/ok?1'></iframe>"
+                  "<iframe name=two src='http://localhost:" + std::to_string(server.port) + "/ok?2'></iframe>"
+                  "<iframe name=same src='/ok?3'></iframe>";
+    navigate(v, base + L"/page");
+    pump_ms(700);
+    std::wstring targets = cdp(L"", L"Target.getTargets", L"{}"), session;
+    for (size_t at = 0; session.empty() && (at = targets.find(L"\"targetId\":\"", at)) != std::wstring::npos; at++) {
+        size_t begin = targets.rfind(L'{', at), end = targets.find(L'}', at);
+        if (targets.substr(begin, end - begin).find(L"\"type\":\"iframe\"") == std::wstring::npos) continue;
+        std::wstring attached = cdp(L"", L"Target.attachToTarget",
+                                    L"{\"flatten\":true,\"targetId\":\"" + targets.substr(at + 12, 32) + L"\"}");
+        size_t id = attached.find(L"\"sessionId\":\"");
+        if (id == std::wstring::npos) break;
+        session = attached.substr(id + 13, 32);
+    }
+    check(!session.empty(), L"process failed: an iframe of another site has a process of its own", targets);
+    check(target_events == 0, L"process failed: DevTools events nobody asked for stay away", std::to_wstring(target_events));
+    if (!session.empty()) {
+        cdp(session, L"Page.crash", L"{}");
+        wait_until([&]{ return !log.empty(); }, 5000);
+        pump_ms(500);
+        check(log == L"[kind 3 reason 3 '' one=/ok?1 two=/ok?2]", L"process failed: iframes, once for their process", log);
+        check(exec(v, L"document.title") == L"\"start\"", L"process failed: the page around them goes on");
+    }
+
+    log.clear();
+    cdp(L"", L"Page.crash", L"{}");
+    wait_until([&]{ return !log.empty(); }, 5000);
+    pump_ms(500);
+    check(log == L"[kind 1 reason 3 code 80000003 '' no frames]", L"process failed: the page", log);
+    size_t n = v.navs.size();
+    v.webview->Reload();
+    wait_until([&]{ return v.navs.size() > n && v.navs[n].completed; }, 10000);
+    check(exec(v, L"document.title") == L"\"start\"", L"process failed: the page loads again");
+
+    log.clear();
+    cdp(L"", L"Browser.crashGpuProcess", L"{}");
+    wait_until([&]{ return !log.empty(); }, 20000);
+    // Linux before 6.15 does not tell how it ended
+    check(log == L"[kind 6 reason 3 code c0000005 '' no frames]" || log == L"[kind 6 reason 0 code 0 '' no frames]",
+          L"process failed: the GPU process", log);
+    check(exec(v, L"document.title") == L"\"start\"", L"process failed: the page goes on without it");
+
+    receiver->remove_DevToolsProtocolEventReceived(target_token);
+    receiver->Release();
+    v.webview->remove_ProcessFailed(token);
+    closesocket(server.listener);
+}
+
 static void test_settings_defaults(View& v)
 {
     wprintf(L"== settings defaults ==\n");
@@ -2440,6 +2570,7 @@ int wmain(int argc, wchar_t** argv)
         {L"frame_navigation_events", test_frame_navigation_events},
         {L"frame_navigation_pairs", test_frame_navigation_pairs},
         {L"cancel_worker_page", test_cancel_worker_page},
+        {L"process_failed", test_process_failed},
         {L"settings_defaults", test_settings_defaults},
         {L"close_while_waited_on", test_close_while_waited_on},
         {L"release_without_close", test_release_without_close},

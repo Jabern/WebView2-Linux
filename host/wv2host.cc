@@ -20,6 +20,9 @@
 #include <poll.h>
 #include <unistd.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <csignal>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -738,6 +741,14 @@ struct View {
   std::string favicon_url;
   std::string title;
   uint32_t event_flags = 0;
+  // DevTools reports targets for ProcessFailed (iframes in crashed processes), and whether
+  // the application asked for these reports itself
+  bool failures_watched = false, app_discovers = false;
+  struct FramePage { std::string name, url; };
+  std::map<std::string, std::string> iframe_targets;   // DevTools target -> its page's address
+  std::deque<FramePage> gone_frames;                   // the last iframes that lost their CEF frame
+  std::vector<std::string> crashed_frames;             // name, url...: reported together
+  int crashed_reason = 0, crashed_code = 0;
   std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> download_callbacks;
   std::map<std::string, uint32_t> frame_ids;       // CefFrame identifier -> our id
   std::map<uint32_t, std::string> frame_names;
@@ -3208,6 +3219,164 @@ static void profile_target_event(View* v, const std::string& method, CefRefPtr<C
   }
 }
 
+static std::string read_text_file(const std::string& path);
+
+// ProcessFailed. The numbers are COREWEBVIEW2_PROCESS_FAILED_KIND and _REASON.
+enum { kFailedRenderer = 1, kFailedUnresponsive = 2, kFailedFrameRenderer = 3, kFailedGpu = 6 };
+enum { kReasonUnexpected = 0, kReasonUnresponsive = 1, kReasonTerminated = 2, kReasonCrashed = 3,
+       kReasonLaunchFailed = 4, kReasonOutOfMemory = 5, kReasonAbnormalExit = 8, kReasonIntegrity = 9 };
+
+// Applications compare exit codes with Windows' exception codes
+static int windows_exit_code(int signal) {
+  switch (signal) {
+    case SIGTRAP: return static_cast<int>(0x80000003);  // breakpoint
+    case SIGILL: return static_cast<int>(0xc000001d);   // illegal instruction
+    case SIGABRT: return static_cast<int>(0xc0000409);  // fail fast
+    case SIGFPE: return static_cast<int>(0xc0000094);   // integer division by zero
+    case SIGBUS:
+    case SIGSEGV: return static_cast<int>(0xc0000005);  // access violation
+    default: return 1;                                  // as from TerminateProcess
+  }
+}
+
+static void send_process_failed(uint32_t view, int kind, int reason, int code,
+                                const std::vector<std::string>& frames = {}) {
+  hlog("process_failed view=%u kind=%d reason=%d code=%#x frames=%zu", view, kind, reason, code, frames.size() / 2);
+  std::vector<std::string> fields = {std::to_string(kind), std::to_string(reason), std::to_string(code)};
+  fields.insert(fields.end(), frames.begin(), frames.end());
+  send_msg(make_msg(WV2_CHILD_PROCESS_FAILED, view, 0, fields));
+}
+
+// The GPU process, which CEF tells nothing about: a thread waits for its end
+static pid_t find_gpu_process() {
+  std::map<pid_t, pid_t> parents;
+  std::vector<pid_t> found;
+  DIR* dir = opendir("/proc");
+  if (!dir) return 0;
+  while (dirent* e = readdir(dir)) {
+    pid_t pid = atoi(e->d_name);
+    if (pid <= 0) continue;
+    std::string stat = read_text_file("/proc/" + std::string(e->d_name) + "/stat");
+    size_t end = stat.rfind(')');
+    int parent = 0;
+    char state = 0;
+    if (end == std::string::npos || sscanf(stat.c_str() + end + 1, " %c %d", &state, &parent) != 2) continue;
+    parents[pid] = parent;
+    if (state == 'Z' || state == 'X') continue;
+    std::string line = read_text_file("/proc/" + std::string(e->d_name) + "/cmdline");
+    if (line.find("--type=gpu-process") != std::string::npos) found.push_back(pid);
+  }
+  closedir(dir);
+  for (pid_t pid : found)
+    for (pid_t p = pid; p > 1; p = parents.count(p) ? parents[p] : 0)
+      if (p == getpid()) return pid;
+  return 0;
+}
+
+static void gpu_process_failed(int reason, int code) {
+  CEF_REQUIRE_UI_THREAD();
+  std::lock_guard<std::recursive_mutex> state(state_lock);
+  if (ipc_closed) return;
+  for (const auto& v : views)
+    if (v.second && (v.second->event_flags & 8192)) send_process_failed(v.first, kFailedGpu, reason, code);
+}
+
+static void watch_gpu_process() {
+  struct {   // struct pidfd_info, which older kernel headers lack
+    uint64_t mask, cgroup;
+    uint32_t ids[11];
+    int32_t exit_code;
+  } info;
+  static_assert(sizeof(info) == 64, "struct pidfd_info");
+  const unsigned long get_info = _IOWR(0xff, 11, info);
+  for (;;) {
+    pid_t pid = find_gpu_process();
+    int fd = pid ? static_cast<int>(syscall(SYS_pidfd_open, pid, 0)) : -1;
+    if (fd < 0) {
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      continue;
+    }
+    pollfd p = {fd, POLLIN, 0};
+    while (poll(&p, 1, -1) < 0 && errno == EINTR) {}
+    // how it ended, from Linux 6.15 on, once its parent has collected it
+    bool known = false;
+    for (int i = 0; i < 20 && !known; i++) {
+      memset(&info, 0, sizeof(info));
+      info.mask = 8;   // PIDFD_INFO_EXIT
+      known = ioctl(fd, get_info, &info) == 0 && (info.mask & 8);
+      if (!known) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    close(fd);
+    int reason = kReasonUnexpected, code = 0;
+    if (known && WIFSIGNALED(info.exit_code)) {
+      int sig = WTERMSIG(info.exit_code);
+      reason = sig == SIGKILL || sig == SIGTERM ? kReasonTerminated : kReasonCrashed;
+      code = windows_exit_code(sig);
+    } else if (known) {
+      code = WEXITSTATUS(info.exit_code);
+      reason = kReasonAbnormalExit;
+    }
+    hlog("gpu_process_gone pid=%d known=%d status=%#x", pid, known, known ? info.exit_code : 0);
+    CefPostTask(TID_UI, base::BindOnce(&gpu_process_failed, reason, code));
+  }
+}
+
+static void crashed_frames_report(uint32_t view) {
+  std::lock_guard<std::recursive_mutex> state(state_lock);
+  auto it = views.find(view);
+  if (it == views.end() || !it->second) return;
+  std::vector<std::string> frames;
+  frames.swap(it->second->crashed_frames);
+  if (!frames.empty())
+    send_process_failed(view, kFailedFrameRenderer, it->second->crashed_reason, it->second->crashed_code, frames);
+}
+
+// The iframes with processes of their own are DevTools targets. When a process crashes each of
+// its targets is reported, right after CEF has dropped the frame, which has the name.
+static void iframe_target_event(View* v, const std::string& text) {
+  CefRefPtr<CefValue> parsed = CefParseJSON(text, JSON_PARSER_RFC);
+  CefRefPtr<CefDictionaryValue> d = parsed && parsed->GetType() == VTYPE_DICTIONARY ? parsed->GetDictionary() : nullptr;
+  CefRefPtr<CefDictionaryValue> params = d ? d->GetDictionary("params") : nullptr;
+  if (!params) return;
+  std::string method = d->GetString("method").ToString(), target = params->GetString("targetId").ToString();
+  if (CefRefPtr<CefDictionaryValue> info = params->GetDictionary("targetInfo")) {
+    if (info->GetString("type").ToString() == "iframe" && !info->GetString("url").empty())
+      v->iframe_targets[info->GetString("targetId").ToString()] = info->GetString("url").ToString();
+  } else if (method == "Target.targetDestroyed") {
+    v->iframe_targets.erase(target);
+  } else if (method == "Target.targetCrashed" && v->iframe_targets.count(target)) {
+    std::string url = v->iframe_targets[target], name, status = params->GetString("status").ToString();
+    for (auto f = v->gone_frames.begin(); f != v->gone_frames.end(); ++f)
+      if (f->url == url) {
+        name = f->name;
+        v->gone_frames.erase(f);
+        break;
+      }
+    // no exit code comes with it
+    v->crashed_code = 0;
+    v->crashed_reason = status == "killed" ? kReasonTerminated : status == "abnormal" ? kReasonAbnormalExit
+                      : status == "failed" ? kReasonLaunchFailed
+                      : status.find("oom") != std::string::npos || status.find("memory") != std::string::npos
+                          ? kReasonOutOfMemory : kReasonCrashed;
+    if (v->crashed_frames.empty()) CefPostTask(TID_UI, base::BindOnce(&crashed_frames_report, v->id));
+    v->crashed_frames.push_back(name);
+    v->crashed_frames.push_back(url);
+  }
+}
+
+static void failures_watch_start(View* v) {
+  static bool gpu_watched = false;
+  if (!gpu_watched) {
+    gpu_watched = true;
+    std::thread(watch_gpu_process).detach();
+  }
+  if (v->failures_watched) return;
+  v->failures_watched = true;
+  CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+  p->SetBool("discover", true);
+  devtools_session_send(v, "", "Target.setDiscoverTargets", p);
+}
+
 static void worker_detached(View* v, const std::string& session) {
   auto s = v->worker_sessions.find(session);
   if (s == v->worker_sessions.end()) return;
@@ -3222,6 +3391,8 @@ static void worker_detached(View* v, const std::string& session) {
 // when handled here, FALSE to let CEF pass it on as an event or a method result
 static bool workers_devtools_message(View* v, const std::string& text) {
   bool has_session = text.find("\"sessionId\"") != std::string::npos;
+  bool target_report = !has_session && text.find("\"Target.target") != std::string::npos;
+  if (target_report && v->failures_watched) iframe_target_event(v, text);
   if (v->profile_watch && !has_session &&
       (text.find("\"Target.target") != std::string::npos || text.find("\"ServiceWorker.") != std::string::npos)) {
     CefRefPtr<CefValue> parsed = CefParseJSON(text, JSON_PARSER_RFC);
@@ -3234,6 +3405,7 @@ static bool workers_devtools_message(View* v, const std::string& text) {
     }
     return false;   // the application may follow these events too
   }
+  if (target_report && v->failures_watched && !v->app_discovers) return true;   // only asked for here
   if (!has_session && text.find("Target.attachedToTarget") == std::string::npos &&
       text.find("Target.detachedFromTarget") == std::string::npos) {
     if (text.compare(0, 6, "{\"id\":") != 0) return false;
@@ -12348,6 +12520,11 @@ class Client : public CefClient,
       hlog("frame_alias_removed view=%u id=%u key=%s", view_, id, key.c_str());
       return;
     }
+    if (v->failures_watched) {
+      auto nav = v->frame_navs.find(id);
+      v->gone_frames.push_front({v->frame_names[id], nav == v->frame_navs.end() ? "" : nav->second.current_url});
+      if (v->gone_frames.size() > 64) v->gone_frames.pop_back();
+    }
     auto pending = v->frame_replacement_by_id.find(id);
     if (pending != v->frame_replacement_by_id.end()) {
       // The CEF frame object is being replaced by the navigation; keep the WebView2 frame identity.
@@ -12746,6 +12923,30 @@ class Client : public CefClient,
     return false;
   }
 
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus status, int error_code,
+                                 const CefString& error) override {
+    View* v = view();
+    hlog("renderer_gone view=%u status=%d code=%d %s", view_, status, error_code, error.ToString().c_str());
+    if (!v) return;
+    int reason = kReasonUnexpected, code = windows_exit_code(error_code & 0x7f);
+    switch (status) {
+      case TS_ABNORMAL_TERMINATION: reason = kReasonAbnormalExit; code = error_code; break;
+      case TS_PROCESS_WAS_KILLED: reason = kReasonTerminated; break;
+      case TS_PROCESS_CRASHED: reason = kReasonCrashed; break;
+      case TS_PROCESS_OOM: reason = kReasonOutOfMemory; break;
+      case TS_LAUNCH_FAILED: reason = kReasonLaunchFailed; code = error_code; break;
+      case TS_INTEGRITY_FAILURE: reason = kReasonIntegrity; break;
+      default: break;
+    }
+    send_process_failed(view_, kFailedRenderer, reason, code);
+  }
+  // Told again every few seconds while it lasts, as from WebView2; Chromium's own question
+  // whether to end the page is not shown
+  bool OnRenderProcessUnresponsive(CefRefPtr<CefBrowser>, CefRefPtr<CefUnresponsiveProcessCallback> callback) override {
+    send_process_failed(view_, kFailedUnresponsive, kReasonUnresponsive, 0);
+    callback->Wait();
+    return true;
+  }
   bool OnCertificateError(CefRefPtr<CefBrowser>, cef_errorcode_t cert_error, const CefString& request_url,
                           CefRefPtr<CefSSLInfo> ssl_info, CefRefPtr<CefCallback> callback) override {
     View* v = view();
@@ -14430,6 +14631,7 @@ static void handle_msg(Msg m) {
         v->workers_attached = true;
         workers_auto_attach(v, "");
       }
+      if (v->event_flags & 8192) failures_watch_start(v);
       break;
     case WV2_SW_WATCH:   // 1 service workers, 2 shared workers, 4 chrome.webview in service workers
       profile_watch_start(v, static_cast<uint32_t>(m.num(0)));
@@ -14780,6 +14982,7 @@ static void handle_msg(Msg m) {
         v->browser->GetHost()->SendDevToolsMessage(json.data(), json.size());
         break;
       }
+      if (method == "Target.setDiscoverTargets") v->app_discovers = dict->GetBool("discover");
       int id = 0;
       devtools_call(v, method, dict, &id);
       if (id) v->cdp_requests[id] = m.req;

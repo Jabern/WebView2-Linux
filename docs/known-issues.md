@@ -54,8 +54,11 @@ documentation. Fixes are welcome; each item says what an application would notic
   sign-ins, cookies, storage and cache. They stay on disk, and which one an application gets
   depends only on which are free when it starts. Where the folder's file system has no file
   locks, the second application still fails to create a WebView.
-- `BrowserProcessExited` is never reported as a normal exit, and `ProcessFailed` is not
-  raised for renderer crashes.
+- `BrowserProcessExited` is never reported as a normal exit.
+- `ProcessFailed` has no exit code for a crashed iframe, and tells how the GPU process ended only
+  on Linux 6.15 or newer. It is not raised for utility processes. The report of a page that does
+  not respond has not been tested. An iframe whose process crashed is reported as destroyed, and
+  as a new frame when it loads again; WebView2 keeps the frame.
 - Some completion handlers run before the call returns, and events can be raised
   re-entrantly.
 - DevTools Protocol calls from the application share the host's own session.

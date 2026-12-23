@@ -343,7 +343,12 @@ static inline struct frame_iter *impl_from_ICoreWebView2FrameInfoCollectionItera
     return CONTAINING_RECORD( iface, struct frame_iter, ICoreWebView2FrameInfoCollectionIterator_iface );
 }
 
-IMPLEMENT_UNKNOWN( frame_iter, ICoreWebView2FrameInfoCollectionIterator, { free( object->items ); },
+IMPLEMENT_UNKNOWN( frame_iter, ICoreWebView2FrameInfoCollectionIterator,
+{
+    UINT i;
+    for (i = 0; i < object->count; i++) ICoreWebView2FrameInfo_Release( object->items[i] );
+    free( object->items );
+},
                    &IID_ICoreWebView2FrameInfoCollectionIterator )
 
 static HRESULT STDMETHODCALLTYPE frame_iter_get_HasCurrent( ICoreWebView2FrameInfoCollectionIterator *iface, BOOL *has )
@@ -413,6 +418,32 @@ HRESULT frame_info_collection_create_empty( ICoreWebView2FrameInfoCollection **o
     c->ICoreWebView2FrameInfoCollection_iface.lpVtbl = &frame_coll_vtbl;
     c->ref = 1;
     *out = &c->ICoreWebView2FrameInfoCollection_iface;
+    return S_OK;
+}
+
+/* iframes named in a message: name and address of each, from a field on */
+HRESULT frame_info_collection_create( const struct msg *msg, UINT first, ICoreWebView2FrameInfoCollection **out )
+{
+    struct frame_coll *c;
+    UINT i;
+    HRESULT hr;
+
+    if (FAILED(hr = frame_info_collection_create_empty( out ))) return hr;
+    c = impl_from_ICoreWebView2FrameInfoCollection( *out );
+    if (msg->count <= first + 1) return S_OK;
+    if (!(c->items = calloc( (msg->count - first) / 2, sizeof(*c->items) ))) return S_OK;
+    for (i = first; i + 1 < msg->count; i += 2)
+    {
+        WCHAR *name = msg_wstr( msg, i ), *url = msg_wstr( msg, i + 1 );
+        if (SUCCEEDED(frame_info_create( name, url, &c->items[c->count] )))
+        {
+            impl_from_ICoreWebView2FrameInfo2( (ICoreWebView2FrameInfo2 *)c->items[c->count] )->frame_kind =
+                    COREWEBVIEW2_FRAME_KIND_IFRAME;
+            c->count++;
+        }
+        free( name );
+        free( url );
+    }
     return S_OK;
 }
 

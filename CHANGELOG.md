@@ -2,14 +2,18 @@
 
 ## Unreleased
 
-- A second application on a user data folder that is in use gets a WebView: it failed to create
-  one before, and left an empty browser window open. It has a profile of its own, so its
-  sign-ins and cookies are not the first application's. A browser no longer stays behind for up
-  to 15 seconds after both have closed.
+- Fixed a crash: a second application (or a second copy of one) on a user data folder that is in
+  use could not create a WebView (0x80004005), which ended applications that do not expect it,
+  and an empty browser window opened over it. It now gets its WebView, with a profile of its own:
+  its sign-ins and cookies are not the first application's. A browser no longer stays behind for
+  up to 15 seconds after both have closed.
 - `ICoreWebView2`'s `FrameNavigationStarting` and `FrameNavigationCompleted` are raised, for
   iframes at any depth. Applications could subscribe to them, but were never called, so an
   iframe address they meant to block was loaded. Every iframe navigation completes once under
   its own id, also one that is cancelled, replaced, or ends without a page.
+- `ProcessFailed` is raised when the process of a page, of an iframe or of the GPU crashes, so
+  an application can reload the page. Before, only the end of the whole browser was reported.
+- `CallDevToolsProtocolMethod` can be called without a completed handler.
 
 ## v0.1.9
 

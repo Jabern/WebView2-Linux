@@ -167,7 +167,7 @@ struct process_failed
     COREWEBVIEW2_PROCESS_FAILED_REASON reason;
     int exit_code;
     WCHAR *description;
-    WCHAR *module_path;
+    ICoreWebView2FrameInfoCollection *frames;   /* for a frame's process only */
 };
 
 static inline struct process_failed *impl_from_ICoreWebView2ProcessFailedEventArgs4(
@@ -179,7 +179,7 @@ static inline struct process_failed *impl_from_ICoreWebView2ProcessFailedEventAr
 IMPLEMENT_UNKNOWN( process_failed, ICoreWebView2ProcessFailedEventArgs4,
 {
     free( object->description );
-    free( object->module_path );
+    if (object->frames) ICoreWebView2FrameInfoCollection_Release( object->frames );
 }, &IID_ICoreWebView2ProcessFailedEventArgs, &IID_ICoreWebView2ProcessFailedEventArgs2,
    &IID_ICoreWebView2ProcessFailedEventArgs3,
    &IID_ICoreWebView2ProcessFailedEventArgs4 )
@@ -219,15 +219,18 @@ static HRESULT STDMETHODCALLTYPE process_failed_get_ProcessDescription( ICoreWeb
 static HRESULT STDMETHODCALLTYPE process_failed_get_FrameInfosForFailedProcess(
         ICoreWebView2ProcessFailedEventArgs4 *iface, ICoreWebView2FrameInfoCollection **frames )
 {
-    (void)iface;
-    return frame_info_collection_create_empty( frames );
+    if (!frames) return E_POINTER;
+    if ((*frames = impl_from_ICoreWebView2ProcessFailedEventArgs4( iface )->frames))
+        ICoreWebView2FrameInfoCollection_AddRef( *frames );
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE process_failed_get_FailureSourceModulePath(
         ICoreWebView2ProcessFailedEventArgs4 *iface, LPWSTR *value )
 {
     if (!value) return E_POINTER;
-    *value = wcsdup_co( impl_from_ICoreWebView2ProcessFailedEventArgs4( iface )->module_path );
+    (void)iface;
+    *value = wcsdup_co( L"" );   /* for modules Windows' code integrity refused */
     return *value ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -245,7 +248,7 @@ static HRESULT STDMETHODCALLTYPE process_failed_get_CrashReport( ICoreWebView2Pr
 
 HRESULT process_failed_args_create( COREWEBVIEW2_PROCESS_FAILED_KIND kind,
         COREWEBVIEW2_PROCESS_FAILED_REASON reason, int exit_code,
-        const WCHAR *description, const WCHAR *module_path,
+        const WCHAR *description, ICoreWebView2FrameInfoCollection *frames,
         ICoreWebView2ProcessFailedEventArgs **out )
 {
     struct process_failed *args;
@@ -258,14 +261,12 @@ HRESULT process_failed_args_create( COREWEBVIEW2_PROCESS_FAILED_KIND kind,
     args->reason = reason;
     args->exit_code = exit_code;
     args->description = wcsdup( description ? description : L"" );
-    args->module_path = wcsdup( module_path ? module_path : L"" );
-    if (!args->description || !args->module_path)
+    if (!args->description)
     {
-        if (args->description) free( args->description );
-        if (args->module_path) free( args->module_path );
         free( args );
         return E_OUTOFMEMORY;
     }
+    if ((args->frames = frames)) ICoreWebView2FrameInfoCollection_AddRef( frames );
     *out = (ICoreWebView2ProcessFailedEventArgs *)&args->ICoreWebView2ProcessFailedEventArgs4_iface;
     return S_OK;
 }

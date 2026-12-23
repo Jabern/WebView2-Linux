@@ -60,7 +60,7 @@ enum wv2_msg
     WV2_PRINT_TO_PDF,       /* req; path, settings fields, then for Print(): 1, printer name, copies */
     WV2_PRINT_UI,           /* kind */
     WV2_GET_FAVICON,        /* req; format 0 png 1 ico */
-    WV2_SET_EVENT_FLAGS,    /* bitmask: 1 script dialogs, 2 permissions, 4 downloads, 8 context menus, ... 2048 new windows, 4096 no default script dialogs */
+    WV2_SET_EVENT_FLAGS,    /* bitmask: 1 script dialogs, 2 permissions, 4 downloads, 8 context menus, ... 2048 new windows, 4096 no default script dialogs, 8192 process failures */
     WV2_DOWNLOAD_ACTION,    /* download id, action 0 cancel 1 pause 2 resume */
     WV2_COOKIE_GET,         /* req; uri */
     WV2_COOKIE_SET,         /* url, name, value, domain, path, secure, httponly, same site, has expires, expires */
@@ -101,7 +101,7 @@ enum wv2_msg
     WV2_ACCELERATOR_KEY,    /* req; key down (0/1), Windows virtual key, modifiers, repeat -> WV2_REPLY: handled */
     WV2_GOT_FOCUS,
     WV2_WEB_MESSAGE,        /* source url, JSON, frame id (0 main) */
-    WV2_PROCESS_FAILED,     /* kind */
+    WV2_PROCESS_FAILED,     /* the browser is gone (the loader posts it to itself) */
     WV2_STATUS_BAR_TEXT,    /* text */
     WV2_AUDIO_STATE,        /* playing 0/1 */
     WV2_CDP_RESULT,         /* req; ok, JSON result or error */
@@ -149,6 +149,8 @@ enum wv2_msg
     WV2_SW_LIST_RESULT,     /* (reply) */
     WV2_FIND_RESULT,        /* match count, active match ordinal (1-based, 0 none), final update (0/1) */
     WV2_SET_FRAME_HOST_OBJECTS, /* frame id, names... */
+    WV2_CHILD_PROCESS_FAILED,   /* COREWEBVIEW2_PROCESS_FAILED_KIND, _REASON, exit code, then per iframe that
+                                   lost its page: name, url */
 };
 
 /* modifiers of WV2_ACCELERATOR_KEY */
