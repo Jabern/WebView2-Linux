@@ -1607,6 +1607,7 @@ static DWORD WINAPI frame_connection_thread(void* param)
         server->waiting.push_back(c);
         LeaveCriticalSection(&server->cs);
     } else if (is("/redirect")) frame_server_answer(c, "302 Found", "Location: /target\r\n", "");
+    else if (is("/external")) frame_server_answer(c, "302 Found", "Location: wv2probe:redirected\r\n", "");
     else if (is("/nothing")) frame_server_answer(c, "204 No Content", "", "");
     else if (is("/image")) frame_server_answer(c, "200 OK", html, "<img src='/slow.png'>");
     else if (is("/worker.js")) frame_server_answer(c, "200 OK", "Content-Type: text/javascript\r\n",
@@ -1869,6 +1870,21 @@ static void test_process_failed(View& v)
         session = attached.substr(id + 13, 32);
     }
     check(!session.empty(), L"process failed: an iframe of another site has a process of its own", targets);
+    View other;
+    int other_failures = 0;
+    EventRegistrationToken other_token;
+    check(create_view(other, L"process failed: a second view"), L"process failed: a second view");
+    navigate(other, base + L"/ok");
+    other.webview->add_ProcessFailed(Handler<ICoreWebView2ProcessFailedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*) { other_failures++; return S_OK; }), &other_token);
+    pump_ms(500);
+    // a removed iframe and another page are no failures, and messages about such events are not such events
+    exec(v, L"let f = document.createElement('iframe'); f.src = document.querySelector('iframe').src; document.body.append(f);"
+            L" setTimeout(() => f.remove(), 300); 0");
+    pump_ms(800);
+    std::wstring answered = cdp(L"", L"Runtime.evaluate", L"{\"expression\":\"'\\\"Target.targetCrashed\\\"'\"}");
+    check(answered.find(L"targetCrashed") != std::wstring::npos, L"process failed: a DevTools result that names such an event", answered);
+    check(log.empty(), L"process failed: nothing without a crash", log);
     check(target_events == 0, L"process failed: DevTools events nobody asked for stay away", std::to_wstring(target_events));
     if (!session.empty()) {
         cdp(session, L"Page.crash", L"{}");
@@ -1876,8 +1892,11 @@ static void test_process_failed(View& v)
         pump_ms(500);
         check(log == L"[kind 3 reason 3 '' one=/ok?1 two=/ok?2]", L"process failed: iframes, once for their process", log);
         check(exec(v, L"document.title") == L"\"start\"", L"process failed: the page around them goes on");
+        check(other_failures == 0, L"process failed: another view is not told of them", std::to_wstring(other_failures));
     }
 
+    other.webview->remove_ProcessFailed(other_token);
+    close_view(other);
     log.clear();
     cdp(L"", L"Page.crash", L"{}");
     wait_until([&]{ return !log.empty(); }, 5000);
@@ -1979,6 +1998,7 @@ static void test_external_links(View& v)
         {L"clicked", L"document.getElementById('link').click()", true,
          L"start:wv2probe:link launch:wv2probe:link,page,user end:9 "},
         {L"no application", L"location.href='wv2nobody:x'", true, L"start:wv2nobody:x end:9 "},
+        {L"the name of a file type", L"location.href='txtfile:x'", true, L"start:txtfile:x end:9 "},
         {L"mailto", L"location.href='mailto:a@example.com'", true,
          L"start:mailto:a@example.com launch:mailto:a@example.com,page,user end:9 "},
         {L"in an iframe", L"frames[0].location.href='wv2probe:f'", true,
@@ -1992,6 +2012,13 @@ static void test_external_links(View& v)
     v.webview->Navigate(L"wv2probe:api");
     pump_ms(1200);
     check(log == L"start:wv2probe:api launch:wv2probe:api,,user end:9 ", L"external link: Navigate", log);
+    log.clear();
+    v.webview->Navigate((base + L"/external").c_str());
+    pump_ms(2500);
+    // the two starts are one navigation, which ends once
+    check(log.find(L"start:wv2probe:redirected launch:wv2probe:redirected,") != std::wstring::npos &&
+          log.find(L"end:") == log.rfind(L"end:") && log.find(L"end:") != std::wstring::npos,
+          L"external link: a redirect to one", log);
     check(exec(v, L"document.title") == L"\"start\"", L"external link: the page stays");
     check(GetFileAttributesW(marker.c_str()) == INVALID_FILE_ATTRIBUTES, L"external link: nothing is opened when cancelled");
 
@@ -2024,8 +2051,22 @@ static void test_external_links(View& v)
             }
             return std::wstring(text.begin(), text.end());
         };
+        // a name before the host is not the site's
+        std::wstring named = base;
+        named.insert(7, L"www.bank.example@");
+        navigate(v, named + L"/page");
         script(L"location.href='wv2probe:refused'", true);
         check(question() != nullptr, L"external link: the user is asked");
+        static std::wstring text;
+        text.clear();
+        if (HWND h = question()) EnumChildWindows(h, [](HWND w, LPARAM) -> BOOL {
+            WCHAR t[1000] = L"";
+            GetWindowTextW(w, t, 1000);
+            text += std::wstring(t) + L"|";
+            return TRUE;
+        }, 0);
+        check(text.find(L"The page at " + base + L"/ wants") != std::wstring::npos && text.find(L"bank") == std::wstring::npos &&
+              text.find(L"wv2probe:refused") != std::wstring::npos, L"external link: the question names the site and the link", text);
         check(exec(v, L"1 + 1") == L"2", L"external link: the application goes on meanwhile");
         script(L"location.href='wv2probe:second'", true);
         check(answer(IDCANCEL), L"external link: one question at a time");
@@ -2033,13 +2074,15 @@ static void test_external_links(View& v)
         check(opened().empty(), L"external link: nothing is opened when the user refuses", opened());
         script(L"location.href='wv2probe:quiet'", false);
         check(!question(), L"external link: no more questions the user did not cause");
-        script(L"location.href='wv2probe:open?q=\\\" x'", true);
+        script(L"location.href='wv2probe:o\\\"p en'", true);
         check(answer(IDOK), L"external link: asked again after a click");
         wait_until([&]{ return !opened().empty(); }, 5000);
-        check(opened().find(L"wv2probe:open?q=%22%20x") == 0, L"external link: opened when the user agrees, its address escaped", opened());
+        check(opened().find(L"wv2probe:o%22p%20en") == 0, L"external link: opened when the user agrees, its address escaped", opened());
         v18->remove_LaunchingExternalUriScheme(t5);
         script(L"location.href='wv2probe:plain'", true);
         check(answer(IDCANCEL), L"external link: asked without a handler too");
+        script(L"window.open('wv2probe:window'); 1", true);
+        check(answer(IDCANCEL), L"external link: in a new window");
     } else v18->remove_LaunchingExternalUriScheme(t5);
     v.webview->remove_NavigationStarting(t1);
     v.webview->remove_NavigationCompleted(t2);

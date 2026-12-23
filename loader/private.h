@@ -204,6 +204,7 @@ HRESULT execute_script_result_create_ex( BOOL succeeded, const WCHAR *json, cons
                                          ICoreWebView2ExecuteScriptResult **out );
 HRESULT frame_info_create( const WCHAR *name, const WCHAR *source, ICoreWebView2FrameInfo **out );
 HRESULT frame_info_collection_create_empty( ICoreWebView2FrameInfoCollection **out );
+HRESULT webview_navigate_opened( ICoreWebView2 *iface, const WCHAR *uri );
 HRESULT frame_info_collection_create( const struct msg *msg, UINT first, ICoreWebView2FrameInfoCollection **out );
 HRESULT process_infos_create( DWORD pid, void **out );
 HRESULT process_extended_infos_create( DWORD pid, void **out );

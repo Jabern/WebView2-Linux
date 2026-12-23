@@ -60,7 +60,9 @@ documentation. Fixes are welcome; each item says what an application would notic
 - An iframe of a new page with the same name and place as one of the page before keeps its frame
   object; WebView2 destroys it and raises `FrameCreated` again.
 - The question before a link opens another application is a plain message box in English, without
-  "always allow".
+  "always allow". It names the site of the page, also when an iframe in the page is behind the
+  link, and `InitiatingOrigin` is the origin of the frame that goes to the link, not of another
+  frame that sent it there. The first question needs no click.
 - `BrowserProcessExited` is never reported as a normal exit.
 - `ProcessFailed` has no exit code for a crashed iframe, and tells how the GPU process ended only
   on Linux 6.15 or newer. It is not raised for utility processes. The report of a page that does

@@ -201,6 +201,19 @@ static HRESULT send_string( struct webview *webview, UINT type, UINT req, const 
     return host_send( webview->host, &w );
 }
 
+/* a WebView the application gave for a window a page opens: the page chose the address */
+HRESULT webview_navigate_opened( ICoreWebView2 *iface, const WCHAR *uri )
+{
+    struct webview *webview = impl_from_ICoreWebView2_19( (ICoreWebView2_29 *)iface );
+    struct msg_writer w;
+
+    if (webview->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+    msg_start( &w, WV2_NAVIGATE, webview->view, 0 );
+    msg_add_wstr( &w, uri );
+    msg_add_int( &w, 1 );
+    return host_send( webview->host, &w );
+}
+
 static void send_host_objects( struct webview *webview )
 {
     struct host_object *object;
@@ -1226,7 +1239,8 @@ struct external_uri
 {
     HWND owner;
     BOOL user_initiated;
-    WCHAR *origin;
+    WCHAR *page;            /* origin of the page in the WebView */
+    HMODULE module;         /* keeps this DLL while the question is open */
     WCHAR uri[1];
 };
 
@@ -1243,12 +1257,20 @@ static BOOL external_uri_has_application( const WCHAR *uri )
     WCHAR scheme[64];
     DWORD size = 0;
     UINT i;
+    HKEY key;
+    BOOL protocol;
 
     if (!colon || colon - uri < 2 || colon - uri >= ARRAY_SIZE(scheme)) return FALSE;   /* c: is a drive */
     memcpy( scheme, uri, (colon - uri) * sizeof(WCHAR) );
     scheme[colon - uri] = 0;
     for (i = 0; i < ARRAY_SIZE(denied); i++) if (!wcsicmp( scheme, denied[i] )) return FALSE;
-    return SUCCEEDED(AssocQueryStringW( ASSOCF_IS_PROTOCOL, ASSOCSTR_COMMAND, scheme, NULL, NULL, &size )) && size > 1;
+    /* the names of file types are keys at the same place: only what says it is a protocol. Wine
+     * registers these two without saying so. */
+    if (RegOpenKeyExW( HKEY_CLASSES_ROOT, scheme, 0, KEY_READ, &key )) return FALSE;
+    protocol = !RegQueryValueExW( key, L"URL Protocol", NULL, NULL, NULL, NULL ) ||
+               !wcsicmp( scheme, L"mailto" ) || !wcsicmp( scheme, L"ftp" );
+    RegCloseKey( key );
+    return protocol && SUCCEEDED(AssocQueryStringW( ASSOCF_IS_PROTOCOL, ASSOCSTR_COMMAND, scheme, NULL, NULL, &size )) && size > 1;
 }
 
 static DWORD WINAPI external_uri_thread( void *param )
@@ -1256,13 +1278,18 @@ static DWORD WINAPI external_uri_thread( void *param )
     struct external_uri *ext = param;
     WCHAR text[1024], scheme[64], application[128];
     DWORD size = ARRAY_SIZE(application);
+    HMODULE module = ext->module;
+    size_t len = wcslen( ext->page );
 
     lstrcpynW( scheme, ext->uri, min( ARRAY_SIZE(scheme), wcschr( ext->uri, ':' ) - ext->uri + 1 ) );
     /* winebrowser hands it to the desktop, which knows the application */
     if (FAILED(AssocQueryStringW( ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME, scheme, NULL, application, &size )) ||
         !application[0] || !wcsicmp( application, L"winebrowser" ))
         swprintf( application, ARRAY_SIZE(application), L"the application for %s links", scheme );
-    swprintf( text, ARRAY_SIZE(text), L"%.200s wants to open %s.\n\n%.300s%s", ext->origin[0] ? ext->origin : L"This page",
+    /* The page's own address, also when a frame in it is behind this: a frame can be anyone's. Of
+     * a long one the end says whose it is. */
+    swprintf( text, ARRAY_SIZE(text), L"%s%s%s wants to open %s.\n\n%.300s%s", len ? L"The page at " : L"This page",
+              len > 200 ? L"..." : L"", len > 200 ? ext->page + len - 200 : ext->page,
               application, ext->uri, wcslen( ext->uri ) > 300 ? L"..." : L"" );
     if (MessageBoxW( ext->owner, text, L"Open another application?",
                      MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_SETFOREGROUND ) == IDOK)
@@ -1273,8 +1300,9 @@ static DWORD WINAPI external_uri_thread( void *param )
         CoUninitialize();
     }
     InterlockedExchange( &external_uri_asking, 0 );
-    free( ext->origin );
+    free( ext->page );
     free( ext );
+    if (module) FreeLibraryAndExitThread( module, 0 );
     return 0;
 }
 
@@ -1285,15 +1313,17 @@ static void external_uri_done( void *context, BOOL cancel )
 
     if (!cancel && !InterlockedCompareExchange( &external_uri_asking, 1, 0 ))
     {
+        GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)external_uri_thread, &ext->module );
         if ((!InterlockedExchange( &external_uri_asked, 1 ) || ext->user_initiated) &&
             (thread = CreateThread( NULL, 0, external_uri_thread, ext, 0, NULL )))
         {
             CloseHandle( thread );
             return;
         }
+        if (ext->module) FreeLibrary( ext->module );
         InterlockedExchange( &external_uri_asking, 0 );
     }
-    free( ext->origin );
+    free( ext->page );
     free( ext );
 }
 
@@ -1319,20 +1349,21 @@ static WCHAR *external_uri_escape( const WCHAR *uri, WCHAR *out )
 
 static void external_uri_requested( struct webview *webview, const struct msg *msg )
 {
-    WCHAR *uri = msg_wstr( msg, 0 ), *origin = msg_wstr( msg, 1 );
+    WCHAR *uri = msg_wstr( msg, 0 ), *origin = msg_wstr( msg, 1 ), *page = msg_wstr( msg, 3 );
     ICoreWebView2LaunchingExternalUriSchemeEventArgs *args;
     struct external_uri *ext;
 
-    if (!uri || !origin || !external_uri_has_application( uri ) ||
-        !(ext = malloc( offsetof( struct external_uri, uri[3 * wcslen( uri ) + 1] ) )))
+    if (!uri || !origin || !page || !external_uri_has_application( uri ) ||
+        !(ext = calloc( 1, offsetof( struct external_uri, uri[3 * wcslen( uri ) + 1] ) )))
     {
         free( uri );
         free( origin );
+        free( page );
         return;
     }
     external_uri_escape( uri, ext->uri );
     ext->owner = webview->controller ? GetAncestor( controller_window( webview->controller ), GA_ROOT ) : NULL;
-    ext->origin = origin;
+    ext->page = page;
     ext->user_initiated = !!msg_int( msg, 2 );
     if (!event_has_handlers( &webview->launching_external_uri_scheme )) external_uri_done( ext, FALSE );
     else if (SUCCEEDED(external_uri_args_create( uri, origin, ext->user_initiated, external_uri_done, ext, &args )))
@@ -1343,6 +1374,7 @@ static void external_uri_requested( struct webview *webview, const struct msg *m
     }
     else external_uri_done( ext, TRUE );
     free( uri );
+    free( origin );
 }
 
 static void client_cert_requested( struct webview *webview, const struct msg *msg )

@@ -20,7 +20,7 @@
 #ifndef WV2IPC_H
 #define WV2IPC_H
 
-#define WV2_PROTOCOL_VERSION 2
+#define WV2_PROTOCOL_VERSION 3
 
 enum wv2_msg
 {
@@ -28,7 +28,7 @@ enum wv2_msg
     WV2_HELLO = 1,          /* version */
     WV2_CREATE,             /* xid, width, height, background ARGB, context menus, accelerator keys, dialogs, profile name, in private, script locale */
     WV2_CLOSE,
-    WV2_NAVIGATE,           /* url */
+    WV2_NAVIGATE,           /* url; 1: for a window a page opened */
     WV2_NAVIGATE_STRING,    /* html */
     WV2_GO_BACK,
     WV2_GO_FORWARD,
@@ -124,7 +124,8 @@ enum wv2_msg
     WV2_FRAME_NAME_CHANGED, /* id, name */
     WV2_SERVER_CERT_ERROR,  /* req; uri, error status -> WV2_REPLY: action */
     WV2_CLIENT_CERT_REQUEST,/* req; host, port, is proxy -> WV2_REPLY: cancel, handled */
-    WV2_LAUNCH_EXTERNAL_URI,/* uri, initiating origin (empty: the application), user initiated */
+    WV2_LAUNCH_EXTERNAL_URI,/* uri, initiating origin (empty: the application), user initiated,
+                               origin of the page in the WebView */
     WV2_RESOURCE_LOAD_COMPLETE, /* req; url, method, request headers, status, reason, response headers */
     WV2_FRAME_NAVIGATION_STARTING, /* req; frame id, url, user initiated, redirect, navigation id -> WV2_REPLY: cancel */
     WV2_FRAME_CONTENT_LOADING,  /* frame id, navigation id */

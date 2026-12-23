@@ -744,7 +744,11 @@ struct View {
   // the application asked for these reports itself
   bool failures_watched = false, app_discovers = false;
   struct FramePage { std::string name, url; };
-  std::map<std::string, std::string> iframe_targets;   // DevTools target -> its page's address
+  struct IframeTarget { std::string url, parent; };
+  std::map<std::string, IframeTarget> iframe_targets;  // DevTools targets of all WebViews
+  std::string own_target;                              // the one of this WebView's page
+  // Navigate was called and its navigation has not started; and: the last one was started by it
+  bool app_navigation = false, nav_from_app = false;
   std::deque<FramePage> gone_frames;                   // the last iframes that lost their CEF frame
   std::vector<std::string> crashed_frames;             // name, url...: reported together
   int crashed_reason = 0, crashed_code = 0;
@@ -3339,12 +3343,18 @@ static void iframe_target_event(View* v, const std::string& text) {
   if (!params) return;
   std::string method = d->GetString("method").ToString(), target = params->GetString("targetId").ToString();
   if (CefRefPtr<CefDictionaryValue> info = params->GetDictionary("targetInfo")) {
-    if (info->GetString("type").ToString() == "iframe" && !info->GetString("url").empty())
-      v->iframe_targets[info->GetString("targetId").ToString()] = info->GetString("url").ToString();
+    if (info->GetString("type").ToString() != "iframe") return;
+    View::IframeTarget& t = v->iframe_targets[info->GetString("targetId").ToString()];
+    if (!info->GetString("url").empty()) t.url = info->GetString("url").ToString();
+    t.parent = info->GetString("parentId").ToString();
   } else if (method == "Target.targetDestroyed") {
     v->iframe_targets.erase(target);
   } else if (method == "Target.targetCrashed" && v->iframe_targets.count(target)) {
-    std::string url = v->iframe_targets[target], name, status = params->GetString("status").ToString();
+    // every WebView is told of every target
+    std::string top = target;
+    for (int depth = 0; depth < 100 && v->iframe_targets.count(top); depth++) top = v->iframe_targets[top].parent;
+    if (top != v->own_target) return;
+    std::string url = v->iframe_targets[target].url, name, status = params->GetString("status").ToString();
     for (auto f = v->gone_frames.begin(); f != v->gone_frames.end(); ++f)
       if (f->url == url) {
         name = f->name;
@@ -3370,8 +3380,19 @@ static void failures_watch_start(View* v) {
     std::thread(watch_gpu_process).detach();
   }
   if (v->failures_watched) return;
-  v->failures_watched = true;
+  devtools_then(v, "Target.getTargetInfo", CefDictionaryValue::Create(),
+                [view = v->id](bool ok, CefRefPtr<CefDictionaryValue> r) {
+                  auto it = views.find(view);
+                  CefRefPtr<CefDictionaryValue> info = ok && r ? r->GetDictionary("targetInfo") : nullptr;
+                  if (info && it != views.end()) it->second->own_target = info->GetString("targetId").ToString();
+                });
   CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+  if ((v->profile_watch & 3) || v->app_discovers) {   // on already: again, for the targets there are
+    p->SetBool("discover", false);
+    devtools_session_send(v, "", "Target.setDiscoverTargets", p);
+    p = CefDictionaryValue::Create();
+  }
+  v->failures_watched = true;
   p->SetBool("discover", true);
   devtools_session_send(v, "", "Target.setDiscoverTargets", p);
 }
@@ -3390,7 +3411,8 @@ static void worker_detached(View* v, const std::string& session) {
 // when handled here, FALSE to let CEF pass it on as an event or a method result
 static bool workers_devtools_message(View* v, const std::string& text) {
   bool has_session = text.find("\"sessionId\"") != std::string::npos;
-  bool target_report = !has_session && text.find("\"Target.target") != std::string::npos;
+  // an event, not a message with such a text in it
+  bool target_report = !has_session && text.rfind("{\"method\":\"Target.target", 0) == 0;
   if (target_report && v->failures_watched) iframe_target_event(v, text);
   if (v->profile_watch && !has_session &&
       (text.find("\"Target.target") != std::string::npos || text.find("\"ServiceWorker.") != std::string::npos)) {
@@ -12101,6 +12123,25 @@ static bool is_external_url(const std::string& url) {
   return !scheme.empty() && !internal_schemes.count(scheme) && !is_custom_scheme(scheme);
 }
 
+// The origin of an address, as WebView2 writes one; empty for pages without
+static std::string origin_of(const std::string& url) {
+  CefURLParts parts;
+  if (!CefParseURL(url, parts)) return "";
+  std::string scheme = CefString(&parts.scheme).ToString(), host = CefString(&parts.host).ToString(),
+              port = CefString(&parts.port).ToString();
+  if (scheme == "file") return "file:///";
+  if ((scheme != "http" && scheme != "https") || host.empty()) return "";
+  return scheme + "://" + host + (port.empty() ? "" : ":" + port) + "/";
+}
+
+// The application decides whether the link may be opened, and the user is asked
+static void external_launch(uint32_t view, const std::string& url, const std::string& from, bool user_gesture) {
+  auto it = views.find(view);
+  if (it == views.end() || !it->second || !it->second->browser) return;
+  std::string page = it->second->browser->GetMainFrame()->GetURL().ToString();
+  send_msg(make_msg(WV2_LAUNCH_EXTERNAL_URI, view, 0, {url, origin_of(from), user_gesture ? "1" : "0", origin_of(page)}));
+}
+
 class Client : public CefClient,
                public CefLifeSpanHandler,
                public CefDisplayHandler,
@@ -12233,6 +12274,10 @@ class Client : public CefClient,
                      bool*) override {
     View* pv = view();
     if (pv && pv->hidden_extension_tab) return true;
+    if (pv && !(pv->event_flags & 2048) && is_external_url(url.ToString())) {   // no window for it
+      external_launch(view_, url.ToString(), frame ? frame->GetURL().ToString() : "", user_gesture);
+      return true;
+    }
     if (!pv || !(pv->event_flags & 2048)) {
       // no NewWindowRequested handler: a window of its own, as WebView2 opens one
       client = new Client(kPopupView);
@@ -12254,11 +12299,15 @@ class Client : public CefClient,
     // The application may hold a deferral while it creates the WebView for the window (which
     // needs this thread), so the page does not wait: the window opens once it has answered.
     uint32_t view_id = view_;
-    std::string target = url.ToString();
+    std::string target = url.ToString(), from = frame ? frame->GetURL().ToString() : "";
     int width = has_size && popup_features.widthSet ? popup_features.width : 0;
     int height = has_size && popup_features.heightSet ? popup_features.height : 0;
-    request_async(make_msg(WV2_NEW_WINDOW, view_, 0, fields), [view_id, target, width, height](const Msg& reply) {
+    request_async(make_msg(WV2_NEW_WINDOW, view_, 0, fields), [view_id, target, from, user_gesture, width, height](const Msg& reply) {
       if (reply.num(0) != 0) return;  // handled: the application's WebView, if any, loads it
+      if (is_external_url(target)) {
+        CefPostTask(TID_UI, base::BindOnce(&external_launch, view_id, target, from, user_gesture));
+        return;
+      }
       CefPostTask(TID_UI, base::BindOnce(&open_default_popup, view_id, target, width, height));
     });
     return true;
@@ -12812,37 +12861,32 @@ class Client : public CefClient,
   // is on the page stays, and goes on loading.
   void external_navigation(View* v, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, const std::string& url,
                            bool user_gesture, bool is_redirect) {
-    bool main = frame->IsMain(), direct = main && (request->GetTransitionType() & TT_DIRECT_LOAD_FLAG);
-    if (direct) user_gesture = true;   // Navigate
+    bool main = frame->IsMain(), from_application = main && v->nav_from_app;
+    if (from_application) user_gesture = !is_redirect;   // Navigate; where a site sends it on to is not asked for
     uint32_t fid = 0;
     if (!main) {
       auto it = v->frame_ids.find(frame_key(frame));
       if (it != v->frame_ids.end()) fid = it->second;
     }
     Msg reply;
-    uint64_t id = ++v->nav_next;
+    // a redirect ends the navigation it belongs to
+    uint64_t none = 0;
+    uint64_t& pending = !is_redirect ? none : main ? v->nav_pending : fid ? v->frame_navs[fid].pending : none;
+    uint64_t id = pending ? pending : ++v->nav_next;
+    pending = 0;
     hlog("external_uri view=%u frame=%u id=%llu gesture=%d url=%s", view_, fid, (unsigned long long)id, user_gesture,
          url.c_str());
     bool cancel = false;
     if (main)
-      cancel = request_sync(make_msg(WV2_NAVIGATION_STARTING, view_, 0,
+      cancel = !request_sync(make_msg(WV2_NAVIGATION_STARTING, view_, 0,
                                      {url, user_gesture ? "1" : "0", is_redirect ? "1" : "0", "2", std::to_string(id)}),
-                            &reply, navigation_wait_ms) && reply.num(0) != 0;
+                             &reply, navigation_wait_ms) || reply.num(0) != 0;
     else if (fid)
-      cancel = request_sync(make_msg(WV2_FRAME_NAVIGATION_STARTING, view_, 0,
+      cancel = !request_sync(make_msg(WV2_FRAME_NAVIGATION_STARTING, view_, 0,
                                      {std::to_string(fid), url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
                                       std::to_string(id)}),
-                            &reply, navigation_wait_ms) && reply.num(0) != 0;
-    if (!cancel) {
-      std::string origin;
-      if (!direct) {
-        origin = unmap_file_url(frame->GetURL().ToString());
-        size_t host = origin.find("://"), end = host == std::string::npos ? host : origin.find('/', host + 3);
-        if (host == std::string::npos) origin.clear();   // about:blank and data: have none
-        else if (end != std::string::npos) origin.erase(end + 1);
-      }
-      send_msg(make_msg(WV2_LAUNCH_EXTERNAL_URI, view_, 0, {url, origin, user_gesture ? "1" : "0"}));
-    }
+                             &reply, navigation_wait_ms) || reply.num(0) != 0;
+    if (!cancel) external_launch(view_, url, from_application ? "" : frame->GetURL().ToString(), user_gesture);
     int error = cancel ? ERR_ABORTED : ERR_CONNECTION_ABORTED;
     if (main) nav_complete(id, false, error);
     else if (fid) frame_nav_complete(fid, id, false, error);
@@ -12861,6 +12905,11 @@ class Client : public CefClient,
     }
     if (!v->created_sent) return false;  // not the initial about:blank
     std::string raw_url = request->GetURL().ToString();
+    // Navigate and its redirects; the next navigation that is not a redirect is the page's
+    if (frame->IsMain() && !is_redirect) {
+      v->nav_from_app = v->app_navigation;
+      v->app_navigation = false;
+    }
     if (is_external_url(raw_url)) {
       external_navigation(v, frame, request, raw_url, user_gesture, is_redirect);
       return true;
@@ -14539,6 +14588,7 @@ static void handle_msg(Msg m) {
     }
     case WV2_NAVIGATE:
       hlog("navigate view=%u url=%s", m.view, m.str(0).c_str());
+      v->app_navigation = m.num(1) == 0;
       v->browser->GetMainFrame()->LoadURL(map_file_url(m.str(0)));
       break;
     case WV2_NAVIGATE_STRING:
@@ -15018,7 +15068,20 @@ static void handle_msg(Msg m) {
         v->browser->GetHost()->SendDevToolsMessage(json.data(), json.size());
         break;
       }
-      if (method == "Target.setDiscoverTargets") v->app_discovers = dict->GetBool("discover");
+      if (method == "Target.setDiscoverTargets") {
+        bool on = dict->GetBool("discover");
+        v->app_discovers = on;
+        if (v->failures_watched || (v->profile_watch & 3)) {   // it stays on for these
+          if (!on) {
+            send_msg(make_msg(WV2_CDP_RESULT, m.view, m.req, {"1", "{}"}));
+            break;
+          }
+          // the application is told of the targets there are only when it is turned on
+          CefRefPtr<CefDictionaryValue> off = CefDictionaryValue::Create();
+          off->SetBool("discover", false);
+          devtools_session_send(v, "", method, off);
+        }
+      }
       int id = 0;
       devtools_call(v, method, dict, &id);
       if (id) v->cdp_requests[id] = m.req;

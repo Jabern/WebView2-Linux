@@ -646,7 +646,7 @@ static void new_window_complete( struct completion *completion )
 {
     struct new_window *args = CONTAINING_RECORD( completion, struct new_window, completion );
     if (args->new_window && args->uri && *args->uri)
-        ICoreWebView2_Navigate( args->new_window, args->uri );
+        webview_navigate_opened( args->new_window, args->uri );
     args->done( args->context, args->handled );
     ICoreWebView2NewWindowRequestedEventArgs3_Release( &args->ICoreWebView2NewWindowRequestedEventArgs3_iface );
 }

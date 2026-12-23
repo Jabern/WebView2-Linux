@@ -49,7 +49,7 @@ L=x86_64-windows
     --cc-cmd="$CCACHE x86_64-w64-mingw32-gcc" -b x86_64-w64-mingw32 -Wl,--wine-builtin -shared \
     "$S/webview2loader.spec" $objs \
     "$B/dlls/oleaut32/$L/liboleaut32.a" "$B/dlls/ole32/$L/libole32.a" "$B/dlls/shell32/$L/libshell32.a" \
-    "$B/dlls/user32/$L/libuser32.a" "$B/dlls/shlwapi/$L/libshlwapi.a" "$B/dlls/comdlg32/$L/libcomdlg32.a" "$B/libs/uuid/$L/libuuid.a" "$B/libs/winecrt0/$L/libwinecrt0.a" \
+    "$B/dlls/user32/$L/libuser32.a" "$B/dlls/shlwapi/$L/libshlwapi.a" "$B/dlls/advapi32/$L/libadvapi32.a" "$B/dlls/comdlg32/$L/libcomdlg32.a" "$B/libs/uuid/$L/libuuid.a" "$B/libs/winecrt0/$L/libwinecrt0.a" \
     "$B/libs/compiler-rt/$L/libcompiler-rt.a" "$B/dlls/ucrtbase/$L/libucrtbase.a" \
     "$B/dlls/kernel32/$L/libkernel32.a" "$B/dlls/ntdll/$L/libntdll.a"
 
@@ -75,7 +75,7 @@ if [ -d "$B/dlls/ntdll/i386-windows" ] && command -v i686-w64-mingw32-gcc >/dev/
         --cc-cmd="$CCACHE i686-w64-mingw32-gcc" -b i686-w64-mingw32 -Wl,--wine-builtin -shared \
         -Wl,--disable-stdcall-fixup "$S/webview2loader.spec" $objs32 \
         "$B/dlls/oleaut32/$L/liboleaut32.a" "$B/dlls/ole32/$L/libole32.a" "$B/dlls/shell32/$L/libshell32.a" \
-        "$B/dlls/user32/$L/libuser32.a" "$B/dlls/shlwapi/$L/libshlwapi.a" "$B/dlls/comdlg32/$L/libcomdlg32.a" "$B/libs/uuid/$L/libuuid.a" "$B/libs/winecrt0/$L/libwinecrt0.a" \
+        "$B/dlls/user32/$L/libuser32.a" "$B/dlls/shlwapi/$L/libshlwapi.a" "$B/dlls/advapi32/$L/libadvapi32.a" "$B/dlls/comdlg32/$L/libcomdlg32.a" "$B/libs/uuid/$L/libuuid.a" "$B/libs/winecrt0/$L/libwinecrt0.a" \
         "$B/libs/compiler-rt/$L/libcompiler-rt.a" "$B/dlls/ucrtbase/$L/libucrtbase.a" \
         "$B/dlls/kernel32/$L/libkernel32.a" "$B/dlls/ntdll/$L/libntdll.a"
     echo "built $OUT/i386-windows/webview2loader.dll"

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.10
 
 - Fixed a crash: a second application (or a second copy of one) on a user data folder that is in
   use could not create a WebView (0x80004005), which ended applications that do not expect it,
@@ -16,8 +16,8 @@
 - Links for other applications (`mailto:` and the like) work: the user is asked, and the link
   is opened with the application registered for it. Before, they did nothing. As with
   WebView2, `LaunchingExternalUriScheme` is raised for iframes too and only when an application is
-  registered, `NavigationStarting` and `NavigationCompleted` are raised for such a link, and a
-  page cannot ask again by itself. Schemes the application registered are no longer taken for these.
+  registered, and `NavigationStarting` and `NavigationCompleted` are raised for such a link.
+  After one question the user must click before a page can ask again. Schemes the application registered are no longer taken for these.
 - `CallDevToolsProtocolMethod` can be called without a completed handler.
 
 ## v0.1.9
