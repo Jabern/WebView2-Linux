@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- A page is no longer grey after its window was minimized and restored, until the next time: when
-  an application painted its windows late, over a page that does not change, it stayed on top.
+- A page no longer stays grey after its window was minimized and restored. When an application
+  painted its own windows over a page that does not change, that stayed on top of it.
 - Iframes of another site than their page work like others: scripts added with
   `AddScriptToExecuteOnDocumentCreated` run in them, `chrome.webview` and host objects are there,
   and the frame's `ExecuteScript` completes. They have a process of their own, which these did not

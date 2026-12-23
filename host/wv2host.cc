@@ -117,7 +117,7 @@ static Msg make_msg(uint32_t type, uint32_t view, uint32_t req, std::vector<std:
 static int ipc_fd = -1;
 static std::mutex ipc_write_lock;
 static Display* watch_display = nullptr;
-static bool damage_supported = false;
+static int damage_event = 0;   // the first event of XDamage, 0 without it
 static std::mutex hidden_extension_views_lock;
 static std::set<uint32_t> hidden_extension_view_ids;
 // Browser windows the page opened that belong to no WebView (popups the application left to
@@ -12526,6 +12526,8 @@ static void external_launch(uint32_t view, const std::string& url, const std::st
   send_msg(make_msg(WV2_LAUNCH_EXTERNAL_URI, view, 0, {url, origin_of(from), user_gesture ? "1" : "0", origin_of(page)}));
 }
 
+static void page_window_watch(uint32_t view, ::Window win);
+
 class Client : public CefClient,
                public CefLifeSpanHandler,
                public CefDisplayHandler,
@@ -12611,10 +12613,7 @@ class Client : public CefClient,
     }
     hlog("browser_created view=%u hidden=%d", view_, v->hidden_extension_tab ? 1 : 0);
     v->devtools_registration = browser->GetHost()->AddDevToolsMessageObserver(this);
-    if (watch_display && !v->hidden_extension_tab && browser->GetHost()->GetWindowHandle()) {
-      XSelectInput(watch_display, browser->GetHost()->GetWindowHandle(), VisibilityChangeMask);
-      XFlush(watch_display);
-    }
+    if (!v->hidden_extension_tab) page_window_watch(view_, browser->GetHost()->GetWindowHandle());
     devtools_call(v, "Page.enable", nullptr, nullptr);
     if (!v->hidden_extension_tab) apply_profile_state(v);
     devtools_call(v, "Runtime.enable", nullptr, nullptr);
@@ -14632,42 +14631,148 @@ static void resize_view(uint32_t view_id, int w, int h) {
 }
 
 // Chromium's X window has an alpha channel, unlike the one it is in: the X server keeps it apart
-// and copies it into that one when Chromium draws. A window around it that paints itself later,
-// after it was minimized and restored, stays on top of a page that does not change. Tell the
-// server to copy it again.
-static void page_copy_again(uint32_t view_id) {
-  auto it = views.find(view_id);
-  if (it == views.end() || !it->second->browser) return;
-  ::Window win = it->second->browser->GetHost()->GetWindowHandle(), root, parent, *children = nullptr;
-  unsigned int count = 0;
-  if (!win || !damage_supported || !XQueryTree(watch_display, win, &root, &parent, &children, &count)) return;
-  for (unsigned int i = 0; i < count; i++) {
-    int x, y;
-    unsigned int w, h, border, depth;
-    if (!XGetGeometry(watch_display, children[i], &root, &x, &y, &w, &h, &border, &depth)) continue;
-    XRectangle all = {0, 0, (unsigned short)w, (unsigned short)h};   // (a larger one has no effect)
-    XserverRegion region = XFixesCreateRegion(watch_display, &all, 1);
-    XDamageAdd(watch_display, children[i], region);
-    XFixesDestroyRegion(watch_display, region);
-  }
-  XFlush(watch_display);
-  if (children) XFree(children);
+// and copies it into that one when Chromium draws. What an application paints over it, like a
+// window around it that it paints late after a restore, stays on top of a page that does not
+// change. The server tells what is drawn in both: when the outer one changes where Chromium did
+// not draw at that time, have the server copy the page again. Something painted right after
+// Chromium drew looks like the server's own copy, so what was drawn is copied once more later.
+struct PageWindow {
+  uint32_t view = 0;
+  std::map<::Window, Damage> inner;                      // Chromium's
+  std::deque<std::pair<Time, XRectangle>> drawn;         // in those, lately
+  std::vector<XRectangle> own;                           // copies asked for here, not reported yet
+  int left = 0, top = 0, right = 0, bottom = 0;          // to copy once more
+  bool settling = false;
+  std::chrono::steady_clock::time_point changed, since, covered;
+};
+static std::mutex page_windows_lock;
+static std::map<::Window, PageWindow> page_windows;      // by the browser's window
+
+static bool rect_inside(const XRectangle& a, const XRectangle& b) {
+  return b.x <= a.x && b.y <= a.y && b.x + b.width >= a.x + a.width && b.y + b.height >= a.y + a.height;
 }
 
-static void page_visible(::Window win) {
-  for (const auto& kv : views) {
-    if (!kv.second->browser || kv.second->browser->GetHost()->GetWindowHandle() != win) continue;
-    hlog("page_visible view=%u", kv.first);
-    // the application may paint late
-    for (int ms : {0, 50, 150, 400, 800, 1500, 3000})
-      CefPostDelayedTask(TID_UI, base::BindOnce(&page_copy_again, kv.first), ms);
+static void page_copy(PageWindow& p, int left, int top, int right, int bottom) {
+  p.own.clear();
+  for (const auto& kv : p.inner) {
+    ::Window root;
+    int x, y;
+    unsigned int w, h, border, depth;
+    if (!XGetGeometry(watch_display, kv.first, &root, &x, &y, &w, &h, &border, &depth)) continue;
+    int r = std::min(right, (int)w), b = std::min(bottom, (int)h);   // (a larger one has no effect)
+    if (r <= left || b <= top) continue;
+    XRectangle area = {(short)left, (short)top, (unsigned short)(r - left), (unsigned short)(b - top)};
+    XserverRegion region = XFixesCreateRegion(watch_display, &area, 1);
+    XDamageAdd(watch_display, kv.first, region);
+    XFixesDestroyRegion(watch_display, region);
+    p.own.push_back(area);
   }
+  XFlush(watch_display);
+}
+
+static void page_uncover(::Window win) {
+  std::lock_guard<std::mutex> lock(page_windows_lock);
+  auto it = page_windows.find(win);
+  if (it != page_windows.end()) page_copy(it->second, 0, 0, 32767, 32767);
+}
+
+static void page_settle(::Window win) {
+  std::lock_guard<std::mutex> lock(page_windows_lock);
+  auto it = page_windows.find(win);
+  if (it == page_windows.end()) return;
+  PageWindow& p = it->second;
+  auto now = std::chrono::steady_clock::now();
+  // a page that moves all the time is not waited for
+  if (now - p.changed < std::chrono::milliseconds(290) && now - p.since < std::chrono::seconds(1)) {
+    CefPostDelayedTask(TID_UI, base::BindOnce(&page_settle, win), 100);
+    return;
+  }
+  p.settling = false;
+  page_copy(p, p.left, p.top, p.right, p.bottom);
+}
+
+static void page_changed(::Window win, PageWindow& p, int left, int top, int right, int bottom) {
+  p.changed = std::chrono::steady_clock::now();
+  if (p.settling) {
+    p.left = std::min(p.left, left); p.top = std::min(p.top, top);
+    p.right = std::max(p.right, right); p.bottom = std::max(p.bottom, bottom);
+    return;
+  }
+  p.left = left; p.top = top; p.right = right; p.bottom = bottom;
+  p.since = p.changed;
+  p.settling = true;
+  CefPostDelayedTask(TID_UI, base::BindOnce(&page_settle, win), 300);
+}
+
+static void page_window_inner(PageWindow& p, ::Window inner) {
+  if (!p.inner.count(inner)) p.inner[inner] = XDamageCreate(watch_display, inner, XDamageReportRawRectangles);
+}
+
+static void page_window_watch(uint32_t view, ::Window win) {
+  if (!watch_display || !damage_event || !win) return;
+  std::lock_guard<std::mutex> lock(page_windows_lock);
+  PageWindow& p = page_windows[win];
+  p.view = view;
+  XSelectInput(watch_display, win, SubstructureNotifyMask | StructureNotifyMask);
+  XDamageCreate(watch_display, win, XDamageReportRawRectangles);
+  ::Window root, parent, *children = nullptr;
+  unsigned int count = 0;
+  if (XQueryTree(watch_display, win, &root, &parent, &children, &count))
+    for (unsigned int i = 0; i < count; i++) page_window_inner(p, children[i]);
+  if (children) XFree(children);
+  XFlush(watch_display);
+}
+
+// TRUE when the event was about one of these windows only
+static bool page_window_event(const XEvent& ev) {
+  std::lock_guard<std::mutex> lock(page_windows_lock);
+  if (ev.type == CreateNotify) {
+    auto it = page_windows.find(ev.xcreatewindow.parent);
+    if (it != page_windows.end()) page_window_inner(it->second, ev.xcreatewindow.window);
+    XFlush(watch_display);
+    return true;
+  }
+  if (ev.type == DestroyNotify) {
+    page_windows.erase(ev.xdestroywindow.window);        // its damage objects went with it
+    auto it = page_windows.find(ev.xdestroywindow.event);
+    if (it != page_windows.end()) it->second.inner.erase(ev.xdestroywindow.window);
+    return false;
+  }
+  if (!damage_event || ev.type != damage_event + XDamageNotify) return false;
+  const XDamageNotifyEvent& d = reinterpret_cast<const XDamageNotifyEvent&>(ev);
+  auto it = page_windows.find(d.drawable);
+  if (it == page_windows.end()) {
+    for (auto& kv : page_windows) {
+      if (!kv.second.inner.count(d.drawable)) continue;
+      PageWindow& p = kv.second;
+      p.drawn.emplace_back(d.timestamp, d.area);
+      if (p.drawn.size() > 32) p.drawn.pop_front();
+      auto own = std::find_if(p.own.begin(), p.own.end(), [&](const XRectangle& o) {
+        return rect_inside(o, d.area) && rect_inside(d.area, o);
+      });
+      if (own != p.own.end()) p.own.erase(own);
+      else page_changed(kv.first, p, d.area.x, d.area.y, d.area.x + d.area.width, d.area.y + d.area.height);
+    }
+    return true;
+  }
+  PageWindow& p = it->second;
+  if (p.inner.empty()) return true;
+  for (const auto& r : p.drawn)
+    if (d.timestamp - r.first <= 20 && rect_inside(d.area, r.second)) return true;   // the server's copy, made at once
+  page_changed(d.drawable, p, 0, 0, 32767, 32767);
+  auto now = std::chrono::steady_clock::now();
+  if (now - p.covered < std::chrono::milliseconds(200)) return true;   // page_settle does it
+  p.covered = now;
+  hlog("page_covered view=%u area=%d,%d %dx%d", p.view, d.area.x, d.area.y, d.area.width, d.area.height);
+  CefPostDelayedTask(TID_UI, base::BindOnce(&page_uncover, d.drawable), 10);
+  return true;
 }
 
 static void watch_parents() {
   for (;;) {
     XEvent ev;
     XNextEvent(watch_display, &ev);
+    if (page_window_event(ev)) continue;
     if (ev.type == Expose) {
       bool is_menu = false;
       {
@@ -14758,11 +14863,6 @@ static void watch_parents() {
         CefPostTask(TID_UI, base::BindOnce(&action_ui_click_on_ui, view_id, clicked_ext,
                                            anchor_x, anchor_y, button_w, button_h, has_anchor));
       }
-      continue;
-    }
-    if (ev.type == VisibilityNotify) {
-      if (ev.xvisibility.state != VisibilityFullyObscured)
-        CefPostTask(TID_UI, base::BindOnce(&page_visible, ev.xvisibility.window));
       continue;
     }
     if (ev.type != ConfigureNotify) continue;
@@ -16718,11 +16818,12 @@ __attribute__((no_stack_protector)) int main(int argc, char* argv[]) {
   }
   XSetErrorHandler(x_error);
   int event_base, error_base, major = 5, minor = 0;
-  damage_supported = XFixesQueryExtension(watch_display, &event_base, &error_base) &&
-                     XFixesQueryVersion(watch_display, &major, &minor) &&
-                     XDamageQueryExtension(watch_display, &event_base, &error_base);
-  major = minor = 1;
-  damage_supported = damage_supported && XDamageQueryVersion(watch_display, &major, &minor);
+  if (XFixesQueryExtension(watch_display, &event_base, &error_base) &&
+      XFixesQueryVersion(watch_display, &major, &minor) &&
+      XDamageQueryExtension(watch_display, &event_base, &error_base)) {
+    major = minor = 1;
+    if (XDamageQueryVersion(watch_display, &major, &minor) && (major > 1 || minor >= 1)) damage_event = event_base;
+  }
   std::thread(watch_parents).detach();
 
   CefSettings settings;

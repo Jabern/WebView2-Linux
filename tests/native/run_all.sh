@@ -136,7 +136,8 @@ if [ -z "$gone" ]; then
 fi
 echo "== reparent and dock test =="
 clear_profiles wv2_behavior_test_
-python3 "$HERE/verify_reparent.py" --wine "$WINE" --prefix "$WINEPREFIX" \
+rm -f "$ART/reparent-host.log"
+WV2HOST_LOG="$ART/reparent-host.log" python3 "$HERE/verify_reparent.py" --wine "$WINE" --prefix "$WINEPREFIX" \
     --log "$ART/reparent.log" > "$ART/reparent.out" 2>&1 || true
 grep -E '^FAIL|SUMMARY|^  test:' "$ART/reparent.out"
 if ! grep -q '^REPARENT_RESULT PASS$' "$ART/reparent.out"; then

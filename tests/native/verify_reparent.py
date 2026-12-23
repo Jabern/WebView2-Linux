@@ -126,6 +126,31 @@ class X:
         self.lib.XFreeGC(self.dpy, gc)
         self.lib.XSync(self.dpy, 0)
 
+    def draw_and_paint_over(self, w):
+        """Paint over the page right after it drew itself"""
+        browser = self.tree(w)[1]
+        inner = self.tree(browser[0])[1] if browser else []
+        g = self.geometry(inner[0]) if inner else None
+        if not g:
+            return False
+        fixes, damage = ctypes.CDLL("libXfixes.so.3"), ctypes.CDLL("libXdamage.so.1")
+        a, b = ctypes.c_int(), ctypes.c_int()
+        for lib, ext, major in ((fixes, "XFixes", 5), (damage, "XDamage", 1)):
+            for f, last in (("QueryExtension", (0, 0)), ("QueryVersion", (major, 1))):
+                a.value, b.value = last
+                fn = getattr(lib, ext + f)
+                fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+                fn(self.dpy, ctypes.byref(a), ctypes.byref(b))
+        fixes.XFixesCreateRegion.restype = ctypes.c_ulong
+        fixes.XFixesCreateRegion.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        damage.XDamageAdd.argtypes = [ctypes.c_void_p, W, ctypes.c_ulong]
+        rect = (ctypes.c_short * 4)(0, 0, g[2], g[3])
+        region = fixes.XFixesCreateRegion(self.dpy, rect, 1)
+        damage.XDamageAdd(self.dpy, inner[0], region)
+        self.lib.XSync(self.dpy, 0)
+        self.paint_over(w)
+        return True
+
     def geometry(self, w):
         a = Attr()
         if not self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)):
@@ -240,22 +265,31 @@ def main() -> int:
                     area = x.shape_area(sh, kind)
                     check(area is None or area == full, f"{name}: a layered child is not cut by its {what} shape",
                           f"{what} area {area} of {full}")
-            # an application paints its windows late after a restore, over a page that does not change
-            if name == "restore_pane" and child:
-                x.paint_over(child)
+            # an application paints its windows over a page that does not change, as after a restore
             # and the page shows in it (green)
             # it may still be black: a moved page is drawn a moment later
             # (the test goes on 2.5 s after it wrote the line, which is read up to 0.3 s later)
-            while True:
-                px = x.center_pixel(child) if child else None
-                green = px is not None and px[1] > 200 and px[0] < 80 and px[2] < 80
-                if green or not child or time.time() > until:
-                    break
-                time.sleep(0.05)
+            def shows(seconds):
+                end = time.time() + seconds
+                while True:
+                    px = x.center_pixel(child) if child else None
+                    green = px is not None and px[1] > 200 and px[0] < 80 and px[2] < 80
+                    if green or not child or time.time() > end:
+                        return green, px
+                    time.sleep(0.02)
+            if child:
+                x.paint_over(child)
+            green, px = shows(max(0.8, until - time.time()))
             check(green,
                   f"{name}: the page shows in the WebView's X window", f"pixel {px}")
             if child and not green:
                 x.dump(child, top)
+            if green and name in ("start", "restore_pane"):
+                time.sleep(0.45)   # until the host has finished with the first one
+                painted = x.draw_and_paint_over(child)
+                green, px = shows(0.9)
+                check(painted and green, f"{name}: the page shows again when painted over right after it drew",
+                      f"painted {painted} pixel {px}")
             # mapped is not enough: its shapes must leave all of it (it is inside its parents here)
             g = x.geometry(child) if child else None
             full = g[2] * g[3] if g else -1

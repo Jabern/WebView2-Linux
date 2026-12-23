@@ -54,8 +54,8 @@ documentation. Fixes are welcome; each item says what an application would notic
   sign-ins, cookies, storage and cache. They stay on disk, and which one an application gets
   depends only on which are free when it starts. Where the folder's file system has no file
   locks, the second application still fails to create a WebView.
-- An application that paints a window over a page more than three seconds after it was restored,
-  or without having been minimized, covers it until the page changes.
+- The host shows the page again when something is painted over it in its window. Content that an
+  application draws over a page on purpose, without a window of its own, does not stay there.
 - `Target.setAutoAttach` always works with `flatten`, together with the host's own. Workers that
   the host follows for `DedicatedWorkerCreated` and the like are not reported to the application's
   DevTools events. `Page.disable` and `Runtime.disable` succeed without an effect.
