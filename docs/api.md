@@ -87,9 +87,13 @@ still differs from Microsoft's WebView2.
 - DevTools: `CallDevToolsProtocolMethod` (and `ForSession`),
   `GetDevToolsProtocolEventReceiver`, CDP event delivery to loader
   subscribers, and `WV2HOST_DEBUG_PORT` remote debugging.
-- Host services: `WebResourceRequested` with in-process `IStream` response
-  bodies (including `_22` source-kind filters), `WebResourceResponseReceived`
-  with response views/content, host-backed `CookieManager`/`Cookie` shared with
+- Requests: `WebResourceRequested` gives the request's body, and takes the
+  application's changes to it (`put_Content`) and its response;
+  `WebResourceResponseReceived` is raised when a response's headers arrive,
+  redirects included, and `GetContent` completes when the content has. Source
+  kinds other than documents are accepted but never matched
+  (see [known issues](known-issues.md)).
+- Host services: host-backed `CookieManager`/`Cookie` shared with
   CEF's browser cookie jar, `PrintToPdf` / `PrintToPdfStream` / print UI,
   `CapturePreview`, CEF `CefDownloadHandler`-backed `DownloadStarting` /
   `DownloadOperation`, `CreatePrintSettings` (`PrintSettings2`), and CEF

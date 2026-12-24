@@ -252,9 +252,18 @@ static NTSTATUS host_recv( void *args )
         conn->pending = params->size = size;
         return STATUS_SUCCESS;
     }
-    if (params->size != conn->pending) return STATUS_INVALID_PARAMETER;
+    if (params->size > conn->pending) return STATUS_INVALID_PARAMETER;
+    size = conn->pending - params->size;
     conn->pending = 0;
-    return read_all( conn->fd, params->data, params->size ) ? STATUS_SUCCESS : STATUS_PIPE_BROKEN;
+    if (!read_all( conn->fd, params->data, params->size )) return STATUS_PIPE_BROKEN;
+    while (size)
+    {
+        char rest[4096];
+        UINT len = min( size, sizeof(rest) );
+        if (!read_all( conn->fd, rest, len )) return STATUS_PIPE_BROKEN;
+        size -= len;
+    }
+    return STATUS_SUCCESS;
 }
 
 /* the host leaves when its socket closes, and a reader waiting on it wakes up */

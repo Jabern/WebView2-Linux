@@ -1306,8 +1306,8 @@ static struct context_menu_item *context_menu_find_item( struct context_menu_col
 
 static const WCHAR *context_menu_item_name( const struct context_menu_item *item )
 {
-    static const WCHAR custom[] = L"custom", separator[] = L"separator";
-    if (item->kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR) return separator;
+    static const WCHAR other[] = L"other";   /* one WebView2 has no name for */
+    if (item->kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR) return other;
     switch (item->command_id)
     {
     case 100: return L"back";
@@ -1325,7 +1325,31 @@ static const WCHAR *context_menu_item_name( const struct context_menu_item *item
     case 130: return L"find";
     case 131: return L"print";
     case 132: return L"viewSource";
-    default: return custom;
+    /* Chromium's own numbers (cef_command_ids.h) */
+    case 33000: return L"back";
+    case 33001: return L"forward";
+    case 33002: return L"reload";
+    case 35003: return L"print";
+    case 35004: return L"saveAs";
+    case 50101: return L"openLinkInNewWindow";
+    case 50103: return L"saveLinkAs";
+    case 50104: return L"copyLinkLocation";
+    case 50120: return L"saveImageAs";
+    case 50121: return L"copyImageLocation";
+    case 50122: return L"copyImage";
+    case 50131: return L"saveMediaAs";
+    case 50132: return L"copyMediaLocation";
+    case 50150: return L"copy";
+    case 50151: return L"cut";
+    case 50152: return L"paste";
+    case 50154: return L"undo";
+    case 50155: return L"redo";
+    case 50156: return L"selectAll";
+    case 50157: return L"pasteAndMatchStyle";
+    case 50162: return L"inspectElement";
+    case 50220: return L"emoji";
+    case 51034: return L"createQrCode";
+    default: return other;
     }
 }
 

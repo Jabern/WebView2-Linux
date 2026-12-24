@@ -12,6 +12,7 @@
 //   wv2host --ipc-fd=N --cache-path=DIR [chromium switches]
 
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <X11/extensions/Xdamage.h>
@@ -45,6 +46,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <deque>
@@ -58,6 +61,9 @@
 #include "include/cef_app.h"
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
+#include "include/cef_command_handler.h"
+#include "include/cef_command_ids.h"
+#include "include/cef_id_mappers.h"
 #include "include/cef_devtools_message_observer.h"
 #include "include/cef_jsdialog_handler.h"
 #include "include/wrapper/cef_helpers.h"
@@ -711,6 +717,7 @@ static bool resource_filter_match(const char* p, const char* s) {
 struct ResourceFilter {
   std::string pattern;
   int context = 0;  // COREWEBVIEW2_WEB_RESOURCE_CONTEXT, 0 all
+  uint32_t kinds = ~0u;   // COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS; 1: pages
 };
 
 // whether a filter's resource context takes a request of this context (fetch() requests are
@@ -729,6 +736,12 @@ struct View {
   CefRefPtr<Client> client;
   CefRefPtr<CefRegistration> devtools_registration;
   bool context_menus = true, accelerator_keys = true;
+  bool devtools_enabled = true, zoom_control = true, error_page = true, pinch_zoom = true;
+  std::set<int> page_only_keys;   // pressed keys the browser must not use itself (Windows virtual keys)
+  // Chromium keeps the zoom level by site. WebView2 has one for the WebView, set with ZoomFactor;
+  // what the user chooses instead lasts until the next page. Levels are powers of 1.2.
+  double zoom_level = 0, zoom_reported = 0;
+  int menu_x = 0, menu_y = 0;     // where the context menu was opened, for Inspect
   // IsScriptEnabled (applied from the next navigation on), IsWebMessageEnabled (new documents),
   // AreHostObjectsAllowed
   bool script_enabled = true, script_applied = true, web_messages = true, host_objects_allowed = true;
@@ -2441,9 +2454,37 @@ static std::string bootstrap_script(const View* view) {
     names += json_quote(view->host_objects[i]);
   }
   names += "]";
+  std::string rules;
+  // IsBuiltInErrorPageEnabled FALSE: Chromium's error page stays empty
+  if (!view->error_page)
+    rules += R"JS((() => {
+  if (location.protocol !== 'chrome-error:') return;
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(':root { display: none !important; }');
+  document.adoptedStyleSheets = [sheet];
+  document.addEventListener('DOMContentLoaded', () => {
+    const page = document.implementation.createHTMLDocument('');
+    page.title = '';
+    page.querySelector('title')?.remove();
+    document.replaceChild(document.adoptNode(page.documentElement), document.documentElement);
+    document.adoptedStyleSheets = [];
+  });
+})();
+)JS";
+  // IsPinchZoomEnabled FALSE: what the page's root does not allow, nothing in it can
+  if (!view->pinch_zoom)
+    rules += R"JS((() => {
+  const add = () => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(':root { touch-action: pan-x pan-y !important; }');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  };
+  try { add(); } catch (_) {}
+})();
+)JS";
   // chrome.webview as WebView2 has it: host object proxies whose methods return
   // promises, postMessage and message events, unknown host objects are undefined.
-  return R"JS((() => {
+  return rules + R"JS((() => {
   // Host objects added in quick succession can leave several versions of this script
   // registered; they run oldest first, so a later one only updates the names.
   const topLevel = (() => { try { return window === window.top; } catch (_) { return false; } })();
@@ -4325,6 +4366,15 @@ static void extension_add_context_menus(View* v, CefRefPtr<CefFrame> frame,
 static uint32_t extension_frame_id_for(View* v, CefRefPtr<CefFrame> frame);
 static std::string context_menu_native_action_for(int command_id, const std::string& label);
 
+// The DevTools window has a client of its own: with the WebView's it would take the place of
+// the WebView's browser here
+class DevToolsClient : public CefClient {
+  IMPLEMENT_REFCOUNTING(DevToolsClient);
+};
+static void devtools_window_open(CefRefPtr<CefBrowserHost> host, int x, int y) {
+  host->ShowDevTools(CefWindowInfo(), new DevToolsClient, CefBrowserSettings(), CefPoint(x, y));
+}
+
 static void execute_context_menu_command(uint32_t view_id, int command_id) {
   auto it = views.find(view_id);
   if (it == views.end() || !it->second->browser) return;
@@ -4351,8 +4401,12 @@ static void execute_context_menu_command(uint32_t view_id, int command_id) {
     if (native_action == "select_all") { run_in_frame(v, 0, "document.execCommand('selectAll')"); return; }
     if (native_action == "find") return;
     if (native_action == "save_as" || native_action == "cast" || native_action == "view_source" ||
-        native_action == "inspect" || native_action == "spellcheck")
+        native_action == "spellcheck")
       return;
+    if (native_action == "inspect") {
+      if (v->devtools_enabled) devtools_window_open(host, v->menu_x, v->menu_y);
+      return;
+    }
   }
   switch (command_id) {
     case MENU_ID_BACK: v->browser->GoBack(); break;
@@ -9476,9 +9530,222 @@ static std::string header_map_text(const CefRequest::HeaderMap& map) {
   return out;
 }
 
-class ResourceRequestHandler : public CefResourceRequestHandler {
+static const size_t request_body_most = 32u << 20;
+// The body of a request: false without one, if a part of it is not known here (a blob, a stream),
+// or if it is too large to pass on
+static bool request_body(CefRefPtr<CefRequest> request, std::string* out) {
+  CefRefPtr<CefPostData> post = request->GetPostData();
+  if (!post || post->HasExcludedElements()) return false;
+  CefPostData::ElementVector elements;
+  post->GetElements(elements);
+  for (const auto& e : elements) {
+    if (e->GetType() == PDE_TYPE_BYTES) {
+      size_t at = out->size(), n = e->GetBytesCount();
+      if (at + n > request_body_most) return false;
+      out->resize(at + n);
+      if (n) e->GetBytes(n, &(*out)[at]);
+    } else if (e->GetType() == PDE_TYPE_FILE) {
+      std::ifstream file(e->GetFile().ToString(), std::ios::binary | std::ios::ate);
+      if (!file || file.tellg() < 0 || out->size() + static_cast<size_t>(file.tellg()) > request_body_most) return false;
+      file.seekg(0);
+      out->append(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    } else {
+      return false;   // a blob
+    }
+  }
+  return true;
+}
+
+// WebResourceResponseReceived: the application is told when the headers are there, and may ask
+// for the content later. It is kept while the application holds the response.
+struct ResponseContent {
+  std::mutex lock;
+  uint32_t view = 0;
+  std::string data;
+  bool complete = false, failed = false, none = false, dropped = false;
+  std::vector<uint32_t> waiting;    // GetContent requests
+  ~ResponseContent() { clear(); }
+  void clear();
+};
+static std::mutex response_contents_lock;
+static std::map<uint64_t, std::shared_ptr<ResponseContent>> response_contents;
+static uint64_t response_contents_next;
+static const size_t response_content_most = 123u << 20;    // WebView2 gives none of a larger one
+// Of all responses that applications hold, the contents of the latest are kept
+static const size_t response_contents_most = 256u << 20;
+static std::atomic<size_t> response_contents_size{0};
+
+// (with response_contents_lock held)
+static void response_contents_trim() {
+  for (auto it = response_contents.begin(); it != response_contents.end() && response_contents_size > response_contents_most; ++it) {
+    ResponseContent& c = *it->second;
+    std::lock_guard<std::mutex> lock(c.lock);
+    if (!c.complete || !c.waiting.empty() || c.data.empty()) continue;
+    hlog("response_content_forget view=%u content=%llu size=%zu", c.view, (unsigned long long)it->first, c.data.size());
+    c.clear();
+    c.failed = true;
+  }
+}
+
+void ResponseContent::clear() {
+  response_contents_size -= data.size();
+  std::string().swap(data);
+}
+
+static void response_content_reply(ResponseContent& c, uint32_t req) {
+  if (c.failed) send_msg(make_msg(WV2_RESPONSE_CONTENT_RESULT, c.view, req, {"0"}));
+  else if (c.none) send_msg(make_msg(WV2_RESPONSE_CONTENT_RESULT, c.view, req, {"2"}));
+  else send_msg(make_msg(WV2_RESPONSE_CONTENT_RESULT, c.view, req, {"1", c.data}));
+}
+static void response_content_asked(uint32_t view, uint32_t req, uint64_t id) {
+  std::shared_ptr<ResponseContent> c;
+  {
+    std::lock_guard<std::mutex> lock(response_contents_lock);
+    auto it = response_contents.find(id);
+    if (it != response_contents.end() && it->second->view == view) c = it->second;
+  }
+  if (!c) {
+    send_msg(make_msg(WV2_RESPONSE_CONTENT_RESULT, view, req, {"0"}));
+    return;
+  }
+  std::lock_guard<std::mutex> lock(c->lock);
+  if (c->complete || c->none) response_content_reply(*c, req);
+  else c->waiting.push_back(req);
+}
+static void response_content_complete(const std::shared_ptr<ResponseContent>& c, bool ok) {
+  std::lock_guard<std::mutex> lock(c->lock);
+  if (c->complete) return;
+  c->complete = true;
+  c->failed = !ok && !c->none;
+  for (uint32_t req : c->waiting) response_content_reply(*c, req);
+  c->waiting.clear();
+}
+static void response_content_drop(uint64_t id) {
+  std::lock_guard<std::mutex> lock(response_contents_lock);
+  auto it = response_contents.find(id);
+  if (it == response_contents.end()) return;
+  {
+    std::lock_guard<std::mutex> content(it->second->lock);
+    if (it->second->waiting.empty()) {   // otherwise it goes once it was given
+      it->second->dropped = true;
+      it->second->clear();
+    }
+  }
+  response_contents.erase(it);
+}
+static void response_contents_end(uint32_t view) {   // the WebView is gone
+  std::lock_guard<std::mutex> lock(response_contents_lock);
+  for (auto it = response_contents.begin(); it != response_contents.end();)
+    if (it->second->view == view) it = response_contents.erase(it);
+    else ++it;
+}
+
+// Passes the content on as it comes, and keeps a copy
+class ContentKeeper : public CefResponseFilter {
  public:
-  ResourceRequestHandler(uint32_t view, bool intercept) : view_(view), intercept_(intercept) {}
+  explicit ContentKeeper(std::shared_ptr<ResponseContent> content) : content_(std::move(content)) {}
+  bool InitFilter() override { return true; }
+  FilterStatus Filter(void* in, size_t in_size, size_t& read, void* out, size_t out_size, size_t& written) override {
+    read = written = std::min(in ? in_size : 0, out_size);
+    if (!read) return RESPONSE_FILTER_DONE;
+    memcpy(out, in, read);
+    std::lock_guard<std::mutex> lock(content_->lock);
+    if (!content_->dropped && !content_->none) {
+      if (content_->data.size() + read > response_content_most) {
+        content_->none = true;
+        content_->clear();
+      } else {
+        content_->data.append(static_cast<char*>(in), read);
+        response_contents_size += read;
+      }
+    }
+    return read < in_size ? RESPONSE_FILTER_NEED_MORE_DATA : RESPONSE_FILTER_DONE;
+  }
+
+ private:
+  std::shared_ptr<ResponseContent> content_;
+  IMPLEMENT_REFCOUNTING(ContentKeeper);
+};
+
+// What the handlers of the application's requests and of its virtual hosts share
+class ResponseReporter : public CefResourceRequestHandler {
+ public:
+  explicit ResponseReporter(uint32_t view) : view_(view) {}
+  void OnResourceRedirect(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
+                          CefRefPtr<CefResponse> response, CefString&) override {
+    report(request, response, false);
+  }
+  bool OnResourceResponse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
+                          CefRefPtr<CefResponse> response) override {
+    report(request, response, true);
+    return false;
+  }
+  CefRefPtr<CefResponseFilter> GetResourceResponseFilter(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                                                         CefRefPtr<CefRequest>, CefRefPtr<CefResponse>) override {
+    return content_ && !content_->none ? new ContentKeeper(content_) : nullptr;
+  }
+  void OnResourceLoadComplete(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest>,
+                              CefRefPtr<CefResponse>, URLRequestStatus status, int64_t) override {
+    if (!content_) return;
+    response_content_complete(content_, status == UR_SUCCESS);
+    content_.reset();
+    if (response_contents_size <= response_contents_most) return;
+    std::lock_guard<std::mutex> lock(response_contents_lock);
+    response_contents_trim();
+  }
+
+ protected:
+  uint32_t view_;
+  // on the IO thread, with state_lock held
+  View* view() {
+    auto it = views.find(view_);
+    return it != views.end() ? it->second : nullptr;
+  }
+
+ private:
+  void report(CefRefPtr<CefRequest> request, CefRefPtr<CefResponse> response, bool has_content) {
+    CEF_REQUIRE_IO_THREAD();
+    if (!request || !response) return;
+    {
+      std::lock_guard<std::recursive_mutex> state(state_lock);
+      View* v = view();
+      if (!v || !(v->event_flags & 128)) return;
+    }
+    CefRequest::HeaderMap sent;
+    CefResponse::HeaderMap got;
+    request->GetHeaderMap(sent);
+    response->GetHeaderMap(got);
+    std::string body;
+    bool has_body = request_body(request, &body);
+    auto content = std::make_shared<ResponseContent>();
+    content->view = view_;
+    content->complete = !has_content;
+    content->failed = !has_content;   // a redirect has none
+    // (a download goes to the application as one, not here)
+    content->none = strncasecmp(response->GetHeaderByName("Content-Disposition").ToString().c_str(), "attachment", 10) == 0;
+    uint64_t id;
+    {
+      std::lock_guard<std::recursive_mutex> state(state_lock);
+      if (!view()) return;    // closed meanwhile: nobody would drop the content
+      std::lock_guard<std::mutex> lock(response_contents_lock);
+      id = ++response_contents_next;
+      response_contents[id] = content;
+    }
+    if (content_) response_content_complete(content_, false);
+    content_ = has_content ? content : nullptr;
+    hlog("resource_response view=%u url=%s status=%d content=%llu", view_, request->GetURL().ToString().c_str(),
+         response->GetStatus(), (unsigned long long)id);
+    send_msg(make_msg(WV2_RESOURCE_RESPONSE, view_, 0,
+        {request->GetURL().ToString(), request->GetMethod().ToString(), header_map_text(sent),
+         std::to_string(response->GetStatus()), response->GetStatusText().ToString(), header_map_text(got),
+         std::to_string(id), has_body ? "1" : "0", body}));
+  }
+  std::shared_ptr<ResponseContent> content_;
+};
+
+class ResourceRequestHandler : public ResponseReporter {
+ public:
+  ResourceRequestHandler(uint32_t view, bool intercept) : ResponseReporter(view), intercept_(intercept) {}
   // WebResourceRequested is raised before the request starts: a response the application
   // sets is served, and without one the request goes to the network as the application
   // left it (address, method, headers), as with WebView2
@@ -9500,10 +9767,13 @@ class ResourceRequestHandler : public CefResourceRequestHandler {
     }
     auto answer = std::make_shared<ResourceAnswer>();
     answer_ = answer;
+    std::string body;
+    bool has_body = request_body(request, &body);
     hlog("resource_ask view=%u url=%s", view_, url.c_str());
     request_async(make_msg(WV2_RESOURCE_REQUEST, view_, 0,
                            {url, method, header_map_text(headers),
-                            std::to_string(web_resource_context_for_type(request->GetResourceType()))}),
+                            std::to_string(web_resource_context_for_type(request->GetResourceType())),
+                            has_body ? "1" : "0", body}),
                   [answer, request, callback, url, method, view = view_](const Msg& reply) {
                     {
                       std::lock_guard<std::mutex> lock(answer->lock);
@@ -9531,32 +9801,8 @@ class ResourceRequestHandler : public CefResourceRequestHandler {
     }
     return new WineResourceHandler(answer_);
   }
-  void OnResourceLoadComplete(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
-                              CefRefPtr<CefRequest> request, CefRefPtr<CefResponse> response,
-                              URLRequestStatus, int64_t) override {
-    CEF_REQUIRE_IO_THREAD();
-    std::lock_guard<std::recursive_mutex> state(state_lock);
-    View* v = view();
-    if (!v || !request || !(v->event_flags & 128)) return;
-    CefRequest::HeaderMap req_hm;
-    request->GetHeaderMap(req_hm);
-    int status = 0;
-    std::string reason, resp_headers;
-    if (response) {
-      status = response->GetStatus();
-      reason = response->GetStatusText().ToString();
-      CefResponse::HeaderMap resp_hm;
-      response->GetHeaderMap(resp_hm);
-      resp_headers = header_map_text(resp_hm);
-    }
-    hlog("resource_load_complete url=%s status=%d", request->GetURL().ToString().c_str(), status);
-    send_msg(make_msg(WV2_RESOURCE_LOAD_COMPLETE, view_, 0,
-        {request->GetURL().ToString(), request->GetMethod().ToString(), header_map_text(req_hm),
-         std::to_string(status), reason, resp_headers}));
-  }
-
  private:
-  // the address, method and headers the application left on a request it did not answer
+  // the address, method, headers and body the application left on a request it did not answer
   static std::mutex& rewritten_lock() { static std::mutex m; return m; }
   static std::multiset<std::pair<uint32_t, std::string>>& rewritten() {
     static std::multiset<std::pair<uint32_t, std::string>> s;
@@ -9590,46 +9836,24 @@ class ResourceRequestHandler : public CefResourceRequestHandler {
     CefRequest::HeaderMap old_map;
     request->GetHeaderMap(old_map);
     if (map != old_map) request->SetHeaderMap(map);
+    if (reply.fields.size() > 5 && reply.num(4)) {
+      CefRefPtr<CefPostData> post = CefPostData::Create();
+      if (!reply.str(5).empty()) {
+        CefRefPtr<CefPostDataElement> element = CefPostDataElement::Create();
+        element->SetToBytes(reply.str(5).size(), reply.str(5).data());
+        post->AddElement(element);
+      }
+      request->SetPostData(post);
+    }
   }
-  uint32_t view_;
   bool intercept_;
   std::shared_ptr<ResourceAnswer> answer_;
-  // on the IO thread, with state_lock held
-  View* view() {
-    auto it = views.find(view_);
-    return it != views.end() ? it->second : nullptr;
-  }
   IMPLEMENT_REFCOUNTING(ResourceRequestHandler);
 };
 
-class VirtualHostResourceRequestHandler : public CefResourceRequestHandler {
+class VirtualHostResourceRequestHandler : public ResponseReporter {
  public:
-  VirtualHostResourceRequestHandler(uint32_t view, std::string root) : view_(view), root_(std::move(root)) {}
-  void OnResourceLoadComplete(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
-                              CefRefPtr<CefRequest> request, CefRefPtr<CefResponse> response,
-                              URLRequestStatus, int64_t) override {
-    if (!request) return;
-    CEF_REQUIRE_IO_THREAD();
-    std::lock_guard<std::recursive_mutex> state(state_lock);
-    auto vit = views.find(view_);
-    View* v = vit != views.end() ? vit->second : nullptr;
-    if (!v || !(v->event_flags & 128)) return;
-    CefRequest::HeaderMap req_hm;
-    request->GetHeaderMap(req_hm);
-    int status = 0;
-    std::string reason, resp_headers;
-    if (response) {
-      status = response->GetStatus();
-      reason = response->GetStatusText().ToString();
-      CefResponse::HeaderMap resp_hm;
-      response->GetHeaderMap(resp_hm);
-      resp_headers = header_map_text(resp_hm);
-    }
-    hlog("vhost_load_complete url=%s status=%d", request->GetURL().ToString().c_str(), status);
-    send_msg(make_msg(WV2_RESOURCE_LOAD_COMPLETE, view_, 0,
-        {request->GetURL().ToString(), request->GetMethod().ToString(), header_map_text(req_hm),
-         std::to_string(status), reason, resp_headers}));
-  }
+  VirtualHostResourceRequestHandler(uint32_t view, std::string root) : ResponseReporter(view), root_(std::move(root)) {}
   CefRefPtr<CefResourceHandler> GetResourceHandler(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                                                    CefRefPtr<CefRequest> request) override {
     std::string url = request->GetURL().ToString();
@@ -9672,7 +9896,6 @@ class VirtualHostResourceRequestHandler : public CefResourceRequestHandler {
     return new CefStreamResourceHandler(mime, stream);
   }
  private:
-  uint32_t view_;
   std::string root_;
   IMPLEMENT_REFCOUNTING(VirtualHostResourceRequestHandler);
 };
@@ -10237,7 +10460,8 @@ static CefRefPtr<CefResourceRequestHandler> create_view_resource_request_handler
     if (it == views.end()) return nullptr;
     std::string bare = url.substr(0, url.find('#'));
     for (const auto& f : it->second->filters)
-      if (resource_context_match(f.context, context) && resource_filter_match(f.pattern.c_str(), bare.c_str())) {
+      // (requests of shared and service workers do not come here)
+      if ((f.kinds & 1) && resource_context_match(f.context, context) && resource_filter_match(f.pattern.c_str(), bare.c_str())) {
         intercept = true;
         break;
       }
@@ -12218,6 +12442,12 @@ class DnrResourceRequestHandler : public CefResourceRequestHandler {
     CefRefPtr<CefResourceRequestHandler> del = delegate(request);
     return del ? del->OnResourceResponse(browser, frame, request, response) : false;
   }
+  CefRefPtr<CefResponseFilter> GetResourceResponseFilter(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                                                         CefRefPtr<CefRequest> request,
+                                                         CefRefPtr<CefResponse> response) override {
+    CefRefPtr<CefResourceRequestHandler> del = delegate(request);
+    return del ? del->GetResourceResponseFilter(browser, frame, request, response) : nullptr;
+  }
  private:
   // one handler for the request's address: it keeps the application's answer between its calls
   CefRefPtr<CefResourceRequestHandler> delegate(CefRefPtr<CefRequest> request) {
@@ -12763,6 +12993,7 @@ class Client : public CefClient,
                public CefLoadHandler,
                public CefRequestHandler,
                public CefKeyboardHandler,
+               public CefCommandHandler,
                public CefFocusHandler,
                public CefContextMenuHandler,
                public CefJSDialogHandler,
@@ -12779,6 +13010,7 @@ class Client : public CefClient,
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
+  CefRefPtr<CefCommandHandler> GetCommandHandler() override { return this; }
   CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
@@ -12831,6 +13063,10 @@ class Client : public CefClient,
   }
 
   // CefLifeSpanHandler
+  void OnBeforeDevToolsPopup(CefRefPtr<CefBrowser>, CefWindowInfo&, CefRefPtr<CefClient>& client,
+                             CefBrowserSettings&, CefRefPtr<CefDictionaryValue>&, bool*) override {
+    client = new DevToolsClient;
+  }
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     View* v = view();
     if (!v) return;
@@ -13450,6 +13686,7 @@ class Client : public CefClient,
     {
       std::lock_guard<std::recursive_mutex> state(state_lock);
       views.erase(view_);
+      response_contents_end(view_);
       nav_gates_remove(view_);
       delete v;
     }
@@ -13552,6 +13789,7 @@ class Client : public CefClient,
       }
       hlog("load_start view=%u id=%llu", view_, (unsigned long long)v->nav_current);
       send_msg(make_msg(WV2_CONTENT_LOADING, view_, 0, {"0", std::to_string(v->nav_current)}));
+      if (v->browser) zoom_new_page(v);
     }
   }
   void frame_nav_complete(uint32_t frame, uint64_t id, bool ok, int status) {
@@ -13668,6 +13906,8 @@ class Client : public CefClient,
     v->nav_pending = v->nav_current = 0;
     hlog("load_error view=%u error=%d url=%s id=%llu", view_, (int)error, frame->GetURL().ToString().c_str(),
          (unsigned long long)id);
+    // CEF gives no address change for a page that failed: the error page stands for its address
+    send_msg(make_msg(WV2_SOURCE_CHANGED, view_, 0, {unmap_file_url(failed_url.ToString())}));
     send_msg(make_msg(WV2_CONTENT_LOADING, view_, 0, {"1", std::to_string(id)}));
     nav_complete(id, false, error);
   }
@@ -14026,9 +14266,64 @@ class Client : public CefClient,
                       &reply, 5000))
       return false;
     if (reply.num(0)) return true;                  // the application handled it
-    return !v->accelerator_keys && (e.modifiers & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_ALT_DOWN)) &&
-           e.windows_key_code != 'C' && e.windows_key_code != 'V' && e.windows_key_code != 'X' &&
-           e.windows_key_code != 'A' && e.windows_key_code != 'Z' && e.windows_key_code != 'Y';
+    // otherwise the page gets it, and the browser if the page does not use it and the application
+    // allows that
+    if (!(v = view())) return false;
+    bool browser_key = reply.fields.size() > 1 ? reply.num(1) != 0 : v->accelerator_keys;
+    if (browser_key) v->page_only_keys.erase(e.windows_key_code);
+    else v->page_only_keys.insert(e.windows_key_code);
+    return false;
+  }
+  // The page did not use the key: true keeps the browser from doing so
+  bool OnKeyEvent(CefRefPtr<CefBrowser>, const CefKeyEvent& e, CefEventHandle) override {
+    View* v = view();
+    return v && e.type == KEYEVENT_RAWKEYDOWN && v->page_only_keys.count(e.windows_key_code);
+  }
+
+  // CefCommandHandler: what the browser is about to do for a key, or for the wheel with Ctrl
+  bool OnChromeCommand(CefRefPtr<CefBrowser> browser, int command, cef_window_open_disposition_t) override {
+    static const std::set<int> devtools = {
+        cef_id_for_command_id_name("IDC_DEV_TOOLS"), cef_id_for_command_id_name("IDC_DEV_TOOLS_CONSOLE"),
+        cef_id_for_command_id_name("IDC_DEV_TOOLS_DEVICES"), cef_id_for_command_id_name("IDC_DEV_TOOLS_INSPECT"),
+        cef_id_for_command_id_name("IDC_DEV_TOOLS_TOGGLE")};
+    static const int zoom_plus = cef_id_for_command_id_name("IDC_ZOOM_PLUS"),
+                     zoom_minus = cef_id_for_command_id_name("IDC_ZOOM_MINUS"),
+                     zoom_normal = cef_id_for_command_id_name("IDC_ZOOM_NORMAL");
+    View* v = view();
+    if (!v || v->hidden_extension_tab) return false;
+    hlog("browser_command view=%u id=%d", view_, command);
+    if (devtools.count(command)) return !v->devtools_enabled;
+    // Chromium's own windows, tabs and pages, like a new window for Ctrl+N, history, downloads,
+    // bookmarks or the task manager: a WebView has none
+    int base = command - (cef_id_for_command_id_name("IDC_NEW_WINDOW") - IDC_NEW_WINDOW);
+    if ((base >= 34000 && base < 35000) || (base >= 40000 && base < 50000)) return true;
+    // the home page, bookmarks, a page's source in a tab, the address and tool bars
+    if (base == IDC_HOME || base == IDC_OPEN_CURRENT_URL || base == IDC_BOOKMARK_THIS_TAB || base == IDC_VIEW_SOURCE ||
+        (base >= 39000 && base < 40000))
+      return true;
+    if (command != zoom_plus && command != zoom_minus && command != zoom_normal) return false;
+    if (!v->zoom_control) return true;
+    CefPostTask(TID_UI, base::BindOnce(&Client::zoom_report, this));   // once it is done
+    if (command != zoom_normal) return false;
+    browser->GetHost()->SetZoomLevel(v->zoom_level);   // the application's zoom, not Chromium's default
+    return true;
+  }
+  void zoom_report() {
+    View* v = view();
+    if (!v || !v->browser) return;
+    double level = v->browser->GetHost()->GetZoomLevel();
+    if (fabs(level - v->zoom_reported) < 1e-4) return;
+    v->zoom_reported = level;
+    char factor[32];
+    snprintf(factor, sizeof(factor), "%.6g", pow(1.2, level));
+    hlog("zoom_changed view=%u factor=%s", view_, factor);
+    send_msg(make_msg(WV2_ZOOM_CHANGED, view_, 0, {factor}));
+  }
+  // A new page has the application's zoom, whatever Chromium remembers for its site
+  void zoom_new_page(View* v) {
+    CefRefPtr<CefBrowserHost> host = v->browser->GetHost();
+    if (fabs(host->GetZoomLevel() - v->zoom_level) >= 1e-4) host->SetZoomLevel(v->zoom_level);
+    zoom_report();
   }
 
   // CefFocusHandler
@@ -14043,6 +14338,14 @@ class Client : public CefClient,
                            CefRefPtr<CefMenuModel> model) override {
     View* v = view();
     if (!v) return;
+    v->menu_x = params->GetXCoord();
+    v->menu_y = params->GetYCoord();
+    if (!v->devtools_enabled) {
+      static const int inspect = cef_id_for_command_id_name("IDC_CONTENT_CONTEXT_INSPECTELEMENT");
+      model->Remove(inspect);
+      size_t n = model->GetCount();
+      if (n && model->GetTypeAt(n - 1) == MENUITEMTYPE_SEPARATOR) model->RemoveAt(n - 1);
+    }
     if (!v->context_menus) {
       v->extension_menu_icons.clear();
       v->context_menu_actions.clear();
@@ -15141,10 +15444,71 @@ static bool page_window_event(const XEvent& ev) {
   return true;
 }
 
+// IsStatusBarEnabled: Chromium's status bar is a small window of its own at the lower left of the
+// page, which CEF can only turn off when it creates the browser. While a WebView's is off, it is
+// taken off the screen as soon as it is shown.
+static std::set<::Window> status_bar_off;    // the windows of these WebViews; parents_lock
+
+static void status_bar_set(::Window parent, bool on) {
+  std::lock_guard<std::mutex> lock(parents_lock);
+  if (on) status_bar_off.erase(parent);
+  else status_bar_off.insert(parent);
+  XSelectInput(watch_display, DefaultRootWindow(watch_display), status_bar_off.empty() ? 0 : SubstructureNotifyMask);
+  XFlush(watch_display);
+}
+
+static std::vector<unsigned char> window_property(::Window win, const char* name, Atom type) {
+  Atom actual;
+  int format;
+  unsigned long count = 0, left;
+  unsigned char* data = nullptr;
+  std::vector<unsigned char> out;
+  if (XGetWindowProperty(watch_display, win, XInternAtom(watch_display, name, False), 0, 64, False, type, &actual,
+                         &format, &count, &left, &data) == Success && data && actual == type)
+    out.assign(data, data + count * (format == 32 ? sizeof(long) : format / 8));
+  if (data) XFree(data);
+  return out;
+}
+
+static void status_bar_shown(const XMapEvent& ev) {
+  if (!ev.override_redirect) return;
+  std::vector<unsigned char> pid = window_property(ev.window, "_NET_WM_PID", XA_CARDINAL),
+                             type = window_property(ev.window, "_NET_WM_WINDOW_TYPE", XA_ATOM);
+  if (pid.size() < sizeof(long) || type.size() < sizeof(long)) return;
+  if (*reinterpret_cast<long*>(pid.data()) != getpid() ||
+      *reinterpret_cast<Atom*>(type.data()) != XInternAtom(watch_display, "_NET_WM_WINDOW_TYPE_NOTIFICATION", False))
+    return;
+  ::Window root = DefaultRootWindow(watch_display), child;
+  XWindowAttributes bar, page;
+  if (!XGetWindowAttributes(watch_display, ev.window, &bar)) return;
+  std::lock_guard<std::mutex> lock(parents_lock);
+  for (::Window parent : status_bar_off) {
+    int x, y;
+    if (!XGetWindowAttributes(watch_display, parent, &page) ||
+        !XTranslateCoordinates(watch_display, parent, root, 0, 0, &x, &y, &child))
+      continue;
+    // One line high, in a lower corner. It moves down out of the way of the pointer. (Lists of a
+    // page's fields are such windows too, but are where their field is.)
+    bool corner = std::abs(bar.x - x) <= 8 || std::abs(bar.x + bar.width - (x + page.width)) <= 8;
+    int below = bar.y + bar.height - (y + page.height);
+    if (!corner || bar.height > 64 || below < -8 || below > bar.height + 8) continue;
+    hlog("status_bar_hidden window=%lx", ev.window);
+    XUnmapWindow(watch_display, ev.window);
+    XFlush(watch_display);
+    return;
+  }
+}
+
 static void watch_parents() {
   for (;;) {
     XEvent ev;
     XNextEvent(watch_display, &ev);
+    if (ev.xany.window == DefaultRootWindow(watch_display) &&
+        (ev.type == MapNotify || ev.type == UnmapNotify || ev.type == ConfigureNotify || ev.type == CreateNotify ||
+         ev.type == DestroyNotify || ev.type == ReparentNotify || ev.type == GravityNotify || ev.type == CirculateNotify)) {
+      if (ev.type == MapNotify) status_bar_shown(ev.xmap);
+      continue;
+    }
     if (page_window_event(ev)) continue;
     if (ev.type == Expose) {
       bool is_menu = false;
@@ -15734,6 +16098,8 @@ static void handle_msg(Msg m) {
 
   auto it = views.find(m.view);
   View* v = it == views.end() ? nullptr : it->second;
+  if (m.type == WV2_RESPONSE_CONTENT) return response_content_asked(m.view, m.req, strtoull(m.str(0).c_str(), nullptr, 10));
+  if (m.type == WV2_RESPONSE_CONTENT_DROP) return response_content_drop(strtoull(m.str(0).c_str(), nullptr, 10));
   if (!v || !v->browser) return;
   CefRefPtr<CefBrowserHost> host = v->browser->GetHost();
 
@@ -15742,6 +16108,7 @@ static void handle_msg(Msg m) {
       hlog("close view=%u", m.view);
       std::lock_guard<std::mutex> lock(parents_lock);
       parents.erase(v->parent_xid);
+      status_bar_off.erase(v->parent_xid);
       host->CloseBrowser(true);
       break;
     }
@@ -15839,14 +16206,16 @@ static void handle_msg(Msg m) {
     case WV2_ADD_RESOURCE_FILTER: {
       hlog("add_resource_filter view=%u filter=%s", m.view, m.str(0).c_str());
       std::lock_guard<std::mutex> lock(filters_lock);
-      v->filters.push_back({m.str(0), m.fields.size() > 1 ? static_cast<int>(m.num(1)) : 0});
+      v->filters.push_back({m.str(0), m.fields.size() > 1 ? static_cast<int>(m.num(1)) : 0,
+                            m.fields.size() > 2 ? static_cast<uint32_t>(m.num(2)) : ~0u});
       break;
     }
     case WV2_REMOVE_RESOURCE_FILTER: {
       std::lock_guard<std::mutex> lock(filters_lock);
       int context = m.fields.size() > 1 ? static_cast<int>(m.num(1)) : 0;
       for (auto f = v->filters.begin(); f != v->filters.end(); ++f)
-        if (f->pattern == m.str(0) && f->context == context) {
+        if (f->pattern == m.str(0) && f->context == context &&
+            (m.fields.size() < 3 || f->kinds == static_cast<uint32_t>(m.num(2)))) {
           v->filters.erase(f);
           break;
         }
@@ -15857,10 +16226,20 @@ static void handle_msg(Msg m) {
       v->accelerator_keys = m.num(1) != 0;
       if (m.fields.size() >= 5) {
         bool web_messages = m.num(3) != 0, host_objects = m.num(4) != 0;
+        bool error_page = v->error_page, pinch_zoom = v->pinch_zoom;
+        if (m.fields.size() >= 9) {
+          v->devtools_enabled = m.num(5) != 0;
+          v->zoom_control = m.num(6) != 0;
+          error_page = m.num(7) != 0;
+          pinch_zoom = m.num(8) != 0;
+        }
+        if (m.fields.size() >= 10) status_bar_set(v->parent_xid, m.num(9) != 0);
         v->script_enabled = m.num(2) != 0;
         v->host_objects_allowed = host_objects;
-        if (web_messages != v->web_messages) {
+        if (web_messages != v->web_messages || error_page != v->error_page || pinch_zoom != v->pinch_zoom) {
           v->web_messages = web_messages;
+          v->error_page = error_page;
+          v->pinch_zoom = pinch_zoom;
           register_bootstrap(v);  // takes effect in new documents
           std::vector<std::string> sessions;
           for (const auto& kv : v->frame_sessions) sessions.push_back(kv.first);
@@ -15982,7 +16361,17 @@ static void handle_msg(Msg m) {
       mgr->DeleteCookies(CefString(m.str(0).c_str()), CefString(m.str(1).c_str()), nullptr);
       break;
     }
-    case WV2_SET_ZOOM: host->SetZoomLevel(strtod(m.str(0).c_str(), nullptr)); break;
+    case WV2_SET_ZOOM: {
+      // Chromium's range; the application hears of the factor it gets instead of one outside
+      static const double low = log(0.25) / log(1.2), high = log(5.0) / log(1.2);
+      double wanted = strtod(m.str(0).c_str(), nullptr);
+      v->zoom_level = std::min(std::max(wanted, low), high);
+      host->SetZoomLevel(v->zoom_level);
+      v->zoom_reported = v->zoom_level;
+      if (fabs(wanted - v->zoom_level) >= 1e-4)
+        send_msg(make_msg(WV2_ZOOM_CHANGED, v->id, 0, {wanted < low ? "0.25" : "5"}));
+      break;
+    }
     case WV2_SET_BACKGROUND: {
       unsigned int argb = static_cast<unsigned int>(strtoul(m.str(0).c_str(), nullptr, 10));
       hlog("set_background view=%u argb=%08x", m.view, argb);
@@ -16047,9 +16436,7 @@ static void handle_msg(Msg m) {
       break;
     }
     case WV2_OPEN_DEVTOOLS: {
-      CefWindowInfo info;
-      CefBrowserSettings settings;
-      host->ShowDevTools(info, nullptr, settings, CefPoint());
+      devtools_window_open(host, 0, 0);
       break;
     }
     case WV2_POST_MESSAGE: {

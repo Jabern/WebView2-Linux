@@ -222,23 +222,24 @@ void controller_got_focus( struct controller *controller )
     if (GetFocus() != controller->window) SetFocus( controller->window );
 }
 
-BOOL controller_accelerator_key( struct controller *controller, const struct msg *msg )
+/* browser_key: whether the browser may use the key, if the application did not handle it */
+BOOL controller_accelerator_key( struct controller *controller, const struct msg *msg, BOOL *browser_key )
 {
     ICoreWebView2AcceleratorKeyPressedEventArgs *args;
     BOOL handled = FALSE, down = msg_int( msg, 0 ) != 0;
     INT64 key = msg_int( msg, 1 ), modifiers = msg_int( msg, 2 );
 
+    *browser_key = controller->webview && webview_browser_accelerators( controller->webview );
     if (event_has_handlers( &controller->accelerator_key_pressed ) &&
-        (args = accelerator_args_create( msg_int( msg, 0 ), key, modifiers, msg_int( msg, 3 ) )))
+        (args = accelerator_args_create( msg_int( msg, 0 ), key, modifiers, msg_int( msg, 3 ), *browser_key )))
     {
         event_invoke( &controller->accelerator_key_pressed, controller_sender( controller ), (IUnknown *)args );
-        handled = accelerator_args_handled( args );
+        handled = accelerator_args_handled( args, browser_key );
         ICoreWebView2AcceleratorKeyPressedEventArgs_Release( args );
     }
     if (handled) return TRUE;
     /* Ctrl+S is the browser's Save As, as in Edge */
-    if (key == 'S' && modifiers == WV2_MOD_CONTROL && controller->webview &&
-        webview_browser_accelerators( controller->webview ))
+    if (key == 'S' && modifiers == WV2_MOD_CONTROL && controller->webview && *browser_key)
     {
         if (down) webview_save_as_key( controller->webview );
         return TRUE;
@@ -348,11 +349,25 @@ static void controller_message_dispatch( struct controller *controller, struct m
         }
         return;
     }
+    case WV2_ZOOM_CHANGED:
+    {
+        char *text = msg_str( msg, 0 );
+        double zoom = text ? strtod( text, NULL ) : 0;
+        free( text );
+        if (zoom <= 0 || zoom == controller->zoom) return;
+        controller->zoom = zoom;
+        event_invoke( &controller->zoom_factor_changed, controller_sender( controller ), NULL );
+        return;
+    }
     case WV2_ACCELERATOR_KEY:
+    {
+        BOOL browser_key;
         msg_start( &w, WV2_REPLY, msg->view, msg->req );
-        msg_add_int( &w, controller_accelerator_key( controller, msg ) );
+        msg_add_int( &w, controller_accelerator_key( controller, msg, &browser_key ) );
+        msg_add_int( &w, browser_key );
         host_send( controller->host, &w );
         return;
+    }
     }
     if (controller->webview) webview_handle_message( controller->webview, msg );
     else if (msg->req) host_reply_default( controller->host, msg );   /* the browser may wait for it */
@@ -528,14 +543,13 @@ static HRESULT STDMETHODCALLTYPE controller_put_ZoomFactor( ICoreWebView2Control
 
     TRACE( "iface %p, value %f\n", iface, value );
     if (value <= 0) return E_INVALIDARG;
-    if (value == controller->zoom) return S_OK;
+    /* also the factor it has: the user may have set that one, and now it is the application's */
     controller->zoom = value;
     /* Chromium zoom levels are powers of 1.2 */
     sprintf( level, "%.6f", log( value ) / log( 1.2 ) );
     msg_start( &w, WV2_SET_ZOOM, controller->view, 0 );
     msg_add_str( &w, level );
-    host_send( controller->host, &w );
-    event_invoke( &controller->zoom_factor_changed, controller_sender( controller ), NULL );
+    host_send( controller->host, &w );   /* answers with WV2_ZOOM_CHANGED if it is out of range */
     return S_OK;
 }
 

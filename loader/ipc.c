@@ -251,7 +251,8 @@ static DWORD CALLBACK reader_thread( void *arg )
     struct host_recv_params params;
     struct view_target *target;
     struct msg *msg;
-    char *data;
+    char *data, header[12];
+    BOOL cut;
     HWND window;
 
     SetThreadDescription( GetCurrentThread(), L"wine_webview2_host" );
@@ -260,16 +261,34 @@ static DWORD CALLBACK reader_thread( void *arg )
         params.handle = host->handle;
         params.data = NULL;
         if (WINE_UNIX_CALL( unix_host_recv, &params )) break;
-        if (!(data = malloc( params.size ))) break;
-        params.data = data;
+        cut = FALSE;
+        if (!(data = malloc( params.size )))
+        {
+            /* a large body in a 32-bit application, say: go on with what kind of message it was */
+            ERR( "no memory for a message of %u bytes\n", params.size );
+            if (params.size < sizeof(header)) break;
+            params.size = sizeof(header);
+            cut = TRUE;
+        }
+        params.data = data ? data : header;
         if (WINE_UNIX_CALL( unix_host_recv, &params ))
         {
             free( data );
             break;
         }
-        msg = parse_msg( data, params.size );
+        if (!(msg = parse_msg( params.data, params.size )) && params.size > sizeof(header))
+        {
+            cut = TRUE;
+            msg = parse_msg( params.data, sizeof(header) );
+        }
         free( data );
         if (!msg) continue;
+        if (cut && msg->type != WV2_RESPONSE_CONTENT_RESULT)    /* without its fields that one is a failure */
+        {
+            host_reply_default( host, msg );
+            free( msg );
+            continue;
+        }
         TRACE( "message %u view %u req %u, %u fields\n", msg->type, msg->view, msg->req, msg->count );
 
         if (msg->type == WV2_READY && msg_int( msg, 0 ) != WV2_PROTOCOL_VERSION)

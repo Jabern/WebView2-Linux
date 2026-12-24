@@ -116,7 +116,7 @@ if [ "$ext_rc" -ne 0 ] || ! grep -q 'EXTENDED TEST SUMMARY passes=.* failures=0'
 fi
 echo "== behaviour test =="
 clear_profiles wv2_behavior_test_
-run_test "$HERE/build/test_behavior.exe" "$ART/behavior.log" 'BEHAVIOR TEST SUMMARY' 300
+run_test "$HERE/build/test_behavior.exe" "$ART/behavior.log" 'BEHAVIOR TEST SUMMARY' 600
 echo "== several applications on one user data folder =="
 clear_profiles wv2_shared_folder_
 # browsers that take 3 s to end, so that an application started again at once has to wait

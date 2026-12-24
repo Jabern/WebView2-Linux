@@ -806,7 +806,8 @@ static HRESULT STDMETHODCALLTYPE accel_put_IsBrowserAcceleratorKeyEnabled(
 
 #include "args_accel_vtbl.h"
 
-ICoreWebView2AcceleratorKeyPressedEventArgs *accelerator_args_create( BOOL down, UINT vk, UINT modifiers, BOOL system )
+ICoreWebView2AcceleratorKeyPressedEventArgs *accelerator_args_create( BOOL down, UINT vk, UINT modifiers, BOOL system,
+                                                                        BOOL browser_key )
 {
     struct accel *args;
 
@@ -817,12 +818,14 @@ ICoreWebView2AcceleratorKeyPressedEventArgs *accelerator_args_create( BOOL down,
     args->vk = vk;
     args->modifiers = modifiers;
     args->system = system;
-    args->browser_accelerator = TRUE;
+    args->browser_accelerator = browser_key;
     return (ICoreWebView2AcceleratorKeyPressedEventArgs *)&args->ICoreWebView2AcceleratorKeyPressedEventArgs2_iface;
 }
 
-BOOL accelerator_args_handled( ICoreWebView2AcceleratorKeyPressedEventArgs *iface )
+BOOL accelerator_args_handled( ICoreWebView2AcceleratorKeyPressedEventArgs *iface, BOOL *browser_key )
 {
-    return impl_from_ICoreWebView2AcceleratorKeyPressedEventArgs2(
-            (ICoreWebView2AcceleratorKeyPressedEventArgs2 *)iface )->handled;
+    struct accel *args = impl_from_ICoreWebView2AcceleratorKeyPressedEventArgs2(
+            (ICoreWebView2AcceleratorKeyPressedEventArgs2 *)iface );
+    *browser_key = args->browser_accelerator;
+    return args->handled;
 }

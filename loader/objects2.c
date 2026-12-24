@@ -804,8 +804,8 @@ struct response_view
     ICoreWebView2HttpResponseHeaders *headers;
     int status;
     WCHAR *reason;
-    BYTE *body;
-    UINT body_len;
+    struct webview *webview;    /* holds a reference */
+    char *content;              /* the browser's id for it */
 };
 
 static inline struct response_view *impl_from_ICoreWebView2WebResourceResponseView(
@@ -818,7 +818,8 @@ IMPLEMENT_UNKNOWN( response_view, ICoreWebView2WebResourceResponseView,
 {
     if (object->headers) ICoreWebView2HttpResponseHeaders_Release( object->headers );
     free( object->reason );
-    free( object->body );
+    if (object->webview) webview_response_content_drop( object->webview, object->content );
+    free( object->content );
 }, &IID_ICoreWebView2WebResourceResponseView )
 
 static HRESULT STDMETHODCALLTYPE response_view_get_Headers( ICoreWebView2WebResourceResponseView *iface,
@@ -851,20 +852,14 @@ static HRESULT STDMETHODCALLTYPE response_view_GetContent( ICoreWebView2WebResou
         ICoreWebView2WebResourceResponseViewGetContentCompletedHandler *handler )
 {
     struct response_view *view = impl_from_ICoreWebView2WebResourceResponseView( iface );
-    IStream *stream = NULL;
     if (!handler) return E_POINTER;
-    stream_from_bytes( view->body, view->body_len, &stream );
-    ICoreWebView2WebResourceResponseViewGetContentCompletedHandler_AddRef( handler );
-    ICoreWebView2WebResourceResponseViewGetContentCompletedHandler_Invoke( handler, S_OK, stream );
-    ICoreWebView2WebResourceResponseViewGetContentCompletedHandler_Release( handler );
-    if (stream) IStream_Release( stream );
-    return S_OK;
+    return webview_response_content( view->webview, view->content, (IUnknown *)handler );
 }
 
 #include "extra_response_view_vtbl.h"
 
 HRESULT web_resource_response_view_create( LPCWSTR headers_text, int status, const WCHAR *reason,
-        const void *body, UINT body_len, ICoreWebView2WebResourceResponseView **out )
+        struct webview *webview, const char *content, ICoreWebView2WebResourceResponseView **out )
 {
     struct response_view *view;
     if (!out) return E_POINTER;
@@ -873,18 +868,14 @@ HRESULT web_resource_response_view_create( LPCWSTR headers_text, int status, con
     view->ref = 1;
     view->status = status;
     view->reason = wcsdup( reason ? reason : L"" );
-    if (body_len && body)
-    {
-        view->body = malloc( body_len );
-        if (!view->body) { ICoreWebView2WebResourceResponseView_Release( &view->iface ); return E_OUTOFMEMORY; }
-        memcpy( view->body, body, body_len );
-        view->body_len = body_len;
-    }
-    if (FAILED(web_response_headers_create( headers_text, &view->headers )) || !view->reason)
+    view->content = strdup( content ? content : "" );
+    if (FAILED(web_response_headers_create( headers_text, &view->headers )) || !view->reason || !view->content)
     {
         ICoreWebView2WebResourceResponseView_Release( &view->iface );
         return E_OUTOFMEMORY;
     }
+    view->webview = webview;
+    webview_response_content_hold( webview );
     *out = &view->iface;
     return S_OK;
 }

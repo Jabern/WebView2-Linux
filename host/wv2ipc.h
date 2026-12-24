@@ -20,7 +20,7 @@
 #ifndef WV2IPC_H
 #define WV2IPC_H
 
-#define WV2_PROTOCOL_VERSION 3
+#define WV2_PROTOCOL_VERSION 4
 
 enum wv2_msg
 {
@@ -39,9 +39,10 @@ enum wv2_msg
     WV2_REMOVE_DOCUMENT_SCRIPT, /* id */
     WV2_SET_HOST_OBJECTS,   /* names... */
     WV2_HOST_OBJECT_RESULT, /* req; ok (0/1), JSON result or error message */
-    WV2_ADD_RESOURCE_FILTER,    /* uri pattern, resource context */
-    WV2_REMOVE_RESOURCE_FILTER, /* uri pattern, resource context */
-    WV2_SET_SETTINGS,       /* context menus, accelerator keys, script, web messages, host objects */
+    WV2_ADD_RESOURCE_FILTER,    /* uri pattern, resource context, source kinds */
+    WV2_REMOVE_RESOURCE_FILTER, /* uri pattern, resource context, source kinds */
+    WV2_SET_SETTINGS,       /* context menus, accelerator keys, script, web messages, host objects,
+                               DevTools, zoom control, error page, pinch zoom, status bar */
     WV2_SET_BACKGROUND,     /* ARGB */
     WV2_SET_ZOOM,           /* factor */
     WV2_FOCUS,
@@ -96,9 +97,11 @@ enum wv2_msg
     WV2_SCRIPT_RESULT,      /* req; ok, JSON result or error message */
     WV2_HOST_OBJECT_CALL,   /* req; object, member, JSON array of arguments, frame id, frame origin
                                -> WV2_HOST_OBJECT_RESULT */
-    WV2_RESOURCE_REQUEST,   /* req; url, method, headers -> WV2_REPLY: 1, status, reason, headers, body or 0[, url, method, headers] */
+    WV2_RESOURCE_REQUEST,   /* req; url, method, headers, resource context, has a body, body -> WV2_REPLY: 1, status, reason,
+                               headers, body or 0[, url, method, headers, the application set a body, body] */
     WV2_NEW_WINDOW,         /* req; url, user initiated -> WV2_REPLY: handled */
-    WV2_ACCELERATOR_KEY,    /* req; key down (0/1), Windows virtual key, modifiers, repeat -> WV2_REPLY: handled */
+    WV2_ACCELERATOR_KEY,    /* req; key down (0/1), Windows virtual key, modifiers, repeat -> WV2_REPLY: handled,
+                               whether the browser may use the key */
     WV2_GOT_FOCUS,
     WV2_WEB_MESSAGE,        /* source url, JSON, frame id (0 main) */
     WV2_PROCESS_FAILED,     /* the browser is gone (the loader posts it to itself) */
@@ -126,7 +129,11 @@ enum wv2_msg
     WV2_CLIENT_CERT_REQUEST,/* req; host, port, is proxy -> WV2_REPLY: cancel, handled */
     WV2_LAUNCH_EXTERNAL_URI,/* uri, initiating origin (empty: the application), user initiated,
                                origin of the page in the WebView */
-    WV2_RESOURCE_LOAD_COMPLETE, /* req; url, method, request headers, status, reason, response headers */
+    WV2_RESOURCE_RESPONSE,  /* url, method, request headers, status, reason, response headers, content id,
+                               request has a body, body: the headers of a response are there */
+    WV2_RESPONSE_CONTENT,   /* req; content id -> WV2_RESPONSE_CONTENT_RESULT, once it is complete */
+    WV2_RESPONSE_CONTENT_DROP,   /* content id: the application can no longer ask for it */
+    WV2_RESPONSE_CONTENT_RESULT, /* req; 0 failed or a redirect, 1 content, 2 none to give (too large, a download); bytes */
     WV2_FRAME_NAVIGATION_STARTING, /* req; frame id, url, user initiated, redirect, navigation id -> WV2_REPLY: cancel */
     WV2_FRAME_CONTENT_LOADING,  /* frame id, navigation id */
     WV2_FRAME_NAVIGATION_COMPLETED, /* frame id, success, HTTP status or net error, navigation id */
@@ -152,6 +159,7 @@ enum wv2_msg
     WV2_SET_FRAME_HOST_OBJECTS, /* frame id, names... */
     WV2_CHILD_PROCESS_FAILED,   /* COREWEBVIEW2_PROCESS_FAILED_KIND, _REASON, exit code, then per iframe that
                                    lost its page: name, url */
+    WV2_ZOOM_CHANGED,       /* factor: the user zoomed, a navigation ended that, or a factor out of range was adapted */
 };
 
 /* modifiers of WV2_ACCELERATOR_KEY */

@@ -3108,7 +3108,7 @@ static DWORD WINAPI tiny_server_thread(void* param)
     }
 }
 
-static bool tiny_server_start(TinyServer& server)
+static bool tiny_server_start(TinyServer& server, LPTHREAD_START_ROUTINE thread = tiny_server_thread)
 {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) return false;
@@ -3121,7 +3121,7 @@ static bool tiny_server_start(TinyServer& server)
     int len = sizeof(addr);
     getsockname(server.listener, (sockaddr*)&addr, &len);
     server.port = ntohs(addr.sin_port);
-    CloseHandle(CreateThread(nullptr, 0, tiny_server_thread, &server, 0, nullptr));
+    CloseHandle(CreateThread(nullptr, 0, thread, &server, 0, nullptr));
     return true;
 }
 
@@ -3485,6 +3485,708 @@ static void test_reparent(View& v)
     DestroyWindow(b);
 }
 
+// ---------------------------------------------------------------------------
+// What the user can do with keys and the mouse wheel, and the settings that turn it off: zoom,
+// reload, DevTools, the status bar, the built-in error page. ZoomFactor belongs to the WebView,
+// the user's own zoom ends with the page.
+
+static std::wstring cdp(View& v, const wchar_t* method, const std::wstring& params)
+{
+    bool done = false; std::wstring out;
+    v.webview->CallDevToolsProtocolMethod(method, params.c_str(),
+        Handler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>([&](HRESULT hr, LPCWSTR json) {
+            out = FAILED(hr) ? L"<failed>" : json ? json : L""; done = true; return S_OK; }));
+    if (!wait_until([&]{ return done; }, 5000)) return L"<timeout>";
+    return out;
+}
+static void press(View& v, const wchar_t* key, const wchar_t* code, int vk, int modifiers)
+{
+    wchar_t b[300];
+    for (int up = 0; up < 2; up++) {
+        swprintf(b, 300, L"{\"type\":\"%ls\",\"key\":\"%ls\",\"code\":\"%ls\",\"windowsVirtualKeyCode\":%d,"
+                 L"\"nativeVirtualKeyCode\":%d,\"modifiers\":%d}", up ? L"keyUp" : L"rawKeyDown", key, code, vk, vk, modifiers);
+        cdp(v, L"Input.dispatchKeyEvent", b);
+    }
+}
+static void wheel(View& v, int delta, int modifiers)
+{
+    wchar_t b[200];
+    swprintf(b, 200, L"{\"type\":\"mouseWheel\",\"x\":100,\"y\":100,\"deltaX\":0,\"deltaY\":%d,\"modifiers\":%d}", -delta, modifiers);
+    cdp(v, L"Input.dispatchMouseEvent", b);
+}
+
+// Runs a program of the desktop's, such as xdotool, and waits for it
+static bool run_sh(const std::wstring& command)
+{
+    std::wstring line = L"\"Z:\\bin\\sh\" -c \"" + command + L"\"";
+    std::vector<wchar_t> buffer(line.begin(), line.end());
+    buffer.push_back(0);
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(L"Z:\\bin\\sh", buffer.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) return false;
+    pump_ms(1200);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// How many lines a program of the desktop's prints, -1 if that is not known
+static int count_lines(const std::wstring& command)
+{
+    WCHAR dir[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    std::wstring file = std::wstring(dir) + L"wv2_lines.txt";
+    auto unix_name = (char* (CDECL*)(LPCWSTR))GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "wine_get_unix_file_name");
+    char* path = unix_name ? unix_name(file.c_str()) : nullptr;
+    if (!path) return -1;
+    std::wstring out(path, path + strlen(path));
+    HeapFree(GetProcessHeap(), 0, path);
+    run_sh(command + L" > '" + out + L"' 2>/dev/null");
+    int n = 0, c;
+    FILE* f = _wfopen(file.c_str(), L"r");
+    if (!f) return -1;
+    while ((c = fgetc(f)) != EOF) n += c == '\n';
+    fclose(f);
+    DeleteFileW(file.c_str());
+    return n;
+}
+
+static void test_user_settings(View& v)
+{
+    wprintf(L"== what the user can do, and the settings for it ==\n");
+    EventRegistrationToken token;
+    std::vector<double> zooms;   // ZoomFactor in each ZoomFactorChanged
+    std::vector<std::wstring> order;
+    v.controller->add_ZoomFactorChanged(Handler<ICoreWebView2ZoomFactorChangedEventHandler>(
+        [&](ICoreWebView2Controller* c, IUnknown*) {
+            double z = 0; c->get_ZoomFactor(&z); zooms.push_back(z); order.push_back(L"zoom"); return S_OK; }), &token);
+    v.webview->add_ContentLoading(Handler<ICoreWebView2ContentLoadingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs*) { order.push_back(L"content"); return S_OK; }), &token);
+    v.webview->AddWebResourceRequestedFilter(L"https://*.test/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    v.webview->add_WebResourceRequested(Handler<ICoreWebView2WebResourceRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) {
+            ICoreWebView2WebResourceResponse* r = make_response(200, L"OK", L"Content-Type: text/html",
+                "<title>t</title><body style='margin:0;height:3000px'><a href='https://link.test/hovered' "
+                "style='display:block;height:400px'>link</a><script>window.keys='';window.keep=false;"
+                "addEventListener('keydown',e=>{keys+=e.key+' ';if(keep)e.preventDefault()})</script>");
+            args->put_Response(r); r->Release(); return S_OK; }), &token);
+    auto near_to = [](double a, double b) { return a > b - 0.002 && a < b + 0.002; };
+    auto zoom = [&] { double z = 0; v.controller->get_ZoomFactor(&z); return z; };
+    auto ratio = [&] { return _wtof(exec(v, L"devicePixelRatio").c_str()); };
+    // what the WebView reports, what the page has, and how many events that took
+    auto state = [&](const wchar_t* name, double want, size_t events) {
+        wait_until([&]{ return zooms.size() >= events && near_to(zoom(), want) && near_to(ratio(), want); }, 3000);
+        pump_ms(200);
+        check(near_to(zoom(), want) && near_to(ratio(), want) && zooms.size() == events, name,
+              std::to_wstring(zoom()) + L" page " + std::to_wstring(ratio()) + L" events " + std::to_wstring(zooms.size()));
+        zooms.clear();
+    };
+    auto plus = [&] { press(v, L"=", L"Equal", VK_OEM_PLUS, 2); };
+    auto zero = [&] { press(v, L"0", L"Digit0", '0', 2); };
+    auto starts = [&](const std::function<void()>& act) {   // navigations it starts
+        size_t before = v.navs.size();
+        act();
+        wait_until([&]{ return v.navs.size() > before; }, 1500);
+        pump_ms(400);
+        return v.navs.size() - before;
+    };
+    auto f5 = [&] { press(v, L"F5", L"F5", VK_F5, 0); };
+    v.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+
+    navigate(v, L"https://a.test/1");
+    plus(); state(L"user zoom: Ctrl+Plus is reported", 1.1, 1);
+    zero(); state(L"user zoom: Ctrl+0 is reported", 1, 1);
+    v.controller->put_ZoomFactor(1.5);
+    check(zooms.empty() && near_to(zoom(), 1.5), L"ZoomFactor: reads back at once, without an event");
+    state(L"ZoomFactor: applied without an event", 1.5, 0);
+    plus(); state(L"user zoom: from the application's", 1.75, 1);
+    zero(); state(L"user zoom: Ctrl+0 returns to the application's", 1.5, 1);
+    navigate(v, L"https://b.test/1"); state(L"ZoomFactor: stays on another site, without an event", 1.5, 0);
+    plus(); state(L"user zoom: on the other site", 1.75, 1);
+    order.clear();
+    navigate(v, L"https://a.test/2"); state(L"user zoom: ends with the page", 1.5, 1);
+    check(order.size() >= 2 && order[0] == L"content" && order[1] == L"zoom", L"user zoom: its end comes after ContentLoading");
+    navigate(v, L"https://b.test/2"); state(L"user zoom: not remembered for the site", 1.5, 0);
+    v.controller->put_ZoomFactor(10);
+    check(near_to(zoom(), 10), L"ZoomFactor out of range: reads back until adapted", std::to_wstring(zoom()));
+    state(L"ZoomFactor above the range: 5, with an event", 5, 1);
+    v.controller->put_ZoomFactor(0.05); state(L"ZoomFactor below the range: 0.25, with an event", 0.25, 1);
+    RECT bounds; v.controller->get_Bounds(&bounds);
+    v.controller->SetBoundsAndZoomFactor(bounds, 1); state(L"SetBoundsAndZoomFactor: no event", 1, 0);
+    exec(v, L"keep = true");
+    plus(); state(L"user zoom: not when the page uses the key", 1, 0);
+    check(starts(f5) == 0, L"F5: not when the page uses the key");
+
+    // IsZoomControlEnabled
+    v.settings->put_IsZoomControlEnabled(FALSE);
+    navigate(v, L"https://a.test/3");
+    plus(); state(L"IsZoomControlEnabled FALSE: Ctrl+Plus does nothing", 1, 0);
+    v.controller->put_ZoomFactor(1.25); state(L"IsZoomControlEnabled FALSE: ZoomFactor still works", 1.25, 0);
+    v.controller->put_ZoomFactor(1);
+    bool pointer = _wgetenv(L"WV2_HEADLESS") != nullptr;   // not on somebody's desktop
+    POINT at = {200, 150};
+    ClientToScreen(v.hwnd, &at);
+    std::wstring move = L"xdotool mousemove " + std::to_wstring(at.x) + L" " + std::to_wstring(at.y);
+    const wchar_t* ctrl_wheel = L"xdotool keydown ctrl click 4 keyup ctrl";
+    if (pointer) {
+        SetForegroundWindow(v.hwnd);
+        run_sh(move); run_sh(ctrl_wheel); state(L"IsZoomControlEnabled FALSE: Ctrl+wheel does nothing", 1, 0);
+    }
+    v.settings->put_IsZoomControlEnabled(TRUE);
+    navigate(v, L"https://a.test/4");
+    if (pointer) {
+        run_sh(ctrl_wheel); state(L"user zoom: Ctrl+wheel is reported", 1.1, 1);
+        zero(); state(L"user zoom: and back", 1, 1);
+    }
+
+    // IsStatusBarEnabled
+    ICoreWebView2_12* v12 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_12, (void**)&v12);
+    auto status = [&] { LPWSTR text = nullptr; v12->get_StatusBarText(&text); return take_str(text); };
+    if (pointer) {
+        const wchar_t* shown = L"xdotool search --onlyvisible '.*'";   // every window on the screen
+        for (int on = 1; on >= 0; on--) {
+            std::wstring setting = on ? L"IsStatusBarEnabled TRUE: " : L"IsStatusBarEnabled FALSE: ";
+            v.settings->put_IsStatusBarEnabled(on);
+            navigate(v, on ? L"https://a.test/5" : L"https://a.test/51");
+            run_sh(L"xdotool mousemove_relative 0 300");
+            pump_ms(1500);
+            int before = count_lines(shown);
+            run_sh(L"xdotool mousemove_relative -- 0 -300");
+            int hovering = count_lines(shown);
+            check(before > 0 && hovering == before + on, (setting + (on ? L"a status bar" : L"no status bar")).c_str(),
+                  std::to_wstring(before) + L" windows, then " + std::to_wstring(hovering));
+            check(status() == L"https://link.test/hovered", (setting + L"StatusBarText is the link's address").c_str(), status());
+        }
+        // the list of a field at the foot of the page is a small window as well
+        exec(v, L"document.body.innerHTML = '<input list=l id=i style=\"position:fixed;left:120px;bottom:0\"><datalist id=l>"
+                L"<option>one</datalist>'; 1");
+        pump_ms(500);
+        int closed = count_lines(shown);
+        cdp(v, L"Runtime.evaluate", L"{\"expression\":\"i.focus();i.showPicker()\",\"userGesture\":true}");
+        pump_ms(1000);
+        int open = count_lines(shown);
+        check(open == closed + 1, L"IsStatusBarEnabled FALSE: a field's list is shown",
+              std::to_wstring(closed) + L" windows, then " + std::to_wstring(open));
+        v.settings->put_IsStatusBarEnabled(TRUE);
+    }
+    v12->Release();
+
+    // AreBrowserAcceleratorKeysEnabled
+    check(starts(f5) == 1, L"F5 loads the page again");
+    ICoreWebView2Settings3* s3 = nullptr;
+    v.settings->QueryInterface(IID_ICoreWebView2Settings3, (void**)&s3);
+    s3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+    navigate(v, L"https://a.test/6");
+    check(starts(f5) == 0, L"AreBrowserAcceleratorKeysEnabled FALSE: F5 does nothing");
+    check(starts([&] { press(v, L"r", L"KeyR", 'R', 2); }) == 0, L"AreBrowserAcceleratorKeysEnabled FALSE: nor Ctrl+R");
+    plus(); state(L"AreBrowserAcceleratorKeysEnabled FALSE: nor Ctrl+Plus", 1, 0);
+    std::wstring keys = exec(v, L"keys");
+    check(keys.find(L"r = ") != std::wstring::npos, L"AreBrowserAcceleratorKeysEnabled FALSE: the page gets the keys", keys);
+
+    // IsBrowserAcceleratorKeyEnabled, for one key (Edge reports only keys typed at its window)
+    bool key_seen = false;
+    BOOL key_default = FALSE, key_enabled = FALSE;
+    v.controller->add_AcceleratorKeyPressed(Handler<ICoreWebView2AcceleratorKeyPressedEventHandler>(
+        [&](ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
+            ICoreWebView2AcceleratorKeyPressedEventArgs2* args2 = nullptr;
+            if (FAILED(args->QueryInterface(IID_ICoreWebView2AcceleratorKeyPressedEventArgs2, (void**)&args2)) || !args2)
+                return S_OK;
+            key_seen = true;
+            args2->get_IsBrowserAcceleratorKeyEnabled(&key_default);
+            args2->put_IsBrowserAcceleratorKeyEnabled(key_enabled);
+            args2->Release();
+            return S_OK;
+        }), &token);
+    for (BOOL all : {TRUE, FALSE}) {
+        s3->put_AreBrowserAcceleratorKeysEnabled(all);
+        navigate(v, L"https://a.test/6");
+        key_enabled = !all;
+        size_t loads = starts(f5);
+        if (!key_seen) {   // Edge does not raise the event for such keys
+            check(GetEnvironmentVariableW(L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", nullptr, 0) != 0,
+                  L"IsBrowserAcceleratorKeyEnabled: the event is raised");
+            break;
+        }
+        check(key_default == all, L"IsBrowserAcceleratorKeyEnabled: at first as the setting", std::to_wstring(key_default));
+        check(loads == (all ? 0u : 1u), all ? L"IsBrowserAcceleratorKeyEnabled FALSE: F5 does nothing"
+                                            : L"IsBrowserAcceleratorKeyEnabled TRUE: F5 loads the page again");
+    }
+    v.controller->remove_AcceleratorKeyPressed(token);
+    s3->put_AreBrowserAcceleratorKeysEnabled(TRUE);
+    s3->Release();
+    if (pointer) {
+        const wchar_t* named = L"xdotool search --onlyvisible --name .";
+        int before = count_lines(named);
+        press(v, L"n", L"KeyN", 'N', 2);
+        press(v, L"t", L"KeyT", 'T', 2);
+        press(v, L"h", L"KeyH", 'H', 2);
+        pump_ms(1500);
+        int after = count_lines(named);
+        check(before > 0 && after == before, L"Ctrl+N, Ctrl+T, Ctrl+H: no browser window",
+              std::to_wstring(before) + L" windows, then " + std::to_wstring(after));
+    }
+
+    // IsPinchZoomEnabled
+    ICoreWebView2Settings5* s5 = nullptr;
+    v.settings->QueryInterface(IID_ICoreWebView2Settings5, (void**)&s5);
+    auto touch = [&](const wchar_t* type, int apart) {
+        std::wstring points = apart ? L"{\"x\":" + std::to_wstring(300 - apart) + L",\"y\":300,\"id\":0},{\"x\":" +
+                                      std::to_wstring(340 + apart) + L",\"y\":300,\"id\":1}" : L"";
+        cdp(v, L"Input.dispatchTouchEvent", std::wstring(L"{\"type\":\"") + type + L"\",\"touchPoints\":[" + points + L"]}");
+        pump_ms(16);
+    };
+    for (BOOL on : {TRUE, FALSE}) {
+        s5->put_IsPinchZoomEnabled(on);
+        navigate(v, L"https://a.test/8");
+        pump_ms(300);
+        touch(L"touchStart", 1);
+        for (int d = 10; d < 200; d += 10) touch(L"touchMove", d);
+        touch(L"touchEnd", 0);
+        pump_ms(500);
+        double scale = _wtof(exec(v, L"visualViewport.scale").c_str());
+        check(on ? scale > 1.5 : scale == 1, on ? L"IsPinchZoomEnabled TRUE: two fingers zoom"
+                                                : L"IsPinchZoomEnabled FALSE: two fingers do nothing", std::to_wstring(scale));
+    }
+    s5->put_IsPinchZoomEnabled(TRUE);
+    s5->Release();
+
+    // IsBuiltInErrorPageEnabled
+    const wchar_t* length = L"document.documentElement.outerHTML.length > 1000 ? 'page' : 'blank ' + document.title";
+    navigate(v, L"http://127.0.0.1:1/x");
+    check(exec(v, length) == L"\"page\"", L"IsBuiltInErrorPageEnabled TRUE: an error page", exec(v, length));
+    v.settings->put_IsBuiltInErrorPageEnabled(FALSE);
+    size_t done = v.completed_count();
+    navigate(v, L"http://127.0.0.1:1/y");
+    pump_ms(300);
+    check(exec(v, length) == L"\"blank \"", L"IsBuiltInErrorPageEnabled FALSE: a blank page", exec(v, length));
+    check(v.completed_count() == done + 1 && !v.navs.back().success,
+          L"IsBuiltInErrorPageEnabled FALSE: one NavigationCompleted, not successful");
+    auto source = [&] { LPWSTR text = nullptr; v.webview->get_Source(&text); return take_str(text); };
+    check(source() == L"http://127.0.0.1:1/y", L"a page that failed: Source is its address", source());
+    navigate(v, L"https://a.test/6");
+    check(source() == L"https://a.test/6", L"a page that failed: Source of the page after it, the same as before", source());
+    v.settings->put_IsBuiltInErrorPageEnabled(TRUE);
+
+    // AreDevToolsEnabled: DevTools opens in a window of its own; the WebView stays the page's
+    const wchar_t* where = L"location.href + ' ' + innerWidth";
+    v.settings->put_AreDevToolsEnabled(FALSE);
+    navigate(v, L"https://a.test/7");
+    std::wstring page = exec(v, where);
+    const wchar_t* devtools_search = L"xdotool search --name 'DevTools - a.test/7'";
+    press(v, L"F12", L"F12", VK_F12, 0);
+    pump_ms(1500);
+    int windows = count_lines(devtools_search);
+    check(windows == 0, L"AreDevToolsEnabled FALSE: F12 opens nothing", std::to_wstring(windows));
+    v.webview->OpenDevToolsWindow();
+    pump_ms(2500);
+    windows = count_lines(devtools_search);
+    check(windows > 0, L"AreDevToolsEnabled FALSE: OpenDevToolsWindow still opens it", std::to_wstring(windows));
+    check(exec(v, where) == page, L"OpenDevToolsWindow: the WebView keeps its page", exec(v, where));
+
+    // Inspect in the context menu
+    ICoreWebView2_11* v11 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_11, (void**)&v11);
+    std::vector<std::wstring> items;
+    v11->add_ContextMenuRequested(Handler<ICoreWebView2ContextMenuRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ContextMenuRequestedEventArgs* args) {
+            ICoreWebView2ContextMenuItemCollection* list = nullptr;
+            UINT32 n = 0;
+            args->get_MenuItems(&list);
+            list->get_Count(&n);
+            for (UINT32 i = 0; i < n; i++) {
+                ICoreWebView2ContextMenuItem* item = nullptr;
+                LPWSTR name = nullptr;
+                list->GetValueAtIndex(i, &item);
+                item->get_Name(&name);
+                items.push_back(take_str(name));
+                item->Release();
+            }
+            list->Release();
+            args->put_Handled(TRUE);
+            return S_OK;
+        }), &token);
+    v11->Release();
+    for (BOOL on : {TRUE, FALSE}) {
+        v.settings->put_AreDevToolsEnabled(on);
+        navigate(v, L"https://a.test/9");
+        pump_ms(300);
+        items.clear();
+        for (const wchar_t* type : {L"mousePressed", L"mouseReleased"})
+            cdp(v, L"Input.dispatchMouseEvent", std::wstring(L"{\"type\":\"") + type +
+                L"\",\"x\":300,\"y\":500,\"button\":\"right\",\"clickCount\":1}");
+        wait_until([&]{ return !items.empty(); }, 5000);
+        std::wstring names;
+        for (auto& name : items) names += name + L" ";
+        bool inspect = names.find(L"inspectElement") != std::wstring::npos;
+        if (on) check(names.find(L"back forward reload ") == 0 && names.find(L"saveAs print ") != std::wstring::npos,
+                      L"context menu: the items' names", names);
+        check(!items.empty() && inspect == !!on, on ? L"AreDevToolsEnabled TRUE: the context menu has Inspect"
+                                                    : L"AreDevToolsEnabled FALSE: the context menu has no Inspect", names);
+    }
+
+    View other;
+    if (create_view(other, L"devtools key")) {
+        other.webview->NavigateToString(L"<body>other</body>");
+        wait_until([&]{ return other.completed_count() > 0; });
+        other.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        press(other, L"F12", L"F12", VK_F12, 0);
+        pump_ms(2500);
+        std::wstring text = exec(other, L"document.body.innerText");
+        check(text == L"\"other\"", L"F12: the WebView keeps its page", text);
+    }
+    close_view(other);
+}
+
+// ---------------------------------------------------------------------------
+// WebResourceRequested and WebResourceResponseReceived carry what is sent and received: request
+// bodies both ways, responses when their headers arrive, their content on demand
+
+static std::string stream_text(IStream* stream)
+{
+    std::string out;
+    char buf[4096];
+    ULONG got = 0;
+    while (stream && SUCCEEDED(stream->Read(buf, sizeof(buf), &got)) && got) out.append(buf, got);
+    return out;
+}
+static std::wstring widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+struct BodyServer : TinyServer {   // answers each connection on a thread of its own
+    struct Connection { BodyServer* server; SOCKET socket; };
+    std::vector<std::string> bodies;   // "METHOD path|body"
+    std::string body(const std::string& start) {
+        EnterCriticalSection(&cs);
+        std::string r;
+        for (auto& b : bodies) if (b.rfind(start, 0) == 0) r = b.substr(b.find('|') + 1);
+        LeaveCriticalSection(&cs);
+        return r;
+    }
+};
+static DWORD WINAPI body_connection(void* param)
+{
+    BodyServer::Connection* c = (BodyServer::Connection*)param;
+    BodyServer* server = c->server;
+    SOCKET s = c->socket;
+    delete c;
+    std::string req;
+    char buf[4096];
+    size_t head = 0, length = 0;
+    for (;;) {
+        head = req.find("\r\n\r\n");
+        if (head != std::string::npos) {
+            std::string lower = req.substr(0, head);
+            for (char& ch : lower) ch = (char)tolower((unsigned char)ch);
+            size_t at = lower.find("\r\ncontent-length:");
+            length = at == std::string::npos ? 0 : strtoul(lower.c_str() + at + 17, nullptr, 10);
+            if (req.size() >= head + 4 + length) break;
+        }
+        int got = recv(s, buf, sizeof(buf), 0);
+        if (got <= 0) { closesocket(s); return 0; }
+        req.append(buf, got);
+    }
+    size_t sp = req.find(' '), sp2 = req.find(' ', sp + 1);
+    std::string method = req.substr(0, sp), path = req.substr(sp + 1, sp2 - sp - 1);
+    EnterCriticalSection(&server->cs);
+    server->requests.push_back(req.substr(0, head));
+    server->bodies.push_back(method + " " + path + "|" + req.substr(head + 4, length));
+    LeaveCriticalSection(&server->cs);
+    auto say = [&](const std::string& text) { send(s, text.data(), (int)text.size(), 0); };
+    std::string more = "Connection: close\r\nX-Path: " + path + "\r\n";
+    if (path == "/slow") {
+        say("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n" + more + "\r\nfirst ");
+        Sleep(2500);
+        say("second");
+    } else if (path == "/redirect") {
+        say("HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\n" + more + "\r\n");
+    } else if (path == "/missing") {
+        say("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n" + more + "\r\ngone");
+    } else if (path == "/binary") {
+        say("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n" + more + "\r\nabcd");
+    } else if (path == "/gzip") {   // "unpacked text " twenty times
+        std::string packed("\037\213\010\000\000\000\000\000\002\377\053\315\053\110\114\316\116\115\121\050\111\255\050\121\050\035\345\101\171\000\130\310\175\101\030\001\000\000", 38);
+        say("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: " +
+            std::to_string(packed.size()) + "\r\n" + more + "\r\n" + packed);
+    } else if (path == "/file") {
+        std::string data(700000, 'f');
+        say("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            "Content-Disposition: attachment; filename=content.bin\r\nContent-Length: 700000\r\n" + more + "\r\n" + data);
+    } else if (path == "/big") {
+        std::string big(3000000, 'b');
+        say("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3000000\r\n" + more + "\r\n" + big);
+    } else {
+        std::string body = "<title>NET:" + path + "</title>" + method;
+        say("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n" + more + "\r\n" + body);
+    }
+    shutdown(s, SD_SEND);
+    while (recv(s, buf, sizeof(buf), 0) > 0) {}
+    closesocket(s);
+    return 0;
+}
+static DWORD WINAPI body_server_thread(void* param)
+{
+    BodyServer* server = (BodyServer*)param;
+    for (;;) {
+        SOCKET s = accept(server->listener, nullptr, nullptr);
+        if (s == INVALID_SOCKET) return 0;
+        CloseHandle(CreateThread(nullptr, 0, body_connection, new BodyServer::Connection{server, s}, 0, nullptr));
+    }
+}
+
+static void test_web_bodies(View& v)
+{
+    static BodyServer server;
+    if (!tiny_server_start(server, body_server_thread)) { check(false, L"web bodies: a server"); return; }
+    std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    struct Seen { std::wstring path; int status = 0; bool body = false; std::string text; ULONGLONG at = 0; };
+    struct Got { std::wstring path; HRESULT hr = E_PENDING; bool stream = false; std::string text; ULONGLONG at = 0; };
+    static std::vector<Seen> asked, received;
+    static std::vector<Got> contents;
+    static bool replace, take_away, early;
+    static ICoreWebView2WebResourceResponseView* kept;
+    auto path_of = [base](LPWSTR uri) {
+        std::wstring u = take_str(uri);
+        return u.rfind(base, 0) == 0 ? u.substr(base.size()) : u;
+    };
+    auto seen = [](std::vector<Seen>& list, const wchar_t* path) {
+        for (auto& s : list) if (s.path == path) return s;
+        return Seen();
+    };
+    auto got = [](const wchar_t* path) {
+        for (auto& g : contents) if (g.path == path) return g;
+        return Got();
+    };
+    auto content = [&](const wchar_t* path) {
+        wait_until([&] { return got(path).hr != E_PENDING; }, 6000);
+        return got(path);
+    };
+    EventRegistrationToken requested = {}, response_token = {};
+    v.webview->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    v.webview->add_WebResourceRequested(Handler<ICoreWebView2WebResourceRequestedEventHandler>(
+        [=](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) {
+            ICoreWebView2WebResourceRequest* request = nullptr;
+            args->get_Request(&request);
+            LPWSTR uri = nullptr;
+            request->get_Uri(&uri);
+            IStream* body = nullptr;
+            request->get_Content(&body);
+            Seen s;
+            s.path = path_of(uri);
+            s.body = body != nullptr;
+            s.text = stream_text(body);
+            if (body) body->Release();
+            asked.push_back(s);
+            if (replace) {
+                IStream* stream = nullptr;
+                CreateStreamOnHGlobal(nullptr, TRUE, &stream);
+                stream->Write("from the app", 12, nullptr);
+                LARGE_INTEGER zero = {};
+                stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+                request->put_Content(stream);
+                stream->Release();
+            }
+            if (take_away) request->put_Content(nullptr);
+            if (s.path == L"/served") {
+                ICoreWebView2WebResourceResponse* r = make_response(201, L"Made", L"Content-Type: text/plain", "served text");
+                args->put_Response(r);
+                r->Release();
+            }
+            request->Release();
+            return S_OK;
+        }), &requested);
+    ICoreWebView2_2* wv2 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_2, (void**)&wv2);
+    wv2->add_WebResourceResponseReceived(Handler<ICoreWebView2WebResourceResponseReceivedEventHandler>(
+        [=](ICoreWebView2*, ICoreWebView2WebResourceResponseReceivedEventArgs* args) {
+            ICoreWebView2WebResourceRequest* request = nullptr;
+            ICoreWebView2WebResourceResponseView* view = nullptr;
+            args->get_Request(&request);
+            args->get_Response(&view);
+            LPWSTR uri = nullptr;
+            request->get_Uri(&uri);
+            IStream* body = nullptr;
+            request->get_Content(&body);
+            Seen s;
+            s.path = path_of(uri);
+            view->get_StatusCode(&s.status);
+            s.body = body != nullptr;
+            s.text = stream_text(body);
+            s.at = GetTickCount64();
+            if (body) body->Release();
+            received.push_back(s);
+            std::wstring path = s.path;
+            static bool calling;
+            calling = true;
+            view->GetContent(Handler<ICoreWebView2WebResourceResponseViewGetContentCompletedHandler>(
+                [path](HRESULT hr, IStream* stream) {
+                    Got g;
+                    g.path = path; g.hr = hr; g.stream = stream != nullptr; g.text = stream_text(stream);
+                    g.at = GetTickCount64();
+                    if (calling) early = true;
+                    contents.push_back(g);
+                    return S_OK;
+                }));
+            calling = false;
+            if (path == L"/kept") { kept = view; kept->AddRef(); }
+            view->Release();
+            request->Release();
+            return S_OK;
+        }), &response_token);
+    auto fetch = [&](const std::wstring& arguments) {
+        return exec_async(v, L"fetch(" + arguments + L").then(r => r.text()).then(t => __r = t).catch(e => __r = 'failed')", 8000);
+    };
+
+    navigate(v, base + L"/page");
+    check(content(L"/page").text == "<title>NET:/page</title>GET", L"GetContent gives a page's content",
+          widen(content(L"/page").text));
+    fetch(L"'/post', {method: 'POST', body: 'hello body'}");
+    check(seen(asked, L"/post").text == "hello body" && server.body("POST /post") == "hello body",
+          L"WebResourceRequested: the request's Content is what the page posts", widen(seen(asked, L"/post").text));
+    check(seen(received, L"/post").text == "hello body", L"WebResourceResponseReceived: and there too");
+    check(content(L"/post").text == "<title>NET:/post</title>POST", L"GetContent gives the answer to it");
+    fetch(L"'/empty', {method: 'POST'}");
+    check(seen(asked, L"/empty").path == L"/empty" && !seen(asked, L"/empty").body, L"A request without a body has no Content");
+    fetch(L"'/blob', {method: 'PUT', body: new Blob(['in a blob'])}");
+    check(!seen(asked, L"/blob").body && server.body("PUT /blob") == "in a blob",
+          L"A blob is not in Content, and is sent as it is", widen(server.body("PUT /blob")));
+    replace = true;
+    fetch(L"'/change', {method: 'POST', body: 'x'}");
+    fetch(L"'/add', {method: 'POST'}");
+    replace = false;
+    check(server.body("POST /change") == "from the app", L"put_Content replaces the body", widen(server.body("POST /change")));
+    check(server.body("POST /add") == "from the app", L"put_Content adds one", widen(server.body("POST /add")));
+    take_away = true;
+    fetch(L"'/remove', {method: 'POST', body: 'x'}");
+    take_away = false;
+    check(seen(asked, L"/remove").text == "x" && server.body("POST /remove").empty(), L"put_Content with null takes it away");
+
+    std::wstring slow = fetch(L"'/slow'");
+    Got late = content(L"/slow");
+    check(slow == L"\"first second\"" && seen(received, L"/slow").at && late.at - seen(received, L"/slow").at > 1500,
+          L"WebResourceResponseReceived is raised when the headers are there",
+          std::to_wstring((int)(late.at - seen(received, L"/slow").at)));
+    check(late.text == "first second", L"GetContent waits for all of the content", widen(late.text));
+    fetch(L"'/redirect'");
+    check(seen(received, L"/redirect").status == 302 && seen(received, L"/target").status == 200,
+          L"A redirect is a response of its own", std::to_wstring(seen(received, L"/redirect").status));
+    check(FAILED(content(L"/redirect").hr) && content(L"/redirect").hr != E_PENDING && content(L"/target").text == "<title>NET:/target</title>GET",
+          L"GetContent fails for the redirect, and works for its target");
+    fetch(L"'/missing'");
+    check(seen(received, L"/missing").status == 404 && content(L"/missing").text == "gone", L"GetContent of a 404");
+    fetch(L"'/gzip'");
+    std::string unpacked;
+    for (int i = 0; i < 20; i++) unpacked += "unpacked text ";
+    check(content(L"/gzip").text == unpacked, L"GetContent gives unpacked content", widen(content(L"/gzip").text.substr(0, 60)));
+    std::wstring big = exec_async(v, L"fetch('/big').then(r => r.text()).then(t => __r = t.length + ' ' + /^b+$/.test(t))");
+    check(big == L"\"3000000 true\"" && content(L"/big").text == std::string(3000000, 'b'),
+          L"GetContent of 3 MB, and the page has it too", big + L" " + std::to_wstring(content(L"/big").text.size()));
+    std::wstring served = fetch(L"'/served'");
+    check(served == L"\"served text\"" && seen(received, L"/served").status == 201 && content(L"/served").text == "served text",
+          L"GetContent of a response of the application", widen(content(L"/served").text));
+    fetch(L"'/kept'");
+    content(L"/kept");
+    pump_ms(300);
+    bool again = false;
+    std::string second;
+    if (kept) kept->GetContent(Handler<ICoreWebView2WebResourceResponseViewGetContentCompletedHandler>(
+        [&](HRESULT, IStream* stream) { second = stream_text(stream); again = true; return S_OK; }));
+    wait_until([&] { return again; }, 3000);
+    check(again && second == "<title>NET:/kept</title>GET", L"GetContent works again later", widen(second));
+    if (kept) { kept->Release(); kept = nullptr; }
+    fetch(L"'http://127.0.0.1:1/refused'");
+    pump_ms(200);
+    bool refused = false;
+    for (auto& s : received) if (s.path.find(L"refused") != std::wstring::npos) refused = true;
+    check(!refused, L"A request without a response raises no WebResourceResponseReceived");
+    check(!early, L"GetContent never completes inside the call");
+
+    ICoreWebView2_3* wv3 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_3, (void**)&wv3);
+    wchar_t temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring dir = std::wstring(temp) + L"webbodies";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    write_temp_file(dir + L"\\folder.html", "<title>folder</title>from the folder");
+    wv3->SetVirtualHostNameToFolderMapping(L"bodies.test", dir.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+    navigate(v, L"https://bodies.test/folder.html");
+    check(content(L"https://bodies.test/folder.html").text == "<title>folder</title>from the folder",
+          L"GetContent of a file in a mapped folder", widen(content(L"https://bodies.test/folder.html").text));
+    navigate(v, base + L"/page2");
+
+    // a download keeps its content, and is not given to GetContent
+    ICoreWebView2_4* wv4 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_4, (void**)&wv4);
+    static std::wstring target;
+    target = dir + L"\\content.bin";
+    DeleteFileW(target.c_str());
+    static ICoreWebView2DownloadOperation* download;
+    EventRegistrationToken download_token = {};
+    if (wv4) wv4->add_DownloadStarting(Handler<ICoreWebView2DownloadStartingEventHandler>(
+        [](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) {
+            args->put_ResultFilePath(target.c_str());
+            args->put_Handled(TRUE);
+            args->get_DownloadOperation(&download);
+            return S_OK;
+        }), &download_token);
+    v.webview->Navigate((base + L"/file").c_str());
+    wait_until([&] {
+        COREWEBVIEW2_DOWNLOAD_STATE state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+        if (download) download->get_State(&state);
+        return state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+    }, 10000);
+    WIN32_FILE_ATTRIBUTE_DATA info = {};
+    GetFileAttributesExW(target.c_str(), GetFileExInfoStandard, &info);
+    check(info.nFileSizeLow == 700000, L"A download is complete while responses are reported",
+          std::to_wstring(info.nFileSizeLow));
+    Got file = content(L"/file");
+    check(file.hr != E_PENDING && !file.stream, L"GetContent gives nothing for a download",
+          std::to_wstring(file.text.size()) + L" hr " + std::to_wstring((unsigned)file.hr));
+
+    // a form, sent as a navigation
+    navigate(v, base + L"/page3");
+    exec(v, L"document.body.innerHTML = '<form method=post action=/form><input name=q value=1></form>'; document.forms[0].submit()");
+    check(content(L"/form").text == "<title>NET:/form</title>POST" && seen(asked, L"/form").text == "q=1" &&
+              server.body("POST /form") == "q=1",
+          L"A form's fields are in Content", widen(seen(asked, L"/form").text));
+
+    v.webview->RemoveWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    ICoreWebView2_22* wv22 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_22, (void**)&wv22);
+    if (wv22) {
+        check(wv22->AddWebResourceRequestedFilterWithRequestSourceKinds(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                  COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_NONE) == E_INVALIDARG,
+              L"A filter for no kind of source is refused");
+        wv22->AddWebResourceRequestedFilterWithRequestSourceKinds(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                                                                  COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SHARED_WORKER);
+        fetch(L"'/kinds1'");
+        wv22->AddWebResourceRequestedFilterWithRequestSourceKinds(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                                                                  COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT);
+        fetch(L"'/kinds2'");
+        wv22->RemoveWebResourceRequestedFilterWithRequestSourceKinds(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                                                                     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT);
+        fetch(L"'/kinds3'");
+        check(seen(asked, L"/kinds1").path.empty() && !seen(asked, L"/kinds2").path.empty() && seen(asked, L"/kinds3").path.empty(),
+              L"A filter for shared workers does not get a page's requests, one for documents does");
+        wv22->Release();
+    }
+
+    // closed with an answer on its way
+    contents.clear();
+    received.clear();
+    exec(v, L"fetch('/slow'); 1");
+    check(wait_until([&] { return !seen(received, L"/slow").path.empty(); }, 2000), L"A response is on its way");
+    v.controller->Close();
+    pump_ms(300);
+    check(contents.size() == 1 && FAILED(contents[0].hr), L"Close ends a GetContent that waits",
+          std::to_wstring(contents.size()));
+    v.webview->remove_WebResourceRequested(requested);
+    if (download) { download->Release(); download = nullptr; }
+    if (wv4) wv4->Release();
+    wv3->Release();
+    wv2->Release();
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -3506,6 +4208,7 @@ int wmain(int argc, wchar_t** argv)
     if (!g_env) { wprintf(L"BEHAVIOR TEST SUMMARY passes=%d failures=%d\n", g_passes, g_failures + 1); return 1; }
 
     struct { const wchar_t* name; void (*fn)(View&); } tests[] = {
+        {L"web_bodies", test_web_bodies},
         {L"settings", test_settings},
         {L"navigation", test_navigation},
         {L"new_window", test_new_window},
@@ -3532,6 +4235,7 @@ int wmain(int argc, wchar_t** argv)
         {L"external_links", test_external_links},
         {L"navigation_handler_pumps", test_navigation_handler_pumps},
         {L"settings_defaults", test_settings_defaults},
+        {L"user_settings", test_user_settings},
         {L"cross_site_frames", test_cross_site_frames},
         {L"close_while_waited_on", test_close_while_waited_on},
         {L"release_without_close", test_release_without_close},

@@ -316,6 +316,7 @@ struct request
     LONG ref;
     WCHAR *uri, *method;
     IStream *content;
+    BOOL content_set;    /* by the application */
     struct request_headers *headers;
 };
 
@@ -366,6 +367,7 @@ static HRESULT STDMETHODCALLTYPE request_put_Content( ICoreWebView2WebResourceRe
     if (value) IStream_AddRef( value );
     if (request->content) IStream_Release( request->content );
     request->content = value;
+    request->content_set = TRUE;
     return S_OK;
 }
 
@@ -650,14 +652,42 @@ HRESULT web_resource_response_create( IStream *content, int status, const WCHAR 
     return S_OK;
 }
 
+/* Adds all of a stream to a message as one field, empty without a stream */
+static void stream_write( IStream *content, struct msg_writer *w )
+{
+    char *body = NULL;
+    size_t body_size = 0, capacity = 0;
+    ULONG read;
+
+    if (content)
+    {
+        LARGE_INTEGER zero = {0};
+        HRESULT seek_hr = IStream_Seek( content, zero, STREAM_SEEK_SET, NULL );
+        TRACE( "seek to start: %#lx\n", seek_hr );
+        for (;;)
+        {
+            if (body_size + 65536 > capacity)
+            {
+                char *grown = realloc( body, capacity = capacity ? capacity * 2 : 65536 * 4 );
+                if (!grown) break;
+                body = grown;
+            }
+            if (FAILED(IStream_Read( content, body + body_size, 65536, &read )) || !read) break;
+            body_size += read;
+        }
+    }
+    TRACE( "body: %lu bytes\n", (unsigned long)body_size );
+    msg_add( w, body, body_size );
+    free( body );
+}
+
 /* Status, reason, headers and the whole content, for the host. */
 void web_resource_response_write( ICoreWebView2WebResourceResponse *iface, struct msg_writer *w )
 {
     struct response *response = impl_from_ICoreWebView2WebResourceResponse( iface );
     struct header *header;
-    char *text = NULL, *body = NULL, *str;
-    size_t text_size = 0, body_size = 0, capacity = 0;
-    ULONG read;
+    char *text = NULL, *str;
+    size_t text_size = 0;
 
     msg_add_int( w, response->status );
     str = wstr_to_utf8( response->reason ? response->reason : L"" );
@@ -682,26 +712,15 @@ void web_resource_response_write( ICoreWebView2WebResourceResponse *iface, struc
     msg_add( w, text, text_size );
     free( text );
 
-    if (response->content)
-    {
-        LARGE_INTEGER zero = {0};
-        HRESULT seek_hr = IStream_Seek( response->content, zero, STREAM_SEEK_SET, NULL );
-        TRACE( "seek to start: %#lx\n", seek_hr );
-        for (;;)
-        {
-            if (body_size + 65536 > capacity)
-            {
-                char *grown = realloc( body, capacity = capacity ? capacity * 2 : 65536 * 4 );
-                if (!grown) break;
-                body = grown;
-            }
-            if (FAILED(IStream_Read( response->content, body + body_size, 65536, &read )) || !read) break;
-            body_size += read;
-        }
-    }
-    TRACE( "body: %lu bytes [%.160s]\n", (unsigned long)body_size, body ? body : "" );
-    msg_add( w, body, body_size );
-    free( body );
+    stream_write( response->content, w );
+}
+
+void web_resource_request_write_content( ICoreWebView2WebResourceRequest *iface, struct msg_writer *w )
+{
+    struct request *request = impl_from_ICoreWebView2WebResourceRequest( iface );
+
+    msg_add_int( w, request->content_set );
+    if (request->content_set) stream_write( request->content, w );
 }
 
 /* WebResourceRequested arguments */
@@ -795,7 +814,7 @@ static void resource_args_complete( struct completion *completion )
 }
 
 ICoreWebView2WebResourceRequestedEventArgs *web_resource_args_create( const WCHAR *uri, const WCHAR *method,
-        const WCHAR *headers, int resource_context,
+        const WCHAR *headers, IStream *content, int resource_context,
         void (*done)( void *, ICoreWebView2WebResourceResponse *, ICoreWebView2WebResourceRequest * ),
         void *context )
 {
@@ -819,6 +838,7 @@ ICoreWebView2WebResourceRequestedEventArgs *web_resource_args_create( const WCHA
     request->headers->ref = 1;
     list_init( &request->headers->headers );
     headers_parse( &request->headers->headers, headers );
+    if ((request->content = content)) IStream_AddRef( content );
     request->ICoreWebView2WebResourceRequest_iface.lpVtbl = &request_vtbl;
     request->ref = 1;
 

@@ -20,9 +20,15 @@ documentation. Fixes are welcome; each item says what an application would notic
 
 ## Change behaviour
 
-- `IsZoomControlEnabled`, `IsStatusBarEnabled`, `IsBuiltInErrorPageEnabled`,
-  `IsSwipeNavigationEnabled` and `IsPinchZoomEnabled` can be set and read back but are not
-  applied. (`IsScriptEnabled`, `IsWebMessageEnabled` and `AreHostObjectsAllowed` are.)
+- `IsSwipeNavigationEnabled` has no effect: a swipe never goes back or forward here.
+  `IsPasswordAutosaveEnabled`, `IsGeneralAutofillEnabled`, `IsReputationCheckingRequired`,
+  `IsNonClientRegionSupportEnabled` and `HiddenPdfToolbarItems` can be set and read back but are
+  not applied either.
+- With `IsBuiltInErrorPageEnabled` off, Chromium's page for a crashed renderer is still shown;
+  only the page for a failed navigation is left blank.
+- Settings for keys, zoom and DevTools apply at once, not from the next navigation on.
+- Two WebViews of one profile that show the same site share its zoom on screen: Chromium keeps
+  it by site. Each still reports its own `ZoomFactor`.
 - While a `NavigationStarting` or `FrameNavigationStarting` handler runs, calls to the WebViews
   of its thread complete only once it has returned, as with Microsoft's WebView2. For some
   navigations the application's other WebViews stand still meanwhile too: going back or forward,
@@ -36,13 +42,18 @@ documentation. Fixes are welcome; each item says what an application would notic
   effect.
 - `fetch()` requests are reported with the `XML_HTTP_REQUEST` resource context, and a
   `WebResourceRequested` filter for `FETCH` also takes `XMLHttpRequest` requests.
+- `WebResourceRequested` is not raised for the requests of shared and service workers, and
+  `WebResourceResponseReceived` not for `data:` addresses.
+- A request's `Content` is null, and the body is sent as it is, if it is over 32 MB or has a blob
+  or a stream in it, such as a `FormData` with a file.
+- `GetContent` fails for a response the application held on to while over 256 MB of later ones
+  arrived.
 - After `Close()`, pending `ExecuteScript`, DevTools Protocol, `CapturePreview`, `PrintToPdf`,
   `Print` and `GetFavicon` calls fail with `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`; pending
   cookie calls do not complete. (When the browser process is gone, all of them fail.)
 - `Print()` prints through the CUPS `lp` command; without CUPS it reports
   `PRINTER_UNAVAILABLE`. Of the print settings it applies the printer, copies, orientation,
   page size and ranges, margins, scale, backgrounds and headers and footers.
-- `ZoomFactorChanged` is raised during `put_ZoomFactor` instead of afterwards.
 - `MoveFocusRequested` has no default action, and `MoveFocus` ignores the reason.
 - HTTP 4xx and 5xx responses are reported as successful navigations, and some network
   errors map to other `WebErrorStatus` values.

@@ -50,6 +50,13 @@ struct capture_request
     IUnknown *handler;
 };
 
+struct content_request    /* GetContent */
+{
+    struct list entry;
+    UINT req;
+    IUnknown *handler;
+};
+
 struct print_request
 {
     struct list entry;
@@ -88,6 +95,7 @@ struct resource_filter
     struct list entry;
     WCHAR *uri;
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT context;
+    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS kinds;
 };
 
 struct webview
@@ -113,6 +121,7 @@ struct webview
     struct list downloads;
     struct list cdp_requests;
     struct list capture_requests;
+    struct list content_requests;
     struct list print_requests;
     struct list favicon_requests;
     struct list devtools_receivers;
@@ -322,6 +331,11 @@ void webview_settings_changed( struct webview *webview )
     msg_add_int( &w, settings_flag( webview->settings, SETTING_SCRIPT ) );
     msg_add_int( &w, settings_web_messages( webview->settings ) );
     msg_add_int( &w, settings_flag( webview->settings, SETTING_HOST_OBJECTS ) );
+    msg_add_int( &w, settings_flag( webview->settings, SETTING_DEV_TOOLS ) );
+    msg_add_int( &w, settings_flag( webview->settings, SETTING_ZOOM_CONTROL ) );
+    msg_add_int( &w, settings_flag( webview->settings, SETTING_ERROR_PAGE ) );
+    msg_add_int( &w, settings_flag( webview->settings, SETTING_PINCH_ZOOM ) );
+    msg_add_int( &w, settings_flag( webview->settings, SETTING_STATUS_BAR ) );
     host_send( webview->host, &w );
 }
 
@@ -430,8 +444,16 @@ static void new_window_requested( struct webview *webview, const struct msg *msg
     ICoreWebView2NewWindowRequestedEventArgs_Release( args );
 }
 
+/* a request's body: field i is 1 and the next one the body, or field i is 0 and there is none */
+static IStream *msg_stream( const struct msg *msg, UINT i )
+{
+    IStream *stream = NULL;
+    if (msg->count > i + 1 && msg_int( msg, i )) stream_from_bytes( msg->fields[i + 1], msg->lengths[i + 1], &stream );
+    return stream;
+}
+
 /* With a response, the host serves it; without one, the request goes to the network as the
- * application left it: its address, method and headers. */
+ * application left it: its address, method, headers and body. */
 static void web_resource_done( void *context, ICoreWebView2WebResourceResponse *response,
                                ICoreWebView2WebResourceRequest *request )
 {
@@ -454,6 +476,7 @@ static void web_resource_done( void *context, ICoreWebView2WebResourceResponse *
             msg_add_wstr( &w, uri );
             msg_add_wstr( &w, method );
             msg_add_wstr( &w, headers );
+            web_resource_request_write_content( request, &w );
         }
         free( uri );
         free( method );
@@ -469,6 +492,7 @@ static void web_resource_requested( struct webview *webview, const struct msg *m
     ICoreWebView2WebResourceRequestedEventArgs *args;
     WCHAR *uri = msg_wstr( msg, 0 ), *method = msg_wstr( msg, 1 ), *headers = msg_wstr( msg, 2 );
     struct pending_reply *pending = NULL;
+    IStream *content = msg_stream( msg, 4 );
 
     TRACE( "%s %s\n", debugstr_w( method ), debugstr_w( uri ) );
     if (uri && method && headers && event_has_handlers( &webview->web_resource_requested ) &&
@@ -478,7 +502,7 @@ static void web_resource_requested( struct webview *webview, const struct msg *m
         pending->view = msg->view;
         pending->req = msg->req;
         ICoreWebView2_29_AddRef( &webview->ICoreWebView2_19_iface );
-        if ((args = web_resource_args_create( uri, method, headers,
+        if ((args = web_resource_args_create( uri, method, headers, content,
                 msg->count > 3 ? (int)msg_int( msg, 3 ) : COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                 web_resource_done, pending )))
         {
@@ -489,6 +513,7 @@ static void web_resource_requested( struct webview *webview, const struct msg *m
         else web_resource_done( pending, NULL, NULL );
     }
     else reply_int( webview, msg, 0 );
+    if (content) IStream_Release( content );
     free( uri );
     free( method );
     free( headers );
@@ -634,6 +659,74 @@ static void cdp_result( struct webview *webview, const struct msg *msg )
         break;
     }
     free( text );
+}
+
+/* WebResourceResponseView.GetContent: the browser keeps the content of a response the application
+ * was told of until the last reference to the view is gone */
+static void webview_send_content_drop( struct webview *webview, const char *content )
+{
+    struct msg_writer w;
+
+    if (webview->closed || !content || !*content) return;
+    msg_start( &w, WV2_RESPONSE_CONTENT_DROP, webview->view, 0 );
+    msg_add_str( &w, content );
+    host_send( webview->host, &w );
+}
+
+void webview_response_content_hold( struct webview *webview )
+{
+    ICoreWebView2_29_AddRef( &webview->ICoreWebView2_19_iface );
+}
+
+void webview_response_content_drop( struct webview *webview, const char *content )
+{
+    webview_send_content_drop( webview, content );
+    ICoreWebView2_29_Release( &webview->ICoreWebView2_19_iface );
+}
+
+HRESULT webview_response_content( struct webview *webview, const char *content, IUnknown *handler )
+{
+    struct content_request *request;
+    struct msg_writer w;
+    HRESULT hr;
+
+    if (webview->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+    if (!(request = calloc( 1, sizeof(*request) ))) return E_OUTOFMEMORY;
+    request->req = host_new_request( webview->host );
+    request->handler = handler;
+    IUnknown_AddRef( handler );
+    list_add_tail( &webview->content_requests, &request->entry );
+    msg_start( &w, WV2_RESPONSE_CONTENT, webview->view, request->req );
+    msg_add_str( &w, content );
+    if (FAILED(hr = host_send( webview->host, &w )))
+    {
+        list_remove( &request->entry );
+        IUnknown_Release( request->handler );
+        free( request );
+    }
+    return hr;
+}
+
+static void response_content_result( struct webview *webview, const struct msg *msg )
+{
+    struct content_request *request;
+
+    LIST_FOR_EACH_ENTRY( request, &webview->content_requests, struct content_request, entry )
+    {
+        IStream *stream = NULL;
+        HRESULT hr = msg_int( msg, 0 ) ? S_OK : HRESULT_FROM_WIN32( ERROR_NO_DATA );
+
+        if (request->req != msg->req) continue;
+        list_remove( &request->entry );
+        if (msg_int( msg, 0 ) == 1 && msg->count > 1)
+            hr = stream_from_bytes( msg->fields[1], msg->lengths[1], &stream );
+        ICoreWebView2WebResourceResponseViewGetContentCompletedHandler_Invoke(
+                (ICoreWebView2WebResourceResponseViewGetContentCompletedHandler *)request->handler, hr, stream );
+        if (stream) IStream_Release( stream );
+        IUnknown_Release( request->handler );
+        free( request );
+        return;
+    }
 }
 
 static void capture_result( struct webview *webview, const struct msg *msg )
@@ -1412,19 +1505,25 @@ done:
     ;
 }
 
-static void resource_load_complete( struct webview *webview, const struct msg *msg )
+static void resource_response( struct webview *webview, const struct msg *msg )
 {
     WCHAR *url = msg_wstr( msg, 0 ), *method = msg_wstr( msg, 1 ), *req_headers = msg_wstr( msg, 2 );
     int status = (int)msg_int( msg, 3 );
     WCHAR *reason = msg_wstr( msg, 4 ), *resp_headers = msg_wstr( msg, 5 );
+    char *content_id = msg_str( msg, 6 );
+    IStream *content = msg_stream( msg, 7 );
     ICoreWebView2WebResourceRequest *request = NULL;
     ICoreWebView2WebResourceResponseView *view = NULL;
     ICoreWebView2WebResourceResponseReceivedEventArgs *args = NULL;
 
-    if (!event_has_handlers( &webview->web_resource_response_received )) goto done;
-    if (SUCCEEDED(web_resource_request_create( url, method, NULL, req_headers, &request )))
+    if (!event_has_handlers( &webview->web_resource_response_received ))
     {
-        if (SUCCEEDED(web_resource_response_view_create( resp_headers, status, reason, NULL, 0, &view )))
+        webview_send_content_drop( webview, content_id );
+        goto done;
+    }
+    if (SUCCEEDED(web_resource_request_create( url, method, content, req_headers, &request )))
+    {
+        if (SUCCEEDED(web_resource_response_view_create( resp_headers, status, reason, webview, content_id, &view )))
         {
             if (SUCCEEDED(web_resource_response_received_args_create( request, view, &args )))
             {
@@ -1436,6 +1535,8 @@ static void resource_load_complete( struct webview *webview, const struct msg *m
         ICoreWebView2WebResourceRequest_Release( request );
     }
 done:
+    if (content) IStream_Release( content );
+    free( content_id );
     free( url ); free( method ); free( req_headers ); free( reason ); free( resp_headers );
 }
 
@@ -1617,8 +1718,11 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
     case WV2_LAUNCH_EXTERNAL_URI:
         external_uri_requested( webview, msg );
         break;
-    case WV2_RESOURCE_LOAD_COMPLETE:
-        resource_load_complete( webview, msg );
+    case WV2_RESPONSE_CONTENT_RESULT:
+        response_content_result( webview, msg );
+        break;
+    case WV2_RESOURCE_RESPONSE:
+        resource_response( webview, msg );
         break;
     case WV2_FRAME_DESTROYED:
         frame_obj_destroy( &webview->frames, (UINT32)msg_int( msg, 0 ) );
@@ -1781,6 +1885,7 @@ void webview_fail_pending( struct webview *webview )
     struct script_request *request, *next_request;
     struct cdp_request *cdp, *next_cdp;
     struct capture_request *capture, *next_capture;
+    struct content_request *content, *next_content;
     struct print_request *print, *next_print;
     struct favicon_request *favicon, *next_favicon;
     const HRESULT hr = HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
@@ -1811,6 +1916,14 @@ void webview_fail_pending( struct webview *webview )
             IUnknown_Release( cdp->handler );
         }
         free( cdp );
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( content, next_content, &webview->content_requests, struct content_request, entry )
+    {
+        list_remove( &content->entry );
+        ICoreWebView2WebResourceResponseViewGetContentCompletedHandler_Invoke(
+                (ICoreWebView2WebResourceResponseViewGetContentCompletedHandler *)content->handler, hr, NULL );
+        IUnknown_Release( content->handler );
+        free( content );
     }
     LIST_FOR_EACH_ENTRY_SAFE( capture, next_capture, &webview->capture_requests, struct capture_request, entry )
     {
@@ -1922,6 +2035,7 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     struct script_request *request, *next_request;
     struct cdp_request *cdp, *next_cdp;
     struct capture_request *capture, *next_capture;
+    struct content_request *content, *next_content;
     struct print_request *print_req, *next_print;
     struct favicon_request *fav, *next_fav;
     struct devtools_receiver *receiver, *next_receiver;
@@ -1942,6 +2056,11 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     {
         if (cdp->handler) IUnknown_Release( cdp->handler );
         free( cdp );
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( content, next_content, &webview->content_requests, struct content_request, entry )
+    {
+        IUnknown_Release( content->handler );
+        free( content );
     }
     LIST_FOR_EACH_ENTRY_SAFE( capture, next_capture, &webview->capture_requests, struct capture_request, entry )
     {
@@ -2404,8 +2523,8 @@ static HRESULT STDMETHODCALLTYPE webview_get_ContainsFullScreenElement( ICoreWeb
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE webview_AddWebResourceRequestedFilter( ICoreWebView2_29 *iface, LPCWSTR uri,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT context )
+static HRESULT add_resource_filter( ICoreWebView2_29 *iface, LPCWSTR uri, COREWEBVIEW2_WEB_RESOURCE_CONTEXT context,
+        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS kinds )
 {
     struct webview *webview = impl_from_ICoreWebView2_19( iface );
     struct resource_filter *filter;
@@ -2419,6 +2538,7 @@ static HRESULT STDMETHODCALLTYPE webview_AddWebResourceRequestedFilter( ICoreWeb
         return E_OUTOFMEMORY;
     }
     filter->context = context;
+    filter->kinds = kinds;
     list_add_tail( &webview->resource_filters, &filter->entry );
     if ((pattern = wstr_to_utf8( uri )))
     {
@@ -2426,14 +2546,15 @@ static HRESULT STDMETHODCALLTYPE webview_AddWebResourceRequestedFilter( ICoreWeb
         msg_start( &w, WV2_ADD_RESOURCE_FILTER, webview->view, 0 );
         msg_add_str( &w, pattern );
         msg_add_int( &w, context );
+        msg_add_int( &w, kinds );
         host_send( webview->host, &w );
         free( pattern );
     }
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE webview_RemoveWebResourceRequestedFilter( ICoreWebView2_29 *iface, LPCWSTR uri,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT context )
+static HRESULT remove_resource_filter( ICoreWebView2_29 *iface, LPCWSTR uri, COREWEBVIEW2_WEB_RESOURCE_CONTEXT context,
+        COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS kinds )
 {
     struct webview *webview = impl_from_ICoreWebView2_19( iface );
     struct resource_filter *filter;
@@ -2441,7 +2562,7 @@ static HRESULT STDMETHODCALLTYPE webview_RemoveWebResourceRequestedFilter( ICore
     if (!uri) return E_INVALIDARG;
     LIST_FOR_EACH_ENTRY( filter, &webview->resource_filters, struct resource_filter, entry )
     {
-        if (wcscmp( filter->uri, uri ) || filter->context != context) continue;
+        if (wcscmp( filter->uri, uri ) || filter->context != context || filter->kinds != kinds) continue;
         list_remove( &filter->entry );
         free( filter->uri );
         free( filter );
@@ -2451,6 +2572,7 @@ static HRESULT STDMETHODCALLTYPE webview_RemoveWebResourceRequestedFilter( ICore
             msg_start( &w, WV2_REMOVE_RESOURCE_FILTER, webview->view, 0 );
             msg_add_wstr( &w, uri );
             msg_add_int( &w, context );
+            msg_add_int( &w, kinds );
             host_send( webview->host, &w );
         }
         return S_OK;
@@ -2474,20 +2596,32 @@ static HRESULT STDMETHODCALLTYPE webview_get_FrameId( ICoreWebView2_29 *iface, U
     return S_OK;
 }
 
+static HRESULT STDMETHODCALLTYPE webview_AddWebResourceRequestedFilter( ICoreWebView2_29 *iface, LPCWSTR uri,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT context )
+{
+    return add_resource_filter( iface, uri, context, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL );
+}
+
+static HRESULT STDMETHODCALLTYPE webview_RemoveWebResourceRequestedFilter( ICoreWebView2_29 *iface, LPCWSTR uri,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT context )
+{
+    return remove_resource_filter( iface, uri, context, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL );
+}
+
 static HRESULT STDMETHODCALLTYPE webview_AddWebResourceRequestedFilterWithRequestSourceKinds(
         ICoreWebView2_29 *iface, const LPCWSTR uri, const COREWEBVIEW2_WEB_RESOURCE_CONTEXT context,
         const COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS kinds )
 {
-    (void)kinds;
-    return webview_AddWebResourceRequestedFilter( iface, uri, context );
+    if (!kinds) return E_INVALIDARG;
+    return add_resource_filter( iface, uri, context, kinds );
 }
 
 static HRESULT STDMETHODCALLTYPE webview_RemoveWebResourceRequestedFilterWithRequestSourceKinds(
         ICoreWebView2_29 *iface, const LPCWSTR uri, const COREWEBVIEW2_WEB_RESOURCE_CONTEXT context,
         const COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS kinds )
 {
-    (void)kinds;
-    return webview_RemoveWebResourceRequestedFilter( iface, uri, context );
+    if (!kinds) return E_INVALIDARG;
+    return remove_resource_filter( iface, uri, context, kinds );
 }
 
 static HRESULT STDMETHODCALLTYPE webview_TrySuspend( ICoreWebView2_29 *iface,
@@ -3224,6 +3358,7 @@ struct webview *webview_create( struct controller *controller, ICoreWebView2Envi
     list_init( &webview->downloads );
     list_init( &webview->cdp_requests );
     list_init( &webview->capture_requests );
+    list_init( &webview->content_requests );
     list_init( &webview->print_requests );
     list_init( &webview->favicon_requests );
     list_init( &webview->devtools_receivers );
@@ -3314,6 +3449,11 @@ BOOL settings_flag( ICoreWebView2Settings *iface, enum setting_flag flag )
     case SETTING_SCRIPT: return settings->script;
     case SETTING_HOST_OBJECTS: return settings->host_objects;
     case SETTING_DEFAULT_SCRIPT_DIALOGS: return settings->default_script_dialogs;
+    case SETTING_STATUS_BAR: return settings->status_bar;
+    case SETTING_DEV_TOOLS: return settings->dev_tools;
+    case SETTING_ZOOM_CONTROL: return settings->zoom_control;
+    case SETTING_ERROR_PAGE: return settings->built_in_error_page;
+    case SETTING_PINCH_ZOOM: return settings->pinch_zoom;
     }
     return TRUE;
 }
@@ -3384,16 +3524,16 @@ static HRESULT STDMETHODCALLTYPE settings_put_##name( ICoreWebView2Settings9 *if
 BOOL_SETTING( IsScriptEnabled, script, TRUE )
 BOOL_SETTING( IsWebMessageEnabled, web_message, TRUE )
 BOOL_SETTING( AreDefaultScriptDialogsEnabled, default_script_dialogs, TRUE )
-BOOL_SETTING( IsStatusBarEnabled, status_bar, FALSE )
-BOOL_SETTING( AreDevToolsEnabled, dev_tools, FALSE )
+BOOL_SETTING( IsStatusBarEnabled, status_bar, TRUE )
+BOOL_SETTING( AreDevToolsEnabled, dev_tools, TRUE )
 BOOL_SETTING( AreDefaultContextMenusEnabled, default_context_menus, TRUE )
 BOOL_SETTING( AreHostObjectsAllowed, host_objects, TRUE )
-BOOL_SETTING( IsZoomControlEnabled, zoom_control, FALSE )
-BOOL_SETTING( IsBuiltInErrorPageEnabled, built_in_error_page, FALSE )
+BOOL_SETTING( IsZoomControlEnabled, zoom_control, TRUE )
+BOOL_SETTING( IsBuiltInErrorPageEnabled, built_in_error_page, TRUE )
 BOOL_SETTING( AreBrowserAcceleratorKeysEnabled, browser_accelerator_keys, TRUE )
 BOOL_SETTING( IsPasswordAutosaveEnabled, password_autosave, FALSE )
 BOOL_SETTING( IsGeneralAutofillEnabled, general_autofill, FALSE )
-BOOL_SETTING( IsPinchZoomEnabled, pinch_zoom, FALSE )
+BOOL_SETTING( IsPinchZoomEnabled, pinch_zoom, TRUE )
 BOOL_SETTING( IsSwipeNavigationEnabled, swipe_navigation, FALSE )
 BOOL_SETTING( IsReputationCheckingRequired, reputation_checking, FALSE )
 BOOL_SETTING( IsNonClientRegionSupportEnabled, non_client_region, FALSE )

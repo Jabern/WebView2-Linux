@@ -151,7 +151,7 @@ HWND controller_window( struct controller *controller );
 void controller_get_profile_options( struct controller *controller, const WCHAR **name, const WCHAR **script_locale,
                                      BOOL *in_private );
 void controller_got_focus( struct controller *controller );
-BOOL controller_accelerator_key( struct controller *controller, const struct msg *msg );
+BOOL controller_accelerator_key( struct controller *controller, const struct msg *msg, BOOL *browser_key );
 
 struct webview *webview_create( struct controller *controller, ICoreWebView2Environment *env, struct host *host,
                                 UINT view );
@@ -170,7 +170,9 @@ void webview_update_event_flags( struct webview *webview );
 
 HRESULT settings_create( struct webview *webview, ICoreWebView2Settings **out );
 void settings_detach( ICoreWebView2Settings *iface );
-enum setting_flag { SETTING_SCRIPT, SETTING_HOST_OBJECTS, SETTING_DEFAULT_SCRIPT_DIALOGS };
+enum setting_flag { SETTING_SCRIPT, SETTING_HOST_OBJECTS, SETTING_DEFAULT_SCRIPT_DIALOGS,
+                    SETTING_STATUS_BAR, SETTING_DEV_TOOLS, SETTING_ZOOM_CONTROL, SETTING_ERROR_PAGE,
+                    SETTING_PINCH_ZOOM };
 BOOL settings_flag( ICoreWebView2Settings *iface, enum setting_flag flag );
 BOOL settings_context_menus( ICoreWebView2Settings *iface );
 BOOL settings_accelerator_keys( ICoreWebView2Settings *iface );
@@ -194,8 +196,9 @@ ICoreWebView2NewWindowRequestedEventArgs *new_window_args_create( const WCHAR *u
         BOOL menu_bar, BOOL status_bar, BOOL toolbar, BOOL scrollbars,
         void (*done)( void *, BOOL ), void *context );
 void new_window_args_complete( ICoreWebView2NewWindowRequestedEventArgs *iface );
-ICoreWebView2AcceleratorKeyPressedEventArgs *accelerator_args_create( BOOL down, UINT vk, UINT modifiers, BOOL repeat );
-BOOL accelerator_args_handled( ICoreWebView2AcceleratorKeyPressedEventArgs *iface );
+ICoreWebView2AcceleratorKeyPressedEventArgs *accelerator_args_create( BOOL down, UINT vk, UINT modifiers, BOOL repeat,
+                                                                        BOOL browser_key );
+BOOL accelerator_args_handled( ICoreWebView2AcceleratorKeyPressedEventArgs *iface, BOOL *browser_key );
 
 /* additional objects, extra.c */
 HRESULT execute_script_result_create( BOOL succeeded, const WCHAR *json, const WCHAR *error,
@@ -348,7 +351,10 @@ HRESULT client_cert_args_create( const struct msg *msg,
 void client_cert_args_complete( ICoreWebView2ClientCertificateRequestedEventArgs *iface );
 INT32 client_certificate_get_index( ICoreWebView2ClientCertificate *iface );
 HRESULT web_resource_response_view_create( LPCWSTR headers_text, int status, const WCHAR *reason,
-        const void *body, UINT body_len, ICoreWebView2WebResourceResponseView **out );
+        struct webview *webview, const char *content, ICoreWebView2WebResourceResponseView **out );
+HRESULT webview_response_content( struct webview *webview, const char *content, IUnknown *handler );
+void webview_response_content_hold( struct webview *webview );    /* until dropped */
+void webview_response_content_drop( struct webview *webview, const char *content );
 HRESULT web_resource_response_received_args_create( ICoreWebView2WebResourceRequest *request,
         ICoreWebView2WebResourceResponseView *response,
         ICoreWebView2WebResourceResponseReceivedEventArgs **out );
@@ -396,9 +402,11 @@ HRESULT web_resource_request_get_details( ICoreWebView2WebResourceRequest *iface
 HRESULT web_resource_response_create( IStream *content, int status, const WCHAR *reason, const WCHAR *headers,
                                       ICoreWebView2WebResourceResponse **out );
 ICoreWebView2WebResourceRequestedEventArgs *web_resource_args_create( const WCHAR *uri, const WCHAR *method,
-        const WCHAR *headers, int resource_context,
+        const WCHAR *headers, IStream *content, int resource_context,
         void (*done)( void *, ICoreWebView2WebResourceResponse *, ICoreWebView2WebResourceRequest * ),
         void *context );
+/* the body, if the application has set one: add it to a message, with 1 or 0 before it */
+void web_resource_request_write_content( ICoreWebView2WebResourceRequest *iface, struct msg_writer *w );
 void web_resource_args_complete( ICoreWebView2WebResourceRequestedEventArgs *iface );
 /* status, reason, headers and body of a response, for the host */
 void web_resource_response_write( ICoreWebView2WebResourceResponse *response, struct msg_writer *w );

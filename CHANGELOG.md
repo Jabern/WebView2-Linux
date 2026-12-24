@@ -10,6 +10,23 @@
 - Closing a WebView while its `NavigationStarting` handler runs asks nothing of the server. The
   undecided navigation's request was still sent.
 - A page's speculation rules no longer load other pages ahead, as with WebView2.
+- Going back or forward loads the page again, where Chromium showed the one it had kept in
+  memory. What was typed or scrolled there can be lost.
+- Settings that did nothing work: `AreDevToolsEnabled`, `IsZoomControlEnabled`,
+  `IsPinchZoomEnabled`, `IsBuiltInErrorPageEnabled`, `IsStatusBarEnabled`, and
+  `IsBrowserAcceleratorKeyEnabled` of an accelerator key's arguments.
+- `ZoomFactorChanged` is raised when the user zooms, and no longer when the application sets
+  `ZoomFactor`. That factor stays when the page goes on to another site, and Ctrl+0 returns to it.
+- F12 opens the developer tools in a window of their own; it could take over the page. Browser
+  shortcuts an application has no use for, such as Ctrl+N, no longer open browser windows.
+- The items of the context menu have WebView2's names, and Inspect works.
+- `Source` is the failed address after a navigation that failed.
+- `WebResourceRequested` gives the body a page sends (`Request.Content`; not one with a blob), and a body the
+  application sets is sent. Both did nothing.
+- `WebResourceResponseReceived` is raised when the headers of a response arrive instead of when all
+  of it has, for redirects too, and no longer for requests without a response.
+  `WebResourceResponseView.GetContent` gives the content; it was always empty.
+- `AddWebResourceRequestedFilterWithRequestSourceKinds` heeds the kinds.
 
 ## v0.1.11
 

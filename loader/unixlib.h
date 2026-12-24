@@ -44,6 +44,7 @@ struct host_recv_params
 {
     UINT64 handle;
     void *data;                 /* NULL: only return the size of the next message */
+                                /* a smaller size than that: the rest of the message is thrown away */
     UINT size;
 };
 

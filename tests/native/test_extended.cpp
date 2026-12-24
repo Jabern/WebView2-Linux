@@ -854,17 +854,17 @@ struct FrameMessageHandler : ICoreWebView2FrameWebMessageReceivedEventHandler {
 
 struct ResponseContentHandler : ICoreWebView2WebResourceResponseViewGetContentCompletedHandler {
     COM_HEAD(ResponseContentHandler, ICoreWebView2WebResourceResponseViewGetContentCompletedHandler)
-    bool done = false; HRESULT hr = E_FAIL; std::string bytes;
+    bool done = false; HRESULT hr = E_FAIL; std::string bytes, all;
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT e, IStream* content) override {
         hr = e; done = true;
-        if (content) bytes = stream_bytes(content);
+        if (content) all += bytes = stream_bytes(content);
         return S_OK;
     }
 };
 struct ResponseReceivedHandler : ICoreWebView2WebResourceResponseReceivedEventHandler {
     COM_HEAD(ResponseReceivedHandler, ICoreWebView2WebResourceResponseReceivedEventHandler)
     int count = 0; std::wstring req_uri, reason; int status = 0; bool headers_ok = false;
-    bool got_expected = false; int expected_status = 0; std::wstring expected_uri; bool expected_headers = false; bool expected_content = false;
+    bool got_expected = false; int expected_status = 0; std::wstring expected_uri; bool expected_headers = false;
     ResponseContentHandler* content = nullptr;
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebResourceResponseReceivedEventArgs* args) override {
         count++;
@@ -890,7 +890,7 @@ struct ResponseReceivedHandler : ICoreWebView2WebResourceResponseReceivedEventHa
                 resp->GetContent(content);
                 if (!got_expected && contains(req_uri, L"appassets.test") && status == 200) {
                     got_expected = true; expected_status = status; expected_uri = req_uri;
-                    expected_headers = headers_ok; expected_content = content->done && SUCCEEDED(content->hr);
+                    expected_headers = headers_ok;
                 }
             }
             resp->Release();
@@ -1833,8 +1833,8 @@ int wmain(int argc, wchar_t** argv)
             if (contains(zoom_view, L"1.5|400x")) { zoom_page_ok = true; break; }
             pump_ms(50);
         }
-        check(zreg == S_OK && zh.count >= 1 && z0 == 1.0 && z1 == 1.5 && zoom_page_ok,
-              L"Controller ZoomFactor put/get and page zoom", zoom_view);
+        check(zreg == S_OK && zh.count == 0 && z0 == 1.0 && z1 == 1.5 && zoom_page_ok,
+              L"Controller ZoomFactor put/get and page zoom, without an event", zoom_view);
         if (zreg == S_OK) ctrl->remove_ZoomFactorChanged(ztok);
 
         HRESULT sbz = ctrl->SetBoundsAndZoomFactor(orig_bounds, 1.0);
@@ -5472,11 +5472,12 @@ int wmain(int argc, wchar_t** argv)
         LPWSTR t = nullptr; wv->get_DocumentTitle(&t);
         vh_loaded = t && wcscmp(t, L"VHOST_OK") == 0; if (t) CoTaskMemFree(t);
         check(vh_loaded, L"Virtual host serves folder file");
-        wait_until([&]{ return rrh->count > 0 && rrh->content && rrh->content->done; }, 4000);
-        check(rrh->got_expected && rrh->expected_headers && rrh->expected_content,
+        auto has_content = [&]{ return rrh->content->all.find("VHOST_OK") != std::string::npos; };
+        wait_until([&]{ return rrh->count > 0 && has_content(); }, 4000);
+        check(rrh->got_expected && rrh->expected_headers && has_content(),
               L"WebResourceResponseReceived args/content",
               L"count=" + std::to_wstring(rrh->count) + L" status=" + std::to_wstring(rrh->expected_status) +
-              L" uri=" + rrh->expected_uri + L" hdr=" + std::to_wstring(rrh->expected_headers) + L" content=" + std::to_wstring(rrh->expected_content));
+              L" uri=" + rrh->expected_uri + L" hdr=" + std::to_wstring(rrh->expected_headers) + L" content=" + std::to_wstring(has_content()));
         wv22->remove_WebResourceResponseReceived(rtok);
         if (rrh->content) rrh->content->Release();
         rrh->Release();
