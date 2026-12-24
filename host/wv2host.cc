@@ -15491,26 +15491,48 @@ static bool page_window_event(const XEvent& ev) {
 // taken off the screen as soon as it is shown.
 static std::set<::Window> status_bar_off;    // the windows of these WebViews; parents_lock
 
-// Gives the page the keyboard back from the application's window around it, and only from that:
-// Chromium does not ask for it while it has not noticed yet that it lost it
+// Whether a window is in another one, at any depth
+static bool window_inside(Display* d, ::Window win, ::Window outer) {
+  while (win) {
+    ::Window root, parent, *children = nullptr;
+    unsigned int count;
+    if (!XQueryTree(d, win, &root, &parent, &children, &count)) return false;
+    if (children) XFree(children);
+    if (!parent || parent == root) return false;
+    if (parent == outer) return true;
+    win = parent;
+  }
+  return false;
+}
+
+// Gives the page the keyboard from the application's window around it, and only from that.
+// Chromium does not ask for it when it believes to have it: it has not noticed yet that it lost
+// it, or was given it while its window was not on the screen, which the X server refuses.
 static void page_take_keyboard(::Window page) {
   Display* d = cef_get_xdisplay();
   ::Window focus = 0;
   int revert;
   XWindowAttributes a;
   XGetInputFocus(d, &focus, &revert);
-  if (!page || !XGetWindowAttributes(d, page, &a) || a.map_state != IsViewable) return;
-  bool around = false;
-  for (::Window win = page; !around;) {
-    ::Window root, parent, *children = nullptr;
-    unsigned int count;
-    if (!XQueryTree(d, win, &root, &parent, &children, &count)) return;
-    if (children) XFree(children);
-    if (!parent || parent == root) return;
-    around = parent == focus;
-    win = parent;
-  }
+  if (!page || focus <= PointerRoot || !XGetWindowAttributes(d, page, &a) || a.map_state != IsViewable ||
+      !window_inside(d, page, focus))
+    return;
+  hlog("keyboard_take page=%lx from=%lx", page, focus);
   XSetInputFocus(d, page, RevertToParent, CurrentTime);
+  XFlush(d);
+}
+
+// A control of the application has the focus: its window gets the keyboard back from the page
+static void page_leave_keyboard(::Window page, ::Window window) {
+  Display* d = cef_get_xdisplay();
+  ::Window focus = 0;
+  int revert;
+  XGetInputFocus(d, &focus, &revert);
+  if (!page || !window || focus <= PointerRoot || (focus != page && !window_inside(d, focus, page)) ||
+      !window_inside(d, page, window))
+    return;
+  hlog("keyboard_leave page=%lx to=%lx", page, window);
+  XSetInputFocus(d, window, RevertToParent, CurrentTime);
   XFlush(d);
 }
 
@@ -16465,9 +16487,15 @@ static void handle_msg(Msg m) {
       break;
     }
     case WV2_FOCUS:
+      if (m.num(0)) {
+        page_take_keyboard(host->GetWindowHandle());
+        break;
+      }
       host->SetFocus(true);
-      if (m.num(0)) page_take_keyboard(host->GetWindowHandle());
       focus_log(v, "set");
+      break;
+    case WV2_UNFOCUS:
+      page_leave_keyboard(host->GetWindowHandle(), strtoul(m.str(0).c_str(), nullptr, 0));
       break;
     case WV2_EXTENSION_ADD: {
       std::string id = m.str(0), path = m.str(1);

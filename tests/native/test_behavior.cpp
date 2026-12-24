@@ -3596,7 +3596,63 @@ static void test_keyboard_focus(View& v)
     check(GetFocus() == edit && !wcscmp(text, L"c") && exec(v, L"keys") == L"\"ab\"",
           L"keyboard focus: a control of the application keeps it",
           std::wstring(text) + L" page " + exec(v, L"keys") + (GetFocus() == edit ? L"" : L" focus elsewhere"));
+
+    // from the page to the control and back, the window being active all the time
+    v.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    pump_ms(500);
+    run_sh(L"xdotool key d");
+    check(exec(v, L"keys") == L"\"abd\"", L"keyboard focus: the page gets keys again", exec(v, L"keys"));
+    SetFocus(edit);
+    pump_ms(500);
+    run_sh(L"xdotool key e");
+    GetWindowTextW(edit, text, 16);
+    check(!wcscmp(text, L"ce") && exec(v, L"keys") == L"\"abd\"", L"keyboard focus: the control gets keys after the page",
+          std::wstring(text) + L" page " + exec(v, L"keys"));
     DestroyWindow(edit);
+
+    // the WebView gets the focus while its window is not on the screen yet; when the window is
+    // activated, it gives the focus back to the control that had it, as those of WPF do
+    ShowWindow(v.hwnd, SW_HIDE);
+    pump_ms(300);
+    navigate_to_string(v, L"<body><script>window.keys='';addEventListener('keydown',e=>keys+=e.key)</script></body>");
+    SetForegroundWindow(v.hwnd);
+    v.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    pump_ms(300);
+    static HWND control;
+    control = GetFocus();
+    check(control && control != v.hwnd, L"keyboard focus: the WebView of a hidden window has it");
+    SetWindowLongPtrW(v.hwnd, GWLP_WNDPROC, (LONG_PTR)(WNDPROC)[](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (msg == WM_ACTIVATE && LOWORD(wp)) { SetFocus(control); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    });
+    ShowWindow(v.hwnd, SW_SHOW);
+    pump_ms(300);
+    run_sh(activate);
+    pump_ms(1500);
+    check(GetFocus() == control, L"keyboard focus: the WebView has it when the window is shown");
+    check(exec(v, L"document.hasFocus()") == L"true", L"keyboard focus: the page knows that it has it");
+    run_sh(L"xdotool key f");
+    check(exec(v, L"keys") == L"\"f\"", L"keyboard focus: given before the window was shown", exec(v, L"keys"));
+    SetWindowLongPtrW(v.hwnd, GWLP_WNDPROC, (LONG_PTR)DefWindowProcW);
+
+    // the same in a panel that is shown later: nothing gets activated then
+    HWND panel = CreateWindowExW(0, L"Wv2BehaviorTestWnd", L"", WS_CHILD | WS_VISIBLE, 0, 0, 700, 500, v.hwnd, nullptr, nullptr, nullptr);
+    v.controller->put_ParentWindow(panel);
+    pump_ms(500);
+    SetFocus(v.hwnd);
+    ShowWindow(panel, SW_HIDE);
+    pump_ms(500);
+    run_sh(activate);
+    v.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    pump_ms(2500);
+    control = GetFocus();
+    ShowWindow(panel, SW_SHOW);
+    pump_ms(1500);
+    check(control != v.hwnd && IsChild(panel, control) && GetFocus() == control, L"keyboard focus: the WebView of a hidden panel has it");
+    run_sh(L"xdotool key g");
+    check(exec(v, L"keys") == L"\"fg\"", L"keyboard focus: given before the panel was shown", exec(v, L"keys"));
+    v.controller->put_ParentWindow(v.hwnd);
+    DestroyWindow(panel);
 }
 
 static void test_user_settings(View& v)

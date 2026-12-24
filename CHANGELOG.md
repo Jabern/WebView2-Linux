@@ -32,7 +32,9 @@
   cannot wait, see [known issues](docs/known-issues.md).
 - A page keeps the keyboard when the window manager activates its window after the application has
   given it the focus, as at the start of an application. What was typed went nowhere until the page
-  was clicked.
+  was clicked. The same when it got the focus before its window was on the screen.
+- When the focus goes from a page to a control in the same window, the control gets the keys. The
+  page went on getting them.
 - The loader and `wv2host` of this version belong together: neither works with one of v0.1.11.
 - Not tested with real applications: sign-in, downloads, and applications that set
   `AreDevToolsEnabled` or `ZoomFactor`. The tests of this repository cover them only in part.

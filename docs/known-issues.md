@@ -58,6 +58,10 @@ documentation. Fixes are welcome; each item says what an application would notic
   `PRINTER_UNAVAILABLE`. Of the print settings it applies the printer, copies, orientation,
   page size and ranges, margins, scale, backgrounds and headers and footers.
 - `MoveFocusRequested` has no default action, and `MoveFocus` ignores the reason.
+- A control of the application that gets the focus while the mouse pointer is over a page in the
+  same window does not get the keys: X gives them to the window under the pointer.
+- `MoveFocus`, or `SetFocus` on the WebView's window, gives the page the keyboard also when the
+  user is typing in another application.
 - HTTP 4xx and 5xx responses are reported as successful navigations, and some network
   errors map to other `WebErrorStatus` values.
 - `HistoryChanged` is raised only when `CanGoBack` or `CanGoForward` change, and late.

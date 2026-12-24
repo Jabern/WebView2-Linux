@@ -45,7 +45,8 @@ enum wv2_msg
                                DevTools, zoom control, error page, pinch zoom, status bar */
     WV2_SET_BACKGROUND,     /* ARGB */
     WV2_SET_ZOOM,           /* factor */
-    WV2_FOCUS,              /* [1: after WV2_KEYBOARD_GONE, take the X keyboard focus from the window around] */
+    WV2_FOCUS,              /* [1: take the X keyboard focus, should a window around the page have it] */
+    WV2_UNFOCUS,            /* X window: gets the X keyboard focus if the page has it */
     WV2_OPEN_DEVTOOLS,
     WV2_POST_MESSAGE,       /* JSON, frame id (0 main) */
     WV2_POST_SHARED_BUFFER, /* frame id, access, additional data JSON, bytes */

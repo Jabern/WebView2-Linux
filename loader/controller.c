@@ -50,6 +50,7 @@ struct controller
     BOOL allow_external_drop;
     DWORD keyboard_time;    /* when and how often the page was given the keyboard back */
     UINT keyboard_count;
+    UINT focus_checks;      /* how often to look yet, in quick succession, whether the page has the keyboard */
     BOOL has_focus;         /* the host window has the Win32 focus */
     BOOL focus_reported;    /* GotFocus raised last, rather than LostFocus */
     BOOL is_composition;
@@ -107,6 +108,39 @@ static void send_simple( struct controller *controller, UINT type )
     host_send( controller->host, &w );
 }
 
+#define FOCUS_TIMER 1
+
+/* While the WebView has the focus, the page is to have the X keyboard focus, not the application's
+ * window it is in */
+static void controller_take_keyboard( struct controller *controller )
+{
+    GUITHREADINFO info = { sizeof(info) };
+    struct msg_writer w;
+
+    if (controller->closed || !controller->window || GetFocus() != controller->window ||
+        GetForegroundWindow() != GetAncestor( controller->window, GA_ROOT )) return;
+    /* a menu gets its keys through the application's window */
+    if (GetGUIThreadInfo( 0, &info ) &&
+        (info.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE | GUI_INMOVESIZE))) return;
+    msg_start( &w, WV2_FOCUS, controller->view, 0 );
+    msg_add_int( &w, 1 );
+    host_send( controller->host, &w );
+}
+
+/* and when another control of that window gets the focus, the window */
+static void controller_leave_keyboard( struct controller *controller, HWND focus )
+{
+    HWND root = GetAncestor( controller->window, GA_ROOT );
+    struct msg_writer w;
+    char xid[32];
+
+    if (controller->closed || !focus || GetAncestor( focus, GA_ROOT ) != root) return;
+    sprintf( xid, "%lu", (unsigned long)(UINT_PTR)GetPropW( root, L"__wine_x11_whole_window" ) );
+    msg_start( &w, WV2_UNFOCUS, controller->view, 0 );
+    msg_add_str( &w, xid );
+    host_send( controller->host, &w );
+}
+
 /* The window the browser shows in */
 
 static LRESULT host_window_message( struct controller *controller, HWND hwnd, UINT msg, WPARAM wparam,
@@ -120,11 +154,23 @@ static LRESULT host_window_message( struct controller *controller, HWND hwnd, UI
         if (!controller) break;
         send_simple( controller, WV2_FOCUS );
         controller->has_focus = TRUE;
+        /* the X keyboard focus moves later: Wine may still give it to the application's window, or that
+         * is not on the screen yet, for however long */
+        controller->focus_checks = 10;
+        SetTimer( hwnd, FOCUS_TIMER, 100, NULL );
         PostMessageW( hwnd, WM_WV2_FOCUS_CHANGED, 0, 0 );
+        return 0;
+    case WM_TIMER:
+        if (!controller || wparam != FOCUS_TIMER) break;
+        if (GetFocus() != hwnd) KillTimer( hwnd, FOCUS_TIMER );
+        else if (controller->focus_checks && !--controller->focus_checks) SetTimer( hwnd, FOCUS_TIMER, 500, NULL );
+        controller_take_keyboard( controller );
         return 0;
     case WM_KILLFOCUS:
         if (!controller) break;
         controller->has_focus = FALSE;
+        KillTimer( hwnd, FOCUS_TIMER );
+        controller_leave_keyboard( controller, (HWND)wparam );
         PostMessageW( hwnd, WM_WV2_FOCUS_CHANGED, 0, 0 );
         return 0;
     case WM_WV2_MOVE_FOCUS:
@@ -225,28 +271,18 @@ void controller_got_focus( struct controller *controller )
 }
 
 /* The X window of the application took the keyboard from the page, as it does when the window manager
- * activates it. While the WebView has the focus, the page is to have the keyboard. */
+ * activates it */
 static void controller_keyboard_gone( struct controller *controller )
 {
-    GUITHREADINFO info = { sizeof(info) };
     DWORD now = GetTickCount();
-    struct msg_writer w;
 
-    if (controller->closed || !controller->window || GetFocus() != controller->window ||
-        GetForegroundWindow() != GetAncestor( controller->window, GA_ROOT )) return;
-    /* a menu gets its keys through the application's window */
-    if (GetGUIThreadInfo( 0, &info ) &&
-        (info.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE | GUI_INMOVESIZE))) return;
     /* should something else insist on it, let it have it */
     if (now - controller->keyboard_time > 1000)
     {
         controller->keyboard_time = now;
         controller->keyboard_count = 0;
     }
-    if (++controller->keyboard_count > 5) return;
-    msg_start( &w, WV2_FOCUS, controller->view, 0 );
-    msg_add_int( &w, 1 );
-    host_send( controller->host, &w );
+    if (++controller->keyboard_count <= 5) controller_take_keyboard( controller );
 }
 
 /* browser_key: whether the browser may use the key, if the application did not handle it */
