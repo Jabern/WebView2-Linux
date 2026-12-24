@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2
 
 - The browser no longer stands still while a `NavigationStarting` or `FrameNavigationStarting`
   handler runs, for example one that shows a dialog: WebViews of other threads go on, and pages
@@ -21,12 +21,15 @@
   shortcuts an application has no use for, such as Ctrl+N, no longer open browser windows.
 - The items of the context menu have WebView2's names, and Inspect works.
 - `Source` is the failed address after a navigation that failed.
-- `WebResourceRequested` gives the body a page sends (`Request.Content`; not one with a blob), and a body the
-  application sets is sent. Both did nothing.
+- `WebResourceRequested` gives the body a page sends (`Request.Content`; not one with a blob), and
+  a body the application sets is sent. Both did nothing.
 - `WebResourceResponseReceived` is raised when the headers of a response arrive instead of when all
   of it has, for redirects too, and no longer for requests without a response.
   `WebResourceResponseView.GetContent` gives the content; it was always empty.
 - `AddWebResourceRequestedFilterWithRequestSourceKinds` heeds the kinds.
+- The loader and `wv2host` of this version belong together: neither works with one of v0.1.11.
+- Not tested with real applications: sign-in, downloads, and applications that set
+  `AreDevToolsEnabled` or `ZoomFactor`. The tests of this repository cover them only in part.
 
 ## v0.1.11
 
