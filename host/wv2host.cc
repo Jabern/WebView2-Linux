@@ -744,6 +744,8 @@ struct View {
   int menu_x = 0, menu_y = 0;     // where the context menu was opened, for Inspect
   // IsScriptEnabled (applied from the next navigation on), IsWebMessageEnabled (new documents),
   // AreHostObjectsAllowed
+  std::vector<std::function<void()>> script_waiting;  // navigations, until the page's process has it
+  int script_sending = 0;
   bool script_enabled = true, script_applied = true, web_messages = true, host_objects_allowed = true;
   std::vector<ResourceFilter> filters;           // filters_lock
   std::vector<std::string> host_objects;                  // the top-level document's
@@ -9419,7 +9421,23 @@ static void apply_script_enabled(View* view) {
   view->script_applied = view->script_enabled;
   CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
   p->SetBool("value", !view->script_enabled);
-  devtools_call(view, "Emulation.setScriptExecutionDisabled", p, nullptr);
+  // The navigation goes on once this has arrived: the new page's scripts could be faster
+  view->script_sending++;
+  uint32_t id = view->id;
+  auto sent = std::make_shared<bool>(false);
+  auto arrived = [id, sent] {
+    auto it = views.find(id);
+    if (*sent || it == views.end()) return;
+    *sent = true;
+    if (--it->second->script_sending) return;
+    std::vector<std::function<void()>> waiting;
+    waiting.swap(it->second->script_waiting);
+    for (const auto& go : waiting) go();
+  };
+  // a page that hangs does not answer, and must not keep the application from leaving it
+  CefPostDelayedTask(TID_UI, base::BindOnce([](std::function<void()> f) { f(); }, std::function<void()>(arrived)), 2000);
+  devtools_then(view, "Emulation.setScriptExecutionDisabled", p,
+                [arrived](bool, CefRefPtr<CefDictionaryValue>) { arrived(); });
   frame_sessions_send(view, "Emulation.setScriptExecutionDisabled", p);
 }
 
@@ -14104,6 +14122,11 @@ class Client : public CefClient,
   void navigation_answered(std::string key, std::shared_ptr<NavGate> gate, std::function<void(bool)> answered,
                            bool cancel) {
     answered(cancel);
+    View* v = view();
+    if (!cancel && v && v->script_sending) {
+      v->script_waiting.push_back([gate] { nav_gate_answer(gate, false); });
+      return;
+    }
     nav_gate_answer(gate, cancel);
     if (!cancel) return;
     if (gate->shown && nav_gate_missed(view_, key, gate)) navigation_blank(key);
@@ -14270,6 +14293,7 @@ class Client : public CefClient,
     // allows that
     if (!(v = view())) return false;
     bool browser_key = reply.fields.size() > 1 ? reply.num(1) != 0 : v->accelerator_keys;
+    hlog("accelerator view=%u type=%d key=%d modifiers=%x browser=%d", view_, e.type, e.windows_key_code, e.modifiers, browser_key);
     if (browser_key) v->page_only_keys.erase(e.windows_key_code);
     else v->page_only_keys.insert(e.windows_key_code);
     return false;
@@ -14277,6 +14301,7 @@ class Client : public CefClient,
   // The page did not use the key: true keeps the browser from doing so
   bool OnKeyEvent(CefRefPtr<CefBrowser>, const CefKeyEvent& e, CefEventHandle) override {
     View* v = view();
+    if (e.type == KEYEVENT_RAWKEYDOWN && is_accelerator(e)) hlog("accelerator_unused view=%u key=%d", view_, e.windows_key_code);
     return v && e.type == KEYEVENT_RAWKEYDOWN && v->page_only_keys.count(e.windows_key_code);
   }
 

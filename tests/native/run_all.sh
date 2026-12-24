@@ -92,7 +92,7 @@ echo "== extended API test =="
 # a new profile: Wine reuses process ids, and with them the test's profile folder
 clear_profiles wv2_ext_test_
 set +e
-rm -f "$ART/extended-host.log" "$ART/notify-signals.log" "$ART/action-click.log" "$ART/context-menu-click.log" $T/action-click-trigger $T/context-menu-click-trigger
+rm -f "$ART/extended-host.log" "$ART"/behavior-host.log* "$ART/notify-signals.log" "$ART/action-click.log" "$ART/context-menu-click.log" $T/action-click-trigger $T/context-menu-click-trigger
 python3 "$HERE/notify_signal_helper.py" "$ART/extended-host.log" > "$ART/notify-signals.log" 2>&1 &
 notify_helper=$!
 python3 "$HERE/action_click_helper.py" "$ART/extended-host.log" $T/action-click-trigger > "$ART/action-click.log" 2>&1 &
@@ -116,7 +116,10 @@ if [ "$ext_rc" -ne 0 ] || ! grep -q 'EXTENDED TEST SUMMARY passes=.* failures=0'
 fi
 echo "== behaviour test =="
 clear_profiles wv2_behavior_test_
+WV2HOST_LOG="$ART/behavior-host.log"
+export WV2HOST_LOG
 run_test "$HERE/build/test_behavior.exe" "$ART/behavior.log" 'BEHAVIOR TEST SUMMARY' 600
+unset WV2HOST_LOG
 echo "== several applications on one user data folder =="
 clear_profiles wv2_shared_folder_
 # browsers that take 3 s to end, so that an application started again at once has to wait

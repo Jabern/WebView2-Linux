@@ -387,6 +387,14 @@ static void test_settings(View& v)
     check(navigate_to_string(v, page), L"IsScriptEnabled TRUE again: page loads");
     title = exec(v, L"document.title");
     check(title == L"\"script ran\"", L"IsScriptEnabled TRUE: page script runs", title);
+    // the setting is there before the page is, however fast that comes
+    int wrong = 0;
+    for (int i = 0; i < 40; i++) {
+        v.settings->put_IsScriptEnabled(i % 2);
+        navigate_to_string(v, page);
+        if (exec(v, L"document.title") != (i % 2 ? L"\"script ran\"" : L"\"start\"")) wrong++;
+    }
+    check(wrong == 0, L"IsScriptEnabled: turned on and off 40 times", std::to_wstring(wrong) + L" wrong");
 
     // IsWebMessageEnabled FALSE
     v.settings->put_IsWebMessageEnabled(FALSE);

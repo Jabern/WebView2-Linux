@@ -27,6 +27,8 @@ documentation. Fixes are welcome; each item says what an application would notic
 - With `IsBuiltInErrorPageEnabled` off, Chromium's page for a crashed renderer is still shown;
   only the page for a failed navigation is left blank.
 - Settings for keys, zoom and DevTools apply at once, not from the next navigation on.
+- `IsScriptEnabled` can come too late for a script at the start of the page when going back or
+  forward, for a site that has or had a service worker, or when the page before it hangs.
 - Two WebViews of one profile that show the same site share its zoom on screen: Chromium keeps
   it by site. Each still reports its own `ZoomFactor`.
 - While a `NavigationStarting` or `FrameNavigationStarting` handler runs, calls to the WebViews
