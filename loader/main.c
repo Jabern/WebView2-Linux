@@ -86,17 +86,150 @@ static void message_reply_default( struct message_target *target, struct msg *m 
     message_unlock();
 }
 
+/* While an application's NavigationStarting handler runs, nothing else of ours is called on its
+ * thread, as in Edge: messages a nested message loop takes from the queue are held, in order,
+ * until the handler has returned. */
+
+#define WM_WV2_HELD (WM_APP + 0x7a4)
+
+struct held_message
+{
+    struct list entry;
+    HWND hwnd;
+    struct msg *msg;
+};
+
+struct held_thread
+{
+    struct list entry;
+    DWORD tid;
+    UINT depth;            /* handlers running */
+    struct list messages;
+};
+
+static struct list held_threads = LIST_INIT( held_threads );   /* under message_cs */
+
+static struct held_thread *held_thread_find( void )
+{
+    struct held_thread *thread;
+
+    LIST_FOR_EACH_ENTRY( thread, &held_threads, struct held_thread, entry )
+        if (thread->tid == GetCurrentThreadId()) return thread;
+    return NULL;
+}
+
+void messages_hold( void )
+{
+    struct held_thread *thread;
+
+    message_lock();
+    if (!(thread = held_thread_find()) && (thread = calloc( 1, sizeof(*thread) )))
+    {
+        thread->tid = GetCurrentThreadId();
+        list_init( &thread->messages );
+        list_add_tail( &held_threads, &thread->entry );
+    }
+    if (thread) thread->depth++;
+    message_unlock();
+}
+
+/* the held messages are handled once the current one is done */
+void messages_unhold( void )
+{
+    struct held_thread *thread;
+
+    message_lock();
+    if ((thread = held_thread_find()) && thread->depth) thread->depth--;
+    message_unlock();
+}
+
+static BOOL message_held( HWND hwnd, struct msg *m )
+{
+    struct held_thread *thread;
+    struct held_message *held = NULL;
+
+    message_lock();
+    if ((thread = held_thread_find()) && thread->depth && (held = malloc( sizeof(*held) )))
+    {
+        held->hwnd = hwnd;
+        held->msg = m;
+        list_add_tail( &thread->messages, &held->entry );
+    }
+    message_unlock();
+    return !!held;
+}
+
+/* the next held message of the thread once no handler runs, or of one window that is going */
+static struct msg *message_take_held( HWND *hwnd, BOOL going )
+{
+    struct held_thread *thread;
+    struct held_message *held;
+    struct msg *m = NULL;
+
+    message_lock();
+    if ((thread = held_thread_find()) && (going || !thread->depth))
+    {
+        LIST_FOR_EACH_ENTRY( held, &thread->messages, struct held_message, entry )
+        {
+            if (going && held->hwnd != *hwnd) continue;
+            *hwnd = held->hwnd;
+            m = held->msg;
+            list_remove( &held->entry );
+            free( held );
+            break;
+        }
+        if (!thread->depth && list_empty( &thread->messages ))
+        {
+            list_remove( &thread->entry );
+            free( thread );
+        }
+        else if (m && !going)
+        {
+            /* a handler that waits in a message loop of its own gets the rest there */
+            held = LIST_ENTRY( list_head( &thread->messages ), struct held_message, entry );
+            PostMessageW( held->hwnd, WM_WV2_HELD, 0, 0 );
+        }
+    }
+    message_unlock();
+    return m;
+}
+
 /* answer and drop the messages still queued for a window whose object is gone */
 static void message_window_drain( HWND hwnd, struct message_target *target )
 {
     MSG queued;
+    struct msg *held;
 
+    while ((held = message_take_held( &hwnd, TRUE )))
+    {
+        message_reply_default( target, held );
+        free( held );
+    }
     while (PeekMessageW( &queued, hwnd, WM_WV2_MESSAGE, WM_WV2_MESSAGE, PM_REMOVE ))
     {
         struct msg *m = (struct msg *)queued.lParam;
         message_reply_default( target, m );
         free( m );
     }
+}
+
+static void message_dispatch( HWND hwnd, struct msg *m )
+{
+    struct message_target *target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
+    void *context = message_window_object( hwnd );
+
+    /* the callback releases the reference */
+    if (context) target->callback( context, m );
+    else message_reply_default( target, m );
+    free( m );
+}
+
+static void messages_handle_held( void )
+{
+    struct msg *m;
+    HWND hwnd;
+
+    while ((m = message_take_held( &hwnd, FALSE ))) message_dispatch( hwnd, m );
 }
 
 static LRESULT CALLBACK message_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
@@ -106,12 +239,28 @@ static LRESULT CALLBACK message_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPA
     if (msg == WM_WV2_MESSAGE)
     {
         struct msg *m = (struct msg *)lparam;
-        void *context = message_window_object( hwnd );
 
-        /* the callback releases the reference */
-        if (context) target->callback( context, m );
-        else message_reply_default( target, m );
-        free( m );
+        if (message_held( hwnd, m ))
+        {
+            /* the browser stands still until it has the answer to these: the key is not handled,
+             * there is no menu, an extension is denied its permission */
+            if (m->type == WV2_ACCELERATOR_KEY || m->type == WV2_CONTEXT_MENU_REQUEST ||
+                (m->type == WV2_PERMISSION_REQUEST && m->count > 4))
+            {
+                message_reply_default( target, m );
+                m->req = 0;
+                m->type = 0;
+            }
+            return 0;
+        }
+        messages_handle_held();   /* they came first */
+        message_dispatch( hwnd, m );
+        messages_handle_held();
+        return 0;
+    }
+    if (msg == WM_WV2_HELD)
+    {
+        messages_handle_held();
         return 0;
     }
     if (msg == WM_WV2_DESTROY)

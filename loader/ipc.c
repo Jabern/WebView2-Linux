@@ -184,9 +184,7 @@ void host_reply_default( struct host *host, const struct msg *msg )
 
     switch (msg->type)
     {
-    /* the first field 0: go on as the browser would (allow the navigation, no handler, ...) */
-    case WV2_NAVIGATION_STARTING:
-    case WV2_FRAME_NAVIGATION_STARTING:
+    /* the first field 0: go on as the browser would (no handler, ...) */
     case WV2_NEW_WINDOW:
     case WV2_ACCELERATOR_KEY:
     case WV2_RESOURCE_REQUEST:
@@ -195,6 +193,8 @@ void host_reply_default( struct host *host, const struct msg *msg )
         value = 0;
         break;
     /* the first field 1: cancel */
+    case WV2_NAVIGATION_STARTING:    /* undecided: it asks no server */
+    case WV2_FRAME_NAVIGATION_STARTING:
     case WV2_DOWNLOAD_STARTING:
     case WV2_BASIC_AUTH_REQUEST:
     case WV2_SERVER_CERT_ERROR:      /* 1 is CANCEL: 0 would be ALWAYS_ALLOW */

@@ -356,7 +356,9 @@ static void navigation_starting( struct webview *webview, const struct msg *msg 
             msg->count > 3 ? (COREWEBVIEW2_NAVIGATION_KIND)msg_int( msg, 3 )
                            : COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT )))
     {
+        messages_hold();
         event_invoke( &webview->navigation_starting, webview_sender( webview ), (IUnknown *)args );
+        messages_unhold();
         cancel = navigation_starting_args_cancel( args );
         ICoreWebView2NavigationStartingEventArgs_Release( args );
     }
@@ -1631,10 +1633,13 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
     case WV2_FRAME_NAVIGATION_STARTING:
     {
         WCHAR *uri = msg_wstr( msg, 1 );
-        BOOL cancel = frame_obj_navigation_starting( &webview->frames, (UINT32)msg_int( msg, 0 ), uri,
-                                                     !!msg_int( msg, 2 ), !!msg_int( msg, 3 ),
-                                                     msg->count > 4 ? msg_int( msg, 4 ) : 0,
-                                                     &webview->frame_navigation_starting, webview_sender( webview ) );
+        BOOL cancel;
+        messages_hold();
+        cancel = frame_obj_navigation_starting( &webview->frames, (UINT32)msg_int( msg, 0 ), uri,
+                                                !!msg_int( msg, 2 ), !!msg_int( msg, 3 ),
+                                                msg->count > 4 ? msg_int( msg, 4 ) : 0,
+                                                &webview->frame_navigation_starting, webview_sender( webview ) );
+        messages_unhold();
         free( uri );
         if (msg->req) reply_int( webview, msg, cancel );  /* 0: too late to cancel */
         break;

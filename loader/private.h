@@ -100,6 +100,8 @@ HWND message_window_create( void (*callback)( void *, struct msg * ), void *cont
 void *message_window_object( HWND hwnd );
 void message_lock( void );
 void message_unlock( void );
+void messages_hold( void );
+void messages_unhold( void );
 BOOL object_try_ref( LONG *ref );
 void message_window_detach( HWND hwnd, struct host *host );
 void message_window_destroy( HWND hwnd, struct host *host );

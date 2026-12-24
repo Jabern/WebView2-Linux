@@ -282,6 +282,8 @@ struct AsyncRequest {
 // where an empty answer would allow
 static Msg default_reply(uint32_t type, uint32_t view) {
   switch (type) {
+    case WV2_NAVIGATION_STARTING:
+    case WV2_FRAME_NAVIGATION_STARTING:
     case WV2_DOWNLOAD_STARTING:
     case WV2_BASIC_AUTH_REQUEST:
     case WV2_SERVER_CERT_ERROR:   // 0 would be ALWAYS_ALLOW
@@ -292,7 +294,7 @@ static Msg default_reply(uint32_t type, uint32_t view) {
       return make_msg(WV2_REPLY, view, 0, {"1", "-1"});
     case WV2_HOST_OBJECT_CALL:
       return make_msg(WV2_HOST_OBJECT_RESULT, view, 0, {"0", "the WebView is gone"});
-    default:   // navigations go on as the browser would, dialogs dismissed, permissions denied
+    default:   // the browser goes on as it would, dialogs dismissed, permissions denied
       return make_msg(WV2_REPLY, view, 0, {"0"});
   }
 }
@@ -887,6 +889,8 @@ struct View {
   // committed one whose NavigationCompleted is still to come. A redirect keeps its id.
   uint64_t nav_next = 0, nav_pending = 0, nav_current = 0;
   std::string nav_pending_url, nav_current_url;
+  bool workers_known = false;       // DevTools told of the profile's service workers, and goes on to
+  bool app_watches_workers = false; // the application turned on DevTools' ServiceWorker domain
   int pending_setup = 0;                         // DevTools calls to finish before WV2_CREATED
 };
 
@@ -3328,6 +3332,9 @@ static void profile_watch_start(View* v, uint32_t flags) {
   }
   if (added & 1) workers_auto_attach(v, "");
   if ((added & 1) && !v->sw_enabled) {
+    // on already, for worker_origins: those there are are told only when it is turned on
+    int off = v->browser ? v->browser->GetHost()->ExecuteDevToolsMethod(0, "ServiceWorker.disable", nullptr) : 0;
+    if (off) v->own_root_ids.insert(off);
     devtools_then(v, "ServiceWorker.enable", CefDictionaryValue::Create(),
                   [view = v->id](bool, CefRefPtr<CefDictionaryValue>) {
                     auto it = views.find(view);
@@ -8646,7 +8653,7 @@ static void extension_permissions_op(bool from_background, const std::string& ru
     Msg reply;
     if (request_sync(make_msg(WV2_PERMISSION_REQUEST, view_id, 0,
             {std::to_string(0), "chrome-extension://" + rt->id + "/", "1",
-             std::to_string(frame_id)}), &reply, 60000)) {
+             std::to_string(frame_id), "1"}), &reply, 60000)) {  // 1: the browser stands still
       allowed = reply.num(0) == 1;
     }
     hlog("permissions_request_prompt ext=%s view=%u frame=%u allowed=%d", rt->id.c_str(),
@@ -9980,6 +9987,228 @@ static std::vector<DnrRule> extension_collect_dnr_rules(View* v, const std::stri
   });
   return rules;
 }
+
+// A navigation waits for the application's NavigationStarting handler, which may show a dialog
+// and take minutes. OnBeforeBrowse can only wait by stopping the browser for every WebView, so
+// the navigation goes on from there and its network request waits here: the browser runs on,
+// and the page stays until the answer.
+// Only where there is sure to be a request: a page from a service worker, or one the browser
+// kept for going back, comes without.
+struct NavGate {
+  uint64_t id = 0;
+  int unanswered = 0;    // a redirect asks again
+  bool cancel = false;
+  bool refused = false;  // a request was
+  bool shown = false;    // its page came without a request, before the answer
+  std::string url;
+  std::vector<std::function<void(bool)>> requests;  // what waits, called with whether to cancel
+};
+static std::mutex nav_gates_lock;
+// by view and frame ("main" or its key): the frame's latest navigation
+static std::map<std::pair<uint32_t, std::string>, std::shared_ptr<NavGate>> nav_gates;
+
+// The sites with a service worker, by profile: its answer to a navigation is no request of the
+// browser. DevTools tells of the stored ones when a WebView is made and of each new one before
+// its script runs. A site stays when its worker is gone; it costs little.
+static std::map<std::string, std::set<std::string>> worker_origins;  // UI thread
+
+static std::string url_origin_key(const std::string& url) {
+  CefURLParts parts;
+  return CefParseURL(url, parts) ? CefString(&parts.origin).ToString() : "";
+}
+
+static void worker_origins_note(View* v, const std::string& params) {
+  CefRefPtr<CefValue> parsed = CefParseJSON(params, JSON_PARSER_RFC);
+  CefRefPtr<CefListValue> list = parsed && parsed->GetType() == VTYPE_DICTIONARY
+                                     ? parsed->GetDictionary()->GetList("registrations") : nullptr;
+  for (size_t i = 0; list && i < list->GetSize(); i++) {
+    std::string origin = url_origin_key(list->GetDictionary(i)->GetString("scopeURL").ToString());
+    if (worker_origins[extension_profile_key(v)].insert(origin).second)
+      hlog("worker_origin view=%u %s", v->id, origin.c_str());
+  }
+}
+
+static bool worker_possible(View* v, const std::string& url) {
+  if (!v->workers_known) return true;
+  std::string origin = url_origin_key(url);
+  return origin.empty() || worker_origins[extension_profile_key(v)].count(origin);
+}
+
+// Whether a navigation to the address makes a request that can wait
+static bool navigation_has_request(const std::string& url) {
+  std::string scheme = url.substr(0, url.find(':'));
+  for (char& c : scheme) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  return scheme == "http" || scheme == "https" || scheme == "file" || scheme == "data";
+}
+
+// Requests of a navigation that was replaced never go out: their callbacks would let them
+static void nav_requests_end(std::vector<std::function<void(bool)>>&& requests, bool cancel) {
+  for (auto& request : requests) request(cancel);
+}
+
+static std::shared_ptr<NavGate> nav_gate_close(uint32_t view, const std::string& frame, uint64_t id,
+                                               const std::string& url) {
+  std::vector<std::function<void(bool)>> replaced;
+  std::shared_ptr<NavGate> gate;
+  {
+    std::lock_guard<std::mutex> lock(nav_gates_lock);
+    std::shared_ptr<NavGate>& latest = nav_gates[std::make_pair(view, frame)];
+    if (!latest || latest->id != id) {
+      if (latest) replaced.swap(latest->requests);
+      latest = std::make_shared<NavGate>();
+      latest->id = id;
+    }
+    latest->unanswered++;
+    latest->url = url;
+    gate = latest;
+  }
+  nav_requests_end(std::move(replaced), true);
+  return gate;
+}
+
+// A Cancel, as soon as it is there (IPC thread): the UI thread may be waiting for the answer
+// about this navigation's redirect
+static void nav_gate_refuse(const std::shared_ptr<NavGate>& gate) {
+  std::vector<std::function<void(bool)>> requests;
+  {
+    std::lock_guard<std::mutex> lock(nav_gates_lock);
+    gate->cancel = true;
+    requests.swap(gate->requests);
+    if (!requests.empty()) gate->refused = true;
+  }
+  nav_requests_end(std::move(requests), true);
+}
+
+// A page is shown in the frame. True: the application cancelled it. That is not to happen, a
+// page without a request that waited: see navigation_can_wait.
+static bool nav_gate_shown(uint32_t view, const std::string& frame, const std::string& url) {
+  std::lock_guard<std::mutex> lock(nav_gates_lock);
+  auto it = nav_gates.find(std::make_pair(view, frame));
+  if (it == nav_gates.end()) return false;
+  NavGate& gate = *it->second;
+  if (gate.refused || gate.url != url || (!gate.cancel && !gate.unanswered)) return false;
+  hlog("nav_shown_early view=%u frame=%s id=%llu cancelled=%d", view, frame.c_str(), (unsigned long long)gate.id,
+       gate.cancel ? 1 : 0);
+  gate.shown = true;
+  return gate.cancel;
+}
+
+// One answer for the navigation: any Cancel is final, and it goes on once there are all
+static void nav_gate_answer(const std::shared_ptr<NavGate>& gate, bool cancel) {
+  std::vector<std::function<void(bool)>> requests;
+  {
+    std::lock_guard<std::mutex> lock(nav_gates_lock);
+    gate->unanswered--;
+    gate->cancel |= cancel;
+    if (!gate->cancel && gate->unanswered) return;
+    requests.swap(gate->requests);
+    cancel = gate->cancel;
+    if (cancel && !requests.empty()) gate->refused = true;
+  }
+  nav_requests_end(std::move(requests), cancel);
+}
+
+// Whether the frame's latest navigation was cancelled: its redirects are too
+static bool nav_gate_cancelled(uint32_t view, const std::string& frame) {
+  std::lock_guard<std::mutex> lock(nav_gates_lock);
+  auto it = nav_gates.find(std::make_pair(view, frame));
+  return it != nav_gates.end() && it->second->cancel;
+}
+
+// Whether a cancelled navigation is still the frame's latest and no request of it was refused
+static bool nav_gate_missed(uint32_t view, const std::string& frame, const std::shared_ptr<NavGate>& gate) {
+  std::lock_guard<std::mutex> lock(nav_gates_lock);
+  auto it = nav_gates.find(std::make_pair(view, frame));
+  return it != nav_gates.end() && it->second == gate && !gate->refused;
+}
+
+static void nav_gates_remove(uint32_t view, const std::string* frame = nullptr) {
+  std::vector<std::function<void(bool)>> requests;
+  {
+    std::lock_guard<std::mutex> lock(nav_gates_lock);
+    for (auto it = nav_gates.begin(); it != nav_gates.end();) {
+      if (it->first.first != view || (frame && it->first.second != *frame)) { ++it; continue; }
+      for (auto& request : it->second->requests) requests.push_back(std::move(request));
+      it->second->requests.clear();
+      it = nav_gates.erase(it);
+    }
+  }
+  nav_requests_end(std::move(requests), true);
+}
+
+// The request of a navigation: waits at its frame's gate, then does what the handler for its
+// address does
+class NavigationRequestHandler : public CefResourceRequestHandler {
+ public:
+  NavigationRequestHandler(uint32_t view, std::string frame, CefRefPtr<CefResourceRequestHandler> next)
+      : view_(view), frame_(std::move(frame)), next_(next) {}
+  ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                                   CefRefPtr<CefRequest> request, CefRefPtr<CefCallback> callback) override {
+    bool cancel = false;
+    {
+      std::lock_guard<std::mutex> lock(nav_gates_lock);
+      auto it = nav_gates.find(std::make_pair(view_, frame_));
+      if (it != nav_gates.end()) {
+        cancel = it->second->cancel;
+        if (cancel) it->second->refused = true;
+        else if (it->second->unanswered) {
+          hlog("nav_wait view=%u frame=%s id=%llu", view_, frame_.c_str(), (unsigned long long)it->second->id);
+          CefRefPtr<NavigationRequestHandler> self = this;
+          it->second->requests.push_back([self, browser, frame, request, callback](bool cancelled) {
+            if (cancelled) callback->Cancel();
+            else CefPostTask(TID_IO, base::BindOnce(&NavigationRequestHandler::Go, self, browser, frame, request, callback));
+          });
+          return RV_CONTINUE_ASYNC;
+        }
+      }
+    }
+    if (cancel) return RV_CANCEL;
+    return next_ ? next_->OnBeforeResourceLoad(browser, frame, request, callback) : RV_CONTINUE;
+  }
+  CefRefPtr<CefCookieAccessFilter> GetCookieAccessFilter(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                                                         CefRefPtr<CefRequest> request) override {
+    return next_ ? next_->GetCookieAccessFilter(browser, frame, request) : nullptr;
+  }
+  CefRefPtr<CefResourceHandler> GetResourceHandler(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                                                   CefRefPtr<CefRequest> request) override {
+    return next_ ? next_->GetResourceHandler(browser, frame, request) : nullptr;
+  }
+  void OnResourceRedirect(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
+                          CefRefPtr<CefResponse> response, CefString& new_url) override {
+    if (next_) next_->OnResourceRedirect(browser, frame, request, response, new_url);
+  }
+  bool OnResourceResponse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
+                          CefRefPtr<CefResponse> response) override {
+    return next_ && next_->OnResourceResponse(browser, frame, request, response);
+  }
+  CefRefPtr<CefResponseFilter> GetResourceResponseFilter(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                                                         CefRefPtr<CefRequest> request,
+                                                         CefRefPtr<CefResponse> response) override {
+    return next_ ? next_->GetResourceResponseFilter(browser, frame, request, response) : nullptr;
+  }
+  void OnResourceLoadComplete(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
+                              CefRefPtr<CefResponse> response, URLRequestStatus status, int64_t length) override {
+    if (next_) next_->OnResourceLoadComplete(browser, frame, request, response, status, length);
+  }
+  void OnProtocolExecution(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
+                           bool& allow) override {
+    if (next_) next_->OnProtocolExecution(browser, frame, request, allow);
+  }
+
+ private:
+  void Go(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
+          CefRefPtr<CefCallback> callback) {
+    switch (next_ ? next_->OnBeforeResourceLoad(browser, frame, request, callback) : RV_CONTINUE) {
+      case RV_CANCEL: callback->Cancel(); break;
+      case RV_CONTINUE: callback->Continue(); break;
+      default: break;  // it continues the request itself
+    }
+  }
+  uint32_t view_;
+  std::string frame_;
+  CefRefPtr<CefResourceRequestHandler> next_;
+  IMPLEMENT_REFCOUNTING(NavigationRequestHandler);
+};
 
 static CefRefPtr<CefResourceRequestHandler> create_view_resource_request_handler(uint32_t view_id,
                                                                                 const std::string& url,
@@ -12635,7 +12864,25 @@ class Client : public CefClient,
       return;
     }
     register_bootstrap(v);
+    v->pending_setup++;
+    devtools_then(v, "ServiceWorker.enable", nullptr, [this](bool ok, CefRefPtr<CefDictionaryValue>) {
+      if (!ok) workers_listed(false);
+    });
+    CefPostDelayedTask(TID_UI, base::BindOnce(&Client::workers_listed, this, false), 3000);
     workers_auto_attach(v, "");
+  }
+  // The first list of service workers is there, or will not come: then every navigation counts as
+  // one that a worker may answer
+  bool workers_awaited_ = true;
+  void workers_listed(bool known) {
+    View* v = view();
+    if (!v) return;
+    if (known) v->workers_known = true;
+    if (!workers_awaited_) return;
+    workers_awaited_ = false;
+    if (!known) hlog("workers_unknown view=%u", view_);
+    if (v->pending_setup) v->pending_setup--;
+    send_created(v);
   }
 
   bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, int, const CefString& url,
@@ -13105,6 +13352,7 @@ class Client : public CefClient,
     View* v = view();
     if (!v || !frame || frame->IsMain()) return;
     std::string key = frame_key(frame);
+    nav_gates_remove(view_, &key);
     auto unknown = new_frame(v, key);
     if (unknown != v->new_frames.end()) {
       v->new_frames.erase(unknown);
@@ -13202,6 +13450,7 @@ class Client : public CefClient,
     {
       std::lock_guard<std::recursive_mutex> state(state_lock);
       views.erase(view_);
+      nav_gates_remove(view_);
       delete v;
     }
     if (views.empty() && ipc_closed) CefQuitMessageLoop();
@@ -13250,6 +13499,11 @@ class Client : public CefClient,
   }
   void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
     View* v = view();
+    if (v && frame) {
+      std::string key = frame->IsMain() ? "main" : frame_key(frame);
+      if (nav_gate_shown(view_, key, frame->GetURL().ToString()))
+        CefPostTask(TID_UI, base::BindOnce(&Client::navigation_blank, this, key));
+    }
     if (v && frame && !v->hidden_extension_tab) profile_note_origin(v, frame->GetURL().ToString());
     if (!frame->IsMain()) {
       if (v) {
@@ -13476,6 +13730,8 @@ class Client : public CefClient,
       external_navigation(v, frame, request, raw_url, user_gesture, is_redirect);
       return true;
     }
+    const std::string gate_key = frame->IsMain() ? "main" : frame_key(frame);
+    if (is_redirect && nav_gate_cancelled(view_, gate_key)) return true;
     std::string mapped = map_file_url(raw_url);
     if (mapped != raw_url) {
       request->SetURL(mapped);
@@ -13503,7 +13759,6 @@ class Client : public CefClient,
           send_msg(make_msg(WV2_FRAME_NAME_CHANGED, view_, 0, {std::to_string(fid), current_name}));
         }
       }
-      Msg reply;
       // one series of ids with the main frame's navigations; a redirect keeps its id
       View::FrameNav& nav = v->frame_navs[fid];
       uint64_t id = nav.pending;
@@ -13511,23 +13766,27 @@ class Client : public CefClient,
         if (id) frame_nav_complete(fid, id, false, ERR_CONNECTION_ABORTED);  // replaced before it began
         id = ++v->nav_next;
       }
-      nav.pending = 0;
-      hlog("frame_before_browse view=%u frame=%u id=%llu url=%s", view_, fid, (unsigned long long)id, url.c_str());
-      if (request_sync(make_msg(WV2_FRAME_NAVIGATION_STARTING, view_, 0,
-              {std::to_string(fid), url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
-               std::to_string(id)}), &reply, navigation_wait_ms) && reply.num(0) != 0) {
-        frame_nav_complete(fid, id, false, ERR_ABORTED);
-        return true;
-      }
       nav.pending = id;
       nav.pending_url = raw_url;
-      return false;
+      hlog("frame_before_browse view=%u frame=%u id=%llu url=%s", view_, fid, (unsigned long long)id, url.c_str());
+      Msg ask = make_msg(WV2_FRAME_NAVIGATION_STARTING, view_, 0,
+                         {std::to_string(fid), url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
+                          std::to_string(id)});
+      CefRefPtr<Client> self = this;
+      auto cancelled = [self, fid, id] {
+        View* v = self->view();
+        auto it = v ? v->frame_navs.find(fid) : std::map<uint32_t, View::FrameNav>::iterator();
+        if (!v || it == v->frame_navs.end() || it->second.pending != id) return;  // it ended meanwhile
+        it->second.pending = 0;
+        self->frame_nav_complete(fid, id, false, ERR_ABORTED);
+      };
+      return navigation_ask(ask, gate_key, raw_url, id, navigation_can_wait(v, request, raw_url),
+                            [cancelled](bool cancel) { if (cancel) cancelled(); });
     }
     uint32_t transition = request->GetTransitionType();
     int nav_kind = 2;  // COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT
     if (transition & TT_FORWARD_BACK_FLAG) nav_kind = 1;  // BACK_OR_FORWARD
     else if ((transition & TT_SOURCE_MASK) == TT_RELOAD) nav_kind = 0;  // RELOAD
-    Msg reply;
     uint64_t id;
     if (is_redirect && v->nav_pending) {
       id = v->nav_pending;
@@ -13547,21 +13806,85 @@ class Client : public CefClient,
     }
     hlog("before_browse view=%u url=%s transition=%u kind=%d id=%llu", view_, url.c_str(), transition, nav_kind,
          (unsigned long long)id);
-    bool cancel = false;
-    // Navigations wait for the application's NavigationStarting handlers
-    if (request_sync(make_msg(WV2_NAVIGATION_STARTING, view_, 0,
-                              {url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
-                               std::to_string(nav_kind), std::to_string(id)}), &reply, navigation_wait_ms))
-      cancel = reply.num(0) != 0;
-    if (cancel) {
-      if (v->nav_pending == id) v->nav_pending = 0;
-      nav_complete(id, false, ERR_ABORTED);
-      return true;
-    }
     v->nav_pending = id;
     v->nav_pending_url = raw_url;
-    apply_script_enabled(v);
+    // The navigation waits for the application's NavigationStarting handlers
+    Msg ask = make_msg(WV2_NAVIGATION_STARTING, view_, 0,
+                       {url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
+                        std::to_string(nav_kind), std::to_string(id)});
+    CefRefPtr<Client> self = this;
+    auto answered = [self, id](bool cancel) {
+      View* v = self->view();
+      if (!v || v->nav_pending != id) return;  // stopped or replaced meanwhile
+      if (cancel) {
+        v->nav_pending = 0;
+        self->nav_complete(id, false, ERR_ABORTED);
+      } else {
+        apply_script_enabled(v);
+      }
+    };
+    return navigation_ask(ask, gate_key, raw_url, id, navigation_can_wait(v, request, raw_url), answered);
+  }
+
+  // Whether the navigation is sure to make a request, which can wait for the application
+  static bool navigation_can_wait(View* v, CefRefPtr<CefRequest> request, const std::string& url) {
+    if (!navigation_has_request(url) || (request->GetTransitionType() & TT_FORWARD_BACK_FLAG)) return false;
+    return url.rfind("http", 0) != 0 || !worker_possible(v, url);
+  }
+
+  // Asks the application about a navigation. True: it is cancelled, for OnBeforeBrowse
+  bool navigation_ask(const Msg& ask, const std::string& key, const std::string& url, uint64_t id, bool can_wait,
+                      std::function<void(bool)> answered) {
+    if (is_hidden_extension_view_id(view_)) {   // an extension's, not the application's
+      answered(false);
+      return false;
+    }
+    auto gate = nav_gate_close(view_, key, id, url);
+    if (!can_wait) {
+      Msg reply;
+      hlog("nav_wait_sync view=%u frame=%s id=%llu", view_, key.c_str(), (unsigned long long)id);
+      bool cancel = request_sync(ask, &reply, navigation_wait_ms) && reply.num(0) != 0;
+      nav_gate_answer(gate, cancel);
+      cancel = nav_gate_cancelled(view_, key);   // or what it was redirected from, answered before
+      if (cancel) {   // the browser refuses it
+        std::lock_guard<std::mutex> lock(nav_gates_lock);
+        gate->refused = true;
+      }
+      answered(cancel);
+      return cancel;
+    }
+    CefRefPtr<Client> self = this;
+    request_async(ask, [self, gate, key, answered](const Msg& reply) {
+      bool cancel = reply.num(0) != 0;
+      if (cancel) nav_gate_refuse(gate);
+      CefPostTask(TID_UI, base::BindOnce(&Client::navigation_answered, self, key, gate, answered, cancel));
+    });
     return false;
+  }
+  void navigation_answered(std::string key, std::shared_ptr<NavGate> gate, std::function<void(bool)> answered,
+                           bool cancel) {
+    answered(cancel);
+    nav_gate_answer(gate, cancel);
+    if (!cancel) return;
+    if (gate->shown && nav_gate_missed(view_, key, gate)) navigation_blank(key);
+    // should there be no request after all, the navigation is stopped here
+    else CefPostDelayedTask(TID_UI, base::BindOnce(&Client::navigation_stop_missed, this, key, gate), 500);
+  }
+  // Takes away a page the application cancelled
+  void navigation_blank(const std::string& key) {
+    View* v = view();
+    if (!v || !v->browser) return;
+    CefRefPtr<CefFrame> frame = key == "main" ? v->browser->GetMainFrame() : nullptr;
+    auto it = v->frame_ids.find(key);
+    if (!frame && it != v->frame_ids.end()) frame = v->frame_refs[it->second];
+    hlog("navigation_blank view=%u frame=%s", view_, key.c_str());
+    if (frame && frame->IsValid()) frame->LoadURL("about:blank");
+  }
+  void navigation_stop_missed(std::string key, std::shared_ptr<NavGate> gate) {
+    View* v = view();
+    if (!v || !v->browser || !nav_gate_missed(view_, key, gate)) return;
+    hlog("nav_cancel_missed view=%u frame=%s id=%llu", view_, key.c_str(), (unsigned long long)gate->id);
+    v->browser->StopLoad();
   }
 
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus status, int error_code,
@@ -13641,9 +13964,18 @@ class Client : public CefClient,
                                            scheme.ToString(), is_proxy, callback);
   }
 
-  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
-                                                                 CefRefPtr<CefRequest> request, bool is_navigation, bool,
-                                                                 const CefString& request_initiator, bool&) override {
+  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                                                                 CefRefPtr<CefRequest> request, bool is_navigation,
+                                                                 bool is_download, const CefString& request_initiator,
+                                                                 bool& disable_default) override {
+    CefRefPtr<CefResourceRequestHandler> handler =
+        address_request_handler(frame, request, is_navigation, request_initiator);
+    if (!is_navigation || !request || !navigation_has_request(request->GetURL().ToString())) return handler;
+    return new NavigationRequestHandler(
+        view_, request->GetResourceType() == RT_MAIN_FRAME || !frame ? "main" : frame_key(frame), handler);
+  }
+  CefRefPtr<CefResourceRequestHandler> address_request_handler(CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
+                                                               bool is_navigation, const CefString& request_initiator) {
     std::string url = request->GetURL().ToString();
     if (url.rfind("chrome-extension://", 0) == 0 || url.rfind("wv2-extension://", 0) == 0) {
       hlog("extension_resource_request view=%u url=%s", view_, url.c_str());
@@ -13944,6 +14276,14 @@ class Client : public CefClient,
     std::lock_guard<std::recursive_mutex> state(state_lock);
     std::string m = method.ToString();
     std::string params_text(static_cast<const char*>(params), size);
+    if (m.rfind("ServiceWorker.", 0) == 0) {
+      View* v = view();
+      if (v && m == "ServiceWorker.workerRegistrationUpdated") {
+        worker_origins_note(v, params_text);
+        workers_listed(true);
+      }
+      if (!v || !v->app_watches_workers) return;
+    }
     send_msg(make_msg(WV2_CDP_EVENT, view_, 0, {m, params_text, ""}));
     devtools_event(m, params_text);
   }
@@ -15222,6 +15562,14 @@ static void apply_profile_state(View* v) {
   ProfileState& st = profile_state(v);
   CefRefPtr<CefRequestContext> ctx = v->browser->GetHost()->GetRequestContext();
   set_bool_pref(ctx, "history.saving_disabled", true);  // WebView2 keeps no browsing history
+  // No pages loaded ahead for a site's speculation rules, as in WebView2: such a page may be
+  // shown without a request that waits for NavigationStarting
+  CefRefPtr<CefValue> never = CefValue::Create();
+  CefString pref_error;
+  never->SetInt(2);
+  if (ctx && ctx->CanSetPreference("net.network_prediction_options") &&
+      !ctx->SetPreference("net.network_prediction_options", never, pref_error))
+    hlog("pref net.network_prediction_options: %s", pref_error.ToString().c_str());
   set_bool_pref(ctx, "credentials_enable_service", st.password_autosave);
   set_bool_pref(ctx, "autofill.profile_enabled", st.general_autofill);
   set_bool_pref(ctx, "autofill.credit_card_enabled", st.general_autofill);
@@ -15881,6 +16229,17 @@ static void handle_msg(Msg m) {
         v->session_cdp_requests[id] = m.req;
         v->browser->GetHost()->SendDevToolsMessage(json.data(), json.size());
         break;
+      }
+      if (method == "ServiceWorker.disable") {   // it stays on for worker_origins
+        v->app_watches_workers = false;
+        send_msg(make_msg(WV2_CDP_RESULT, m.view, m.req, {"1", "{}"}));
+        break;
+      }
+      if (method == "ServiceWorker.enable" && !v->app_watches_workers) {
+        // the application is told of the workers there are only when it is turned on
+        v->app_watches_workers = true;
+        int off = v->browser->GetHost()->ExecuteDevToolsMethod(0, "ServiceWorker.disable", nullptr);
+        if (off) v->own_root_ids.insert(off);
       }
       if (method == "Target.setDiscoverTargets") {
         bool on = dict->GetBool("discover");
@@ -16695,7 +17054,10 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
         // WebView2 raises PermissionRequested for every request: no prompts blocked for a
         // while after a site was dismissed or ignored a few times, no quieter prompts
         "BlockPromptsIfDismissedOften,BlockPromptsIfIgnoredOften,QuietNotificationPrompts,"
-        "PermissionPredictions,PermissionGeolocationPredictions");
+        "PermissionPredictions,PermissionGeolocationPredictions,"
+        // pages kept for going back, or loaded ahead, are shown without OnBeforeBrowse: no
+        // NavigationStarting, so the application could not cancel them
+        "BackForwardCache,Prerender2");
     // EnvironmentOptions8 ScrollBarStyle FLUENT_OVERLAY: overlay scroll bars
     if (cl->HasSwitch("wv2-overlay-scrollbars")) append_list_switch(cl, "enable-features", "OverlayScrollbar");
     if (!cl->HasSwitch("disk-cache-dir") && !g_volatile_cache.empty())

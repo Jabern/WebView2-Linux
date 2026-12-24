@@ -1562,7 +1562,10 @@ struct FrameServer {
     CRITICAL_SECTION cs;
     std::vector<SOCKET> waiting;
     std::string page;   // "/page"
+    std::string to_worker;   // where "/to-worker" redirects to
+    std::vector<std::string> hits;   // the paths asked for
     size_t release();
+    int asked(const std::string& path);
 };
 
 static void frame_server_answer(SOCKET c, const std::string& status, const std::string& headers, const std::string& body)
@@ -1586,6 +1589,14 @@ size_t FrameServer::release()
     return sockets.size();
 }
 
+int FrameServer::asked(const std::string& path)
+{
+    EnterCriticalSection(&cs);
+    int n = (int)std::count(hits.begin(), hits.end(), path);
+    LeaveCriticalSection(&cs);
+    return n;
+}
+
 struct FrameConnection { FrameServer* server; SOCKET socket; };
 
 static DWORD WINAPI frame_connection_thread(void* param)
@@ -1603,12 +1614,18 @@ static DWORD WINAPI frame_connection_thread(void* param)
     }
     auto is = [&](const char* path) { return req.rfind(std::string("GET ") + path, 0) == 0; };
     const std::string html = "Content-Type: text/html\r\n";
+    size_t path = req.find(' ') + 1;
+    EnterCriticalSection(&server->cs);
+    server->hits.push_back(req.substr(path, req.find(' ', path) - path));
+    LeaveCriticalSection(&server->cs);
     if (is("/slow")) {
         EnterCriticalSection(&server->cs);
         server->waiting.push_back(c);
         LeaveCriticalSection(&server->cs);
     } else if (is("/redirect")) frame_server_answer(c, "302 Found", "Location: /target\r\n", "");
     else if (is("/external")) frame_server_answer(c, "302 Found", "Location: wv2probe:redirected\r\n", "");
+    else if (is("/to-worker")) frame_server_answer(c, "302 Found",
+        "Location: " + server->to_worker + "\r\n", "");
     else if (is("/nothing")) frame_server_answer(c, "204 No Content", "", "");
     else if (is("/away")) frame_server_answer(c, "302 Found",
         "Location: http://localhost:" + std::to_string(server->port) + "/ok?away\r\n", "");
@@ -1745,12 +1762,197 @@ static void test_frame_navigation_pairs(View& v)
 // A NavigationStarting handler that pumps messages for a while (a dialog of the application):
 // nothing completes on its thread meanwhile, and the browser goes on for the others
 
+struct OtherThread {
+    std::wstring folder;
+    volatile LONG ready = 0, stop = 0, during = 0;
+    DWORD worst = 0;      // the longest ExecuteScript while during is set
+    int calls = 0;
+};
+
+static DWORD WINAPI other_thread(void* param)
+{
+    OtherThread* t = (OtherThread*)param;
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    ICoreWebView2Environment* env = nullptr;
+    ICoreWebView2Controller* controller = nullptr;
+    ICoreWebView2* webview = nullptr;
+    HRESULT result = E_PENDING;
+    CreateCoreWebView2EnvironmentWithOptions(nullptr, t->folder.c_str(), nullptr,
+        Handler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([&](HRESULT hr, ICoreWebView2Environment* e) {
+            result = hr;
+            if (e) { env = e; e->AddRef(); }
+            return S_OK;
+        }));
+    wait_until([&]{ return result != E_PENDING; }, 30000);
+    HWND hwnd = CreateWindowExW(0, L"Wv2BehaviorTestWnd", L"other thread", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 500, 80,
+                                400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (env) {
+        result = E_PENDING;
+        env->CreateCoreWebView2Controller(hwnd, Handler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+            [&](HRESULT hr, ICoreWebView2Controller* c) {
+                result = hr;
+                if (c) { controller = c; c->AddRef(); }
+                return S_OK;
+            }));
+        wait_until([&]{ return result != E_PENDING; }, 30000);
+    }
+    if (controller) {
+        controller->put_Bounds(client_area(hwnd));
+        controller->get_CoreWebView2(&webview);
+    }
+    InterlockedExchange(&t->ready, webview ? 1 : -1);
+    while (webview && !t->stop) {
+        bool done = false, during = t->during != 0;
+        DWORD start = GetTickCount();
+        webview->ExecuteScript(L"1", Handler<ICoreWebView2ExecuteScriptCompletedHandler>([&](HRESULT, LPCWSTR) {
+            done = true;
+            return S_OK;
+        }));
+        wait_until([&]{ return done; }, 20000);
+        if (during) {
+            t->calls++;
+            if (GetTickCount() - start > t->worst) t->worst = GetTickCount() - start;
+        }
+        pump_ms(20);
+    }
+    if (webview) webview->Release();
+    if (controller) { controller->Close(); controller->Release(); }
+    if (env) env->Release();
+    DestroyWindow(hwnd);
+    CoUninitialize();
+    return 0;
+}
+
+static void test_navigation_handler_pumps(View& v)
+{
+    LPWSTR folder = nullptr;
+    ICoreWebView2Environment7* env7 = nullptr;
+    g_env->QueryInterface(IID_ICoreWebView2Environment7, (void**)&env7);
+    if (env7) { env7->get_UserDataFolder(&folder); env7->Release(); }
+    OtherThread other;
+    other.folder = take_str(folder);
+    View second;
+    check(create_view(second, L"second view"), L"handler pumps: a second view");
+    HANDLE thread = CreateThread(nullptr, 0, other_thread, &other, 0, nullptr);
+    wait_until([&]{ return other.ready != 0; }, 60000);
+    check(other.ready == 1, L"handler pumps: a view on another thread");
+    navigate_to_string(v, L"<p>first");
+    navigate_to_string(second, L"<title>second</title>");
+
+    std::vector<std::wstring> order;
+    bool in_handler = false, completed_in_handler = false, cancel = false;
+    auto run = [&](View& view, const wchar_t* name) {
+        view.webview->ExecuteScript(L"1", Handler<ICoreWebView2ExecuteScriptCompletedHandler>(
+            [&, name](HRESULT, LPCWSTR) {
+                completed_in_handler |= in_handler;
+                order.push_back(name);
+                return S_OK;
+            }));
+    };
+    EventRegistrationToken token;
+    second.webview->add_NavigationCompleted(Handler<ICoreWebView2NavigationCompletedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) {
+            completed_in_handler |= in_handler;
+            order.push_back(L"navigation");
+            return S_OK;
+        }), &token);
+    auto handler = [&](ICoreWebView2NavigationStartingEventArgs* args) {
+        if (in_handler) return;
+        in_handler = true;
+        InterlockedExchange(&other.during, 1);
+        run(second, L"second");
+        run(v, L"same");
+        second.webview->NavigateToString(L"<title>again</title>");
+        pump_ms(3000);
+        InterlockedExchange(&other.during, 0);
+        if (cancel) args->put_Cancel(TRUE);
+        in_handler = false;
+    };
+    for (int i = 0; i < 2; i++) {
+        const std::wstring what = i ? L"FrameNavigationStarting: " : L"NavigationStarting: ";
+        order.clear();
+        completed_in_handler = false;
+        other.worst = other.calls = 0;
+        EventRegistrationToken frame_token;
+        if (i) v.webview->add_FrameNavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+            [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) { handler(args); return S_OK; }), &frame_token);
+        else v.on_starting = handler;
+        check(navigate_to_string(v, i ? L"<iframe src='data:text/html,x'></iframe>" : L"<title>new page</title>"),
+              (what + L"the navigation completes").c_str());
+        v.on_starting = nullptr;
+        if (i) v.webview->remove_FrameNavigationStarting(frame_token);
+        wait_until([&]{ return order.size() == 3; }, 5000);
+        check(!completed_in_handler, (what + L"nothing completes on the handler's thread while it runs").c_str());
+        std::wstring all;
+        for (auto& o : order) all += o + L" ";
+        check(order.size() == 3, (what + L"it all completes afterwards").c_str(), all);
+        check(all.find(L"second") < all.find(L"navigation"), (what + L"in order").c_str(), all);
+        check(other.calls > 10 && other.worst < 1000, (what + L"a view on another thread goes on meanwhile").c_str(),
+              std::to_wstring(other.calls) + L" calls, worst " + std::to_wstring(other.worst) + L" ms");
+    }
+
+    // the decision after the wait still counts, and closing the view in the handler is fine
+    cancel = true;
+    v.on_starting = handler;
+    size_t n = v.navs.size();
+    navigate_to_string(v, L"<title>unwanted</title>");
+    v.on_starting = nullptr;
+    check(exec(v, L"document.title") == L"\"new page\"" || exec(v, L"document.title") == L"\"\"",
+          L"handler pumps: a navigation cancelled afterwards does not load", exec(v, L"document.title"));
+    check(v.navs.size() == n + 1 && v.navs[n].completed && !v.navs[n].success &&
+          v.navs[n].status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+          L"handler pumps: and completes as cancelled");
+
+    View closing;
+    if (create_view(closing, L"closed in its handler")) {
+        bool called = false;
+        closing.on_starting = [&](ICoreWebView2NavigationStartingEventArgs*) {
+            pump_ms(200);
+            closing.controller->Close();
+            pump_ms(200);
+            called = true;
+        };
+        closing.webview->NavigateToString(L"x");
+        wait_until([&]{ return called; }, 5000);
+        closing.on_starting = nullptr;
+        close_view(closing);
+        check(called && exec(second, L"2") == L"2", L"handler pumps: closing the view in its handler");
+    }
+    InterlockedExchange(&other.stop, 1);
+    while (MsgWaitForMultipleObjects(1, &thread, FALSE, 20000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) pump_ms(10);
+    CloseHandle(thread);
+    close_view(second);
+}
+
 // A cancelled navigation does not load, wherever its page would come from
 static void test_cancel_worker_page(View& v)
 {
     static FrameServer server;
     if (!frame_server_start(server)) { check(false, L"cancel: local server starts"); return; }
-    const std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    // an application's own use of the DevTools domain that tells of workers
+    ICoreWebView2DevToolsProtocolEventReceiver* receiver = nullptr;
+    EventRegistrationToken told_token;
+    int told = 0;
+    std::wstring last;
+    v.webview->GetDevToolsProtocolEventReceiver(L"ServiceWorker.workerRegistrationUpdated", &receiver);
+    receiver->add_DevToolsProtocolEventReceived(Handler<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) {
+            LPWSTR json = nullptr;
+            args->get_ParameterObjectAsJson(&json);
+            last = take_str(json);
+            told++;
+            return S_OK;
+        }), &told_token);
+    auto workers = [&](const wchar_t* method) {
+        bool done = false;
+        v.webview->CallDevToolsProtocolMethod(method, L"{}", Handler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [&](HRESULT, LPCWSTR) { done = true; return S_OK; }));
+        wait_until([&]{ return done; }, 5000);
+        pump_ms(300);
+    };
+    // the second site is reached from the first: the browser still tells of its worker
+    for (const wchar_t* host : {L"127.0.0.1", L"localhost"}) {
+    const std::wstring base = L"http://" + std::wstring(host) + L":" + std::to_wstring(server.port);
     server.page = "<title>start</title>";
     navigate(v, base + L"/page");
     std::wstring r = exec_async(v, L"navigator.serviceWorker.register('/worker.js').then(() => navigator.serviceWorker.ready)"
@@ -1758,6 +1960,14 @@ static void test_cancel_worker_page(View& v)
                                    L" navigator.serviceWorker.oncontrollerchange = f)).then(() => window.__r = 'controlled',"
                                    L" (e) => window.__r = String(e));");
     check(r == L"\"controlled\"", L"cancel: a service worker controls the page", r);
+    check(!told, L"workers: an application that did not ask is told nothing");
+    for (int i = 0; i < 2; i++) {
+        told = 0;
+        workers(L"ServiceWorker.enable");
+        check(told && last.find(base) != std::wstring::npos, L"workers: one that asks is told of those there are", last);
+        workers(L"ServiceWorker.disable");
+    }
+    told = 0;
     navigate(v, base + L"/worker-page?allowed");
     r = exec(v, L"document.title");
     check(r == L"\"worker page\"", L"cancel: the worker answers a navigation", r);
@@ -1777,8 +1987,65 @@ static void test_cancel_worker_page(View& v)
         check(v.navs.size() > n && v.navs[n].completed && !v.navs[n].success, L"cancel: and completes as failed");
         if (r != L"\"start /page\"") navigate(v, base + L"/page");
     }
+    // the same page in an iframe, and in another view of the profile
+    {
+        EventRegistrationToken frame_token;
+        int asked = 0;
+        v.webview->add_FrameNavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+            [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) {
+                asked++;
+                pump_ms(700);
+                args->put_Cancel(TRUE);
+                return S_OK;
+            }), &frame_token);
+        exec(v, L"window.f = document.createElement('iframe'); f.src = '/worker-page'; document.body.append(f); 1");
+        wait_until([&]{ return asked > 0; }, 5000);
+        pump_ms(700);
+        v.webview->remove_FrameNavigationStarting(frame_token);
+        r = exec(v, L"String(f.contentDocument && f.contentDocument.title)");
+        check(asked == 1 && r != L"\"worker page\"", L"cancel: a worker's page does not load in an iframe", r);
+        View other;
+        if (create_view(other, L"cancel: another view")) {
+            navigate_to_string(other, L"<title>other</title>");
+            other.on_starting = [&](ICoreWebView2NavigationStartingEventArgs* args) { pump_ms(700); args->put_Cancel(TRUE); };
+            navigate(other, base + L"/worker-page");
+            pump_ms(700);
+            other.on_starting = nullptr;
+            r = exec(other, L"document.title");
+            check(r == L"\"other\"", L"cancel: a worker's page does not load in another view", r);
+            close_view(other);
+        }
+    }
+    }
+    // a redirect to a site with a worker, from one without: another port is another site
+    static FrameServer plain;
+    if (!frame_server_start(plain)) check(false, L"cancel: second server starts");
+    else {
+        const std::wstring port = std::to_wstring(plain.port);
+        plain.page = server.page;
+        plain.to_worker = "http://127.0.0.1:" + std::to_string(server.port) + "/worker-page";
+        navigate(v, L"http://127.0.0.1:" + port + L"/page");
+        for (int cancelled : {1, 2}) {
+            int calls = 0;
+            v.on_starting = [&](ICoreWebView2NavigationStartingEventArgs* args) {
+                pump_ms(500);
+                if (++calls == cancelled) args->put_Cancel(TRUE);
+            };
+            navigate(v, L"http://127.0.0.1:" + port + L"/to-worker");
+            pump_ms(700);
+            v.on_starting = nullptr;
+            std::wstring r = exec(v, L"location.host + ' ' + document.title");
+            check(calls == cancelled && r == L"\"127.0.0.1:" + port + L" start\"",
+                  cancelled == 1 ? L"cancel: a redirect to a worker's page" : L"cancel: a worker's page after a redirect",
+                  r + L" calls " + std::to_wstring(calls));
+        }
+        closesocket(plain.listener);
+        navigate(v, L"http://127.0.0.1:" + std::to_wstring(server.port) + L"/page");
+    }
     exec_async(v, L"navigator.serviceWorker.getRegistrations().then((l) => Promise.all(l.map((x) => x.unregister())))"
                   L".then(() => window.__r = 1);");
+    receiver->remove_DevToolsProtocolEventReceived(told_token);
+    receiver->Release();
     closesocket(server.listener);
 }
 
@@ -2417,6 +2684,172 @@ static void test_external_links(View& v)
     v18->Release();
     DeleteFileW(marker.c_str());
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, key);
+    closesocket(server.listener);
+}
+
+// While a NavigationStarting handler waits, nothing is asked of the server, and its answer
+// counts for every kind of navigation
+static void test_navigation_waits(View& v)
+{
+    static FrameServer server;
+    if (!frame_server_start(server)) { check(false, L"waits: local server starts"); return; }
+    const std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    server.page = "<title>start</title>";
+    navigate(v, base + L"/page");
+    int calls = 0, early = 0;
+    std::string watched;
+    // cancels the call-th question (0: none), each after a wait
+    auto on = [&](int cancelled, const char* path) {
+        calls = early = 0;
+        watched = path;
+        int before = server.asked(watched);
+        return [&, cancelled, before](ICoreWebView2NavigationStartingEventArgs* args) {
+            calls++;
+            pump_ms(700);
+            if (server.asked(watched) != before) early++;
+            if (calls == cancelled) args->put_Cancel(TRUE);
+        };
+    };
+    auto at = [&] { pump_ms(700); return exec(v, L"location.pathname + location.search"); };
+    auto failed = [&](size_t n) {
+        return v.navs.size() == n + 1 && v.navs[n].completed && !v.navs[n].success &&
+               v.navs[n].status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED;
+    };
+
+    v.on_starting = on(0, "/ok?1");
+    navigate(v, base + L"/ok?1");
+    check(calls == 1 && !early && server.asked("/ok?1") == 1 && at() == L"\"/ok?1\"",
+          L"waits: an allowed navigation asks the server after the handler");
+
+    size_t n = v.navs.size();
+    v.on_starting = on(1, "/ok?2");
+    navigate(v, base + L"/ok?2");
+    std::wstring where = at();
+    check(calls == 1 && failed(n), L"waits: a cancelled navigation completes as cancelled, once");
+    check(!server.asked("/ok?2") && where == L"\"/ok?1\"", L"waits: and the server is never asked", where);
+
+    n = v.navs.size();
+    v.on_starting = on(1, "/ok?3");
+    exec(v, (L"location.href = '" + base + L"/ok?3'; 1").c_str());
+    wait_until([&]{ return v.navs.size() > n && v.navs[n].completed; }, 8000);
+    where = at();
+    check(failed(n) && !server.asked("/ok?3") && where == L"\"/ok?1\"", L"waits: a link of the page, cancelled", where);
+
+    n = v.navs.size();
+    v.on_starting = on(1, "/ok?4");
+    exec(v, L"var f = document.createElement('form'); f.method = 'post'; f.action = '/ok?4';"
+            L" document.body.append(f); f.submit(); 1");
+    wait_until([&]{ return v.navs.size() > n && v.navs[n].completed; }, 8000);
+    where = at();
+    check(failed(n) && !server.asked("/ok?4") && where == L"\"/ok?1\"", L"waits: a form, cancelled", where);
+
+    for (int cancelled : {1, 2, 0}) {
+        int target = server.asked("/target");
+        v.on_starting = on(cancelled, cancelled == 1 ? "/redirect" : "/target");
+        navigate(v, base + L"/redirect");
+        where = at();
+        const std::wstring what = L"waits: a redirect, " + std::wstring(cancelled == 1 ? L"cancelled at once" :
+                                  cancelled ? L"cancelled at its target" : L"allowed");
+        check(calls == (cancelled == 1 ? 1 : 2) && !early && server.asked("/target") == target + !cancelled &&
+              where == (cancelled ? L"\"/ok?1\"" : L"\"/target\""), what.c_str(), where + L" calls " + std::to_wstring(calls));
+    }
+
+    // back, which may come from the browser's own store of pages
+    navigate(v, base + L"/ok?5");
+    for (int cancelled : {1, 0}) {
+        n = v.navs.size();
+        v.on_starting = on(cancelled, "/none");
+        v.webview->GoBack();
+        wait_until([&]{ return v.navs.size() > n && v.navs[n].completed; }, 8000);
+        where = at();
+        check(calls == 1 && where == (cancelled ? L"\"/ok?5\"" : L"\"/target\""),
+              cancelled ? L"waits: going back, cancelled" : L"waits: going back, allowed", where);
+    }
+
+    // a page the browser was told to load ahead
+    server.page = "<title>start</title><script type=speculationrules>{\"prefetch\": [{\"source\": \"list\","
+                  " \"urls\": [\"/ok?ahead\"], \"eagerness\": \"immediate\"}]}</script>";
+    navigate(v, base + L"/page");
+    pump_ms(1500);
+    check(!server.asked("/ok?ahead"), L"waits: a page's rules do not load others ahead");
+    for (int cancelled : {1, 0}) {
+        n = v.navs.size();
+        v.on_starting = on(cancelled, "/none");
+        exec(v, L"location.href = '/ok?ahead'; 1");
+        wait_until([&]{ return v.navs.size() > n && v.navs[n].completed; }, 8000);
+        where = at();
+        check(calls == 1 && where == (cancelled ? L"\"/page\"" : L"\"/ok?ahead\""),
+              cancelled ? L"waits: a page loaded ahead, cancelled" : L"waits: a page loaded ahead, allowed",
+              where + L" calls " + std::to_wstring(calls));
+    }
+
+    // Stop and another Navigate while the handler waits
+    n = v.navs.size();
+    bool stopped = false;
+    v.on_starting = [&](ICoreWebView2NavigationStartingEventArgs*) {
+        if (stopped) return;
+        stopped = true;
+        pump_ms(300);
+        v.webview->Stop();
+        pump_ms(300);
+    };
+    v.webview->Navigate((base + L"/ok?6").c_str());
+    wait_until([&]{ return v.navs.size() > n && v.navs[n].completed; }, 8000);
+    where = at();
+    wprintf(L"  stopped in its handler: at %ls, asked %d\n", where.c_str(), server.asked("/ok?6"));
+    check(v.navs.size() == n + 1 && v.navs[n].completed, L"waits: a navigation stopped in its handler completes once");
+    n = v.navs.size();
+    bool again = false;
+    v.on_starting = [&](ICoreWebView2NavigationStartingEventArgs*) {
+        if (again) return;
+        again = true;
+        v.webview->Navigate((base + L"/ok?8").c_str());
+        pump_ms(700);
+    };
+    v.webview->Navigate((base + L"/ok?7").c_str());
+    wait_until([&]{ return v.navs.size() > n + 1 && v.navs[n + 1].completed; }, 8000);
+    v.on_starting = nullptr;
+    where = at();
+    check(where == L"\"/ok?8\"" && v.navs.size() == n + 2 && v.navs[n].completed && v.navs[n + 1].success,
+          L"waits: another Navigate in the handler wins, and both complete", where);
+
+    // the view goes while the handler has not decided, or has cancelled
+    for (bool cancels : {false, true}) {
+        View closing;
+        if (!create_view(closing, L"waits: closed in its handler")) continue;
+        const std::wstring path = cancels ? L"/ok?closed2" : L"/ok?closed1";
+        bool called = false;
+        closing.on_starting = [&](ICoreWebView2NavigationStartingEventArgs* args) {
+            pump_ms(300);
+            if (cancels) args->put_Cancel(TRUE);
+            closing.controller->Close();
+            pump_ms(700);
+            called = true;
+        };
+        closing.webview->Navigate((base + path).c_str());
+        wait_until([&]{ return called; }, 5000);
+        closing.on_starting = nullptr;
+        close_view(closing);
+        pump_ms(500);
+        check(called && !server.asked(cancels ? "/ok?closed2" : "/ok?closed1"),
+              cancels ? L"waits: closing the view after Cancel asks no server"
+                      : L"waits: closing the view undecided asks no server");
+    }
+
+    // iframes
+    server.page = "<title>start</title><iframe src='/ok?frame'></iframe>";
+    for (int cancelled : {1, 0}) {
+        EventRegistrationToken token;
+        auto handler = on(cancelled, "/ok?frame");
+        int before = server.asked("/ok?frame");
+        v.webview->add_FrameNavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+            [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) { handler(args); return S_OK; }), &token);
+        navigate(v, base + L"/page");
+        at();
+        v.webview->remove_FrameNavigationStarting(token);
+        check(calls == 1 && !early && server.asked("/ok?frame") == before + !cancelled,
+              cancelled ? L"waits: an iframe, cancelled" : L"waits: an iframe, allowed");
+    }
     closesocket(server.listener);
 }
 
@@ -3094,8 +3527,10 @@ int wmain(int argc, wchar_t** argv)
         {L"frame_navigation_events", test_frame_navigation_events},
         {L"frame_navigation_pairs", test_frame_navigation_pairs},
         {L"cancel_worker_page", test_cancel_worker_page},
+        {L"navigation_waits", test_navigation_waits},
         {L"process_failed", test_process_failed},
         {L"external_links", test_external_links},
+        {L"navigation_handler_pumps", test_navigation_handler_pumps},
         {L"settings_defaults", test_settings_defaults},
         {L"cross_site_frames", test_cross_site_frames},
         {L"close_while_waited_on", test_close_while_waited_on},

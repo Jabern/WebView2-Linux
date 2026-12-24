@@ -3633,15 +3633,17 @@ int wmain(int argc, wchar_t** argv)
                         ScriptResultDone* relInit = new ScriptResultDone();
                         wv22->ExecuteScriptWithResult(
                             L"window.__rt.polls = 0; window.__rt.phase = 'reloading';"
+                            L"chrome.tabs.executeScript(window.__rt.tab.id, {code:`document.documentElement.getAttribute('data-loads')`}, function(b){"
+                            L"window.__rt.loads = Number(b && b[0]);"
                             L"chrome.tabs.reload(window.__rt.tab.id, {}, function(){"
                             L"  setTimeout(function poll(){ chrome.tabs.executeScript(window.__rt.tab.id, {code:"
                             L"    `JSON.stringify({attr:document.documentElement.getAttribute('data-ext'),loads:document.documentElement.getAttribute('data-loads')})`},"
                             L"    function(r){ window.__rt.reloadAttr = r && r[0];"
                             L"      var v = null; try { v = JSON.parse(window.__rt.reloadAttr); } catch(e) {}"
-                            L"      if (v && v.attr === 'yes' && v.loads === '2') window.__rt.phase = 'reloaded';"
+                            L"      if (v && v.attr === 'yes' && Number(v.loads) === window.__rt.loads + 1) window.__rt.phase = 'reloaded';"
                             L"      else if (++window.__rt.polls < 80) setTimeout(poll, 100);"
                             L"      else window.__rt.phase = 'reloadtimeout:' + window.__rt.reloadAttr;"
-                            L"    }); }, 150); }); 'ok'", relInit);
+                            L"    }); }, 150); }); }); 'ok'", relInit);
                         wait_until([&]{ return relInit->done; }, 5000);
                         relInit->Release();
                         std::wstring relPhaseJson;

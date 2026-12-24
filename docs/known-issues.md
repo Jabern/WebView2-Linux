@@ -23,9 +23,14 @@ documentation. Fixes are welcome; each item says what an application would notic
 - `IsZoomControlEnabled`, `IsStatusBarEnabled`, `IsBuiltInErrorPageEnabled`,
   `IsSwipeNavigationEnabled` and `IsPinchZoomEnabled` can be set and read back but are not
   applied. (`IsScriptEnabled`, `IsWebMessageEnabled` and `AreHostObjectsAllowed` are.)
-- While a `NavigationStarting` or `FrameNavigationStarting` handler runs, the other WebViews of
-  the application do not update, and calls to them complete once the handler has returned. (With
-  Microsoft's WebView2 calls on the handler's own thread wait too; those on others do not.)
+- While a `NavigationStarting` or `FrameNavigationStarting` handler runs, calls to the WebViews
+  of its thread complete only once it has returned, as with Microsoft's WebView2. For some
+  navigations the application's other WebViews stand still meanwhile too: going back or forward,
+  sites that have or had a service worker, and `blob:`, extension and custom scheme addresses.
+  In a WebView of the handler's thread there is no context menu until it returns, and its
+  `AcceleratorKeyPressed` cannot set `Handled`.
+- Going back or forward always loads the page again: pages are not kept in memory, since
+  Chromium shows a kept page without asking the application.
 - `FrameNavigationStarting`, and `NavigationStarting` of the frame, are raised for an iframe
   with `srcdoc` or an `about:` address when it is already loading: setting `Cancel` has no
   effect.

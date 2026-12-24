@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- The browser no longer stands still while a `NavigationStarting` or `FrameNavigationStarting`
+  handler runs, for example one that shows a dialog: WebViews of other threads go on, and pages
+  keep updating. Some navigations still stop it, see [known issues](docs/known-issues.md).
+- `NavigationStarting` is raised, and `Cancel` works, when the user or the application goes back
+  or forward to a page Chromium had kept in memory. Such a page was shown without asking.
+- Closing a WebView while its `NavigationStarting` handler runs asks nothing of the server. The
+  undecided navigation's request was still sent.
+- A page's speculation rules no longer load other pages ahead, as with WebView2.
+
 ## v0.1.11
 
 - A page no longer stays grey after its window was minimized and restored. When an application

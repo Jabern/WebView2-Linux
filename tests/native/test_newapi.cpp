@@ -1123,6 +1123,45 @@ static void test_service_workers(ICoreWebView2* wv, NavDone* nav)
     check(list->active != nullptr, L"a listed registration has its ActiveServiceWorker");
     if (list->active) list->active->Release();
     list->Release();
+    // a manager asked for when the worker was there already, in a second WebView
+    {
+        ICoreWebView2_2* wv2 = nullptr;
+        ICoreWebView2Environment* env = nullptr;
+        wv->QueryInterface(IID_ICoreWebView2_2, (void**)&wv2);
+        if (wv2) { wv2->get_Environment(&env); wv2->Release(); }
+        ControllerDone* cd = new ControllerDone();
+        HWND parent = CreateWindowExW(0, L"STATIC", L"second", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 200,
+                                      nullptr, nullptr, nullptr, nullptr);
+        if (env) env->CreateCoreWebView2Controller(parent, cd);
+        wait_for([&] { return cd->done; }, 30000);
+        ICoreWebView2* second = nullptr;
+        ICoreWebView2_13* second13 = nullptr;
+        ICoreWebView2Profile* profile = nullptr;
+        ICoreWebView2Profile9* profile9 = nullptr;
+        ICoreWebView2ServiceWorkerManager* manager = nullptr;
+        if (cd->controller) cd->controller->get_CoreWebView2(&second);
+        if (second) second->QueryInterface(IID_ICoreWebView2_13, (void**)&second13);
+        if (second13) second13->get_Profile(&profile);
+        if (profile) profile->QueryInterface(IID_ICoreWebView2Profile9, (void**)&profile9);
+        if (profile9) profile9->get_ServiceWorkerManager(&manager);
+        wait_for([] { return false; }, 500);
+        SwList* there = new SwList();
+        if (manager) manager->GetServiceWorkerRegistrations(there);
+        wait_for([&] { return there->done; }, 5000);
+        check(there->count == 1 && there->first_scope == L"https://wv2notify.example/",
+              L"GetServiceWorkerRegistrations lists one from before its manager", std::to_wstring(there->count));
+        if (there->active) there->active->Release();
+        there->Release();
+        if (manager) manager->Release();
+        if (profile9) profile9->Release();
+        if (profile) profile->Release();
+        if (second13) second13->Release();
+        if (second) second->Release();
+        if (cd->controller) { cd->controller->Close(); cd->controller->Release(); }
+        cd->Release();
+        if (env) env->Release();
+        DestroyWindow(parent);
+    }
     SwList* scoped = new SwList();
     swm->GetServiceWorkerRegistrationsForScope(L"https://wv2notify.example/nothing/", scoped);
     wait_for([&] { return scoped->done; }, 5000);
