@@ -13005,6 +13005,7 @@ static void external_launch(uint32_t view, const std::string& url, const std::st
 
 static void page_window_watch(uint32_t view, ::Window win);
 
+static void focus_log(View* v, const char* when);
 class Client : public CefClient,
                public CefLifeSpanHandler,
                public CefDisplayHandler,
@@ -14301,7 +14302,10 @@ class Client : public CefClient,
   // The page did not use the key: true keeps the browser from doing so
   bool OnKeyEvent(CefRefPtr<CefBrowser>, const CefKeyEvent& e, CefEventHandle) override {
     View* v = view();
-    if (e.type == KEYEVENT_RAWKEYDOWN && is_accelerator(e)) hlog("accelerator_unused view=%u key=%d", view_, e.windows_key_code);
+    if (v && e.type == KEYEVENT_RAWKEYDOWN && is_accelerator(e)) {
+      hlog("accelerator_unused view=%u key=%d", view_, e.windows_key_code);
+      focus_log(v, "key");
+    }
     return v && e.type == KEYEVENT_RAWKEYDOWN && v->page_only_keys.count(e.windows_key_code);
   }
 
@@ -14355,7 +14359,7 @@ class Client : public CefClient,
   void OnTakeFocus(CefRefPtr<CefBrowser>, bool next) override {
     send_msg(make_msg(WV2_TAKE_FOCUS, view_, 0, {next ? "1" : "0"}));
   }
-  void OnGotFocus(CefRefPtr<CefBrowser>) override { send_msg(make_msg(WV2_GOT_FOCUS, view_, 0)); }
+  void OnGotFocus(CefRefPtr<CefBrowser>) override { hlog("focus_got view=%u", view_); send_msg(make_msg(WV2_GOT_FOCUS, view_, 0)); }
 
   // CefContextMenuHandler
   void OnBeforeContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
@@ -15474,6 +15478,18 @@ static bool page_window_event(const XEvent& ev) {
 // taken off the screen as soon as it is shown.
 static std::set<::Window> status_bar_off;    // the windows of these WebViews; parents_lock
 
+// Where the keyboard is, for the log
+static void focus_log(View* v, const char* when) {
+  if (!getenv("WV2HOST_LOG")) return;
+  ::Window focus = 0, page = v->browser ? v->browser->GetHost()->GetWindowHandle() : 0;
+  int revert;
+  XWindowAttributes a = {};
+  Display* d = cef_get_xdisplay();
+  XGetInputFocus(d, &focus, &revert);
+  if (page) XGetWindowAttributes(d, page, &a);
+  hlog("focus_%s view=%u focus=%lx page=%lx parent=%lx viewable=%d", when, v->id, focus, page, v->parent_xid, a.map_state == IsViewable);
+}
+
 static void status_bar_set(::Window parent, bool on) {
   std::lock_guard<std::mutex> lock(parents_lock);
   if (on) status_bar_off.erase(parent);
@@ -16412,7 +16428,11 @@ static void handle_msg(Msg m) {
       }
       break;
     }
-    case WV2_FOCUS: host->SetFocus(true); break;
+    case WV2_FOCUS:
+      host->SetFocus(true);
+      focus_log(v, "set");
+      CefPostDelayedTask(TID_UI, base::BindOnce([](uint32_t id) { auto it = views.find(id); if (it != views.end()) focus_log(it->second, "later"); }, m.view), 500);
+      break;
     case WV2_EXTENSION_ADD: {
       std::string id = m.str(0), path = m.str(1);
       bool enabled = m.num(2) != 0;
