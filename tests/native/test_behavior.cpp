@@ -215,6 +215,7 @@ struct View {
 
 static ICoreWebView2Environment* g_env;
 static int count_message_windows();
+static int g_got_focus;    // GotFocus events of all WebViews
 
 static HWND make_window(const wchar_t* title)
 {
@@ -273,6 +274,8 @@ static bool create_view(View& v, const wchar_t* title)
             if (NavRecord* r = pv->nav(id)) { r->completed = true; r->success = ok; r->status = status; }
             return S_OK;
         }), &token);
+    v.controller->add_GotFocus(Handler<ICoreWebView2FocusChangedEventHandler>(
+        [](ICoreWebView2Controller*, IUnknown*) { g_got_focus++; return S_OK; }), &token);
     v.webview->add_WebMessageReceived(Handler<ICoreWebView2WebMessageReceivedEventHandler>(
         [pv](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) {
             LPWSTR json = nullptr, source = nullptr;
@@ -3559,6 +3562,43 @@ static int count_lines(const std::wstring& command)
     return n;
 }
 
+// The window manager activates a window only after a WebView in it has got the focus: Wine gives
+// the X keyboard focus to the window then, and the page has to get it back
+static void test_keyboard_focus(View& v)
+{
+    if (!_wgetenv(L"WV2_HEADLESS")) return;   // not on somebody's desktop
+    std::wstring xid = std::to_wstring((unsigned long long)(UINT_PTR)GetPropW(v.hwnd, L"__wine_x11_whole_window"));
+    std::wstring at_window = L"xdotool getwindowfocus -f | grep -x " + xid;
+    std::wstring activate = L"xdotool windowfocus " + xid;
+    navigate_to_string(v, L"<body><script>window.keys='';addEventListener('keydown',e=>keys+=e.key)</script></body>");
+    // (a window below the pointer gets the keys of the focused window it is in)
+    run_sh(L"xdotool mousemove 0 0");
+    SetForegroundWindow(v.hwnd);
+    v.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    pump_ms(1000);
+    check(count_lines(at_window) == 0, L"keyboard focus: MoveFocus gives it to the page");
+    run_sh(L"xdotool key a");
+    check(exec(v, L"keys") == L"\"a\"", L"keyboard focus: the page gets a key", exec(v, L"keys"));
+    run_sh(activate);
+    int there = count_lines(at_window);
+    check(there == 0, L"keyboard focus: back in the page after the window was given it", std::to_wstring(there));
+    run_sh(L"xdotool key b");
+    check(exec(v, L"keys") == L"\"ab\"", L"keyboard focus: the page still gets keys", exec(v, L"keys"));
+
+    // not from a control of the application
+    HWND edit = CreateWindowExW(0, L"edit", L"", WS_CHILD | WS_VISIBLE, 0, 0, 100, 20, v.hwnd, nullptr, nullptr, nullptr);
+    SetFocus(edit);
+    pump_ms(500);
+    run_sh(activate);
+    run_sh(L"xdotool key c");
+    WCHAR text[16] = {};
+    GetWindowTextW(edit, text, 16);
+    check(GetFocus() == edit && !wcscmp(text, L"c") && exec(v, L"keys") == L"\"ab\"",
+          L"keyboard focus: a control of the application keeps it",
+          std::wstring(text) + L" page " + exec(v, L"keys") + (GetFocus() == edit ? L"" : L" focus elsewhere"));
+    DestroyWindow(edit);
+}
+
 static void test_user_settings(View& v)
 {
     wprintf(L"== what the user can do, and the settings for it ==\n");
@@ -4243,6 +4283,7 @@ int wmain(int argc, wchar_t** argv)
         {L"external_links", test_external_links},
         {L"navigation_handler_pumps", test_navigation_handler_pumps},
         {L"settings_defaults", test_settings_defaults},
+        {L"keyboard_focus", test_keyboard_focus},
         {L"user_settings", test_user_settings},
         {L"cross_site_frames", test_cross_site_frames},
         {L"close_while_waited_on", test_close_while_waited_on},
@@ -4259,7 +4300,11 @@ int wmain(int argc, wchar_t** argv)
         View v;
         bool ok = create_view(v, t.name);
         check(ok, (std::wstring(L"controller for ") + t.name).c_str());
+        g_got_focus = 0;
         if (ok) t.fn(v);
+        // WebViews in different windows must not go on taking the focus from each other
+        if (g_got_focus > 100)
+            check(false, (std::wstring(L"the focus stays somewhere: ") + t.name).c_str(), std::to_wstring(g_got_focus) + L" times");
         close_view(v);
         pump_ms(200);
     }

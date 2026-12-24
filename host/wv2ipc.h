@@ -45,7 +45,7 @@ enum wv2_msg
                                DevTools, zoom control, error page, pinch zoom, status bar */
     WV2_SET_BACKGROUND,     /* ARGB */
     WV2_SET_ZOOM,           /* factor */
-    WV2_FOCUS,
+    WV2_FOCUS,              /* [1: after WV2_KEYBOARD_GONE, take the X keyboard focus from the window around] */
     WV2_OPEN_DEVTOOLS,
     WV2_POST_MESSAGE,       /* JSON, frame id (0 main) */
     WV2_POST_SHARED_BUFFER, /* frame id, access, additional data JSON, bytes */
@@ -160,6 +160,7 @@ enum wv2_msg
     WV2_CHILD_PROCESS_FAILED,   /* COREWEBVIEW2_PROCESS_FAILED_KIND, _REASON, exit code, then per iframe that
                                    lost its page: name, url */
     WV2_ZOOM_CHANGED,       /* factor: the user zoomed, a navigation ended that, or a factor out of range was adapted */
+    WV2_KEYBOARD_GONE,      /* the window the WebView is in took the X keyboard focus from the page */
 };
 
 /* modifiers of WV2_ACCELERATOR_KEY */

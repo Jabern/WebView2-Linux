@@ -48,6 +48,8 @@ struct controller
     COREWEBVIEW2_BOUNDS_MODE bounds_mode;
     COREWEBVIEW2_COLOR background;
     BOOL allow_external_drop;
+    DWORD keyboard_time;    /* when and how often the page was given the keyboard back */
+    UINT keyboard_count;
     BOOL has_focus;         /* the host window has the Win32 focus */
     BOOL focus_reported;    /* GotFocus raised last, rather than LostFocus */
     BOOL is_composition;
@@ -222,6 +224,31 @@ void controller_got_focus( struct controller *controller )
     if (GetFocus() != controller->window) SetFocus( controller->window );
 }
 
+/* The X window of the application took the keyboard from the page, as it does when the window manager
+ * activates it. While the WebView has the focus, the page is to have the keyboard. */
+static void controller_keyboard_gone( struct controller *controller )
+{
+    GUITHREADINFO info = { sizeof(info) };
+    DWORD now = GetTickCount();
+    struct msg_writer w;
+
+    if (controller->closed || !controller->window || GetFocus() != controller->window ||
+        GetForegroundWindow() != GetAncestor( controller->window, GA_ROOT )) return;
+    /* a menu gets its keys through the application's window */
+    if (GetGUIThreadInfo( 0, &info ) &&
+        (info.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE | GUI_INMOVESIZE))) return;
+    /* should something else insist on it, let it have it */
+    if (now - controller->keyboard_time > 1000)
+    {
+        controller->keyboard_time = now;
+        controller->keyboard_count = 0;
+    }
+    if (++controller->keyboard_count > 5) return;
+    msg_start( &w, WV2_FOCUS, controller->view, 0 );
+    msg_add_int( &w, 1 );
+    host_send( controller->host, &w );
+}
+
 /* browser_key: whether the browser may use the key, if the application did not handle it */
 BOOL controller_accelerator_key( struct controller *controller, const struct msg *msg, BOOL *browser_key )
 {
@@ -335,6 +362,9 @@ static void controller_message_dispatch( struct controller *controller, struct m
         break;
     case WV2_GOT_FOCUS:
         controller_got_focus( controller );
+        return;
+    case WV2_KEYBOARD_GONE:
+        controller_keyboard_gone( controller );
         return;
     case WV2_TAKE_FOCUS:
     {

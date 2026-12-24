@@ -27,6 +27,12 @@
   of it has, for redirects too, and no longer for requests without a response.
   `WebResourceResponseView.GetContent` gives the content; it was always empty.
 - `AddWebResourceRequestedFilterWithRequestSourceKinds` heeds the kinds.
+- A navigation waits until `IsScriptEnabled` has reached the page's process. A script at the start
+  of the page could run although the application had just turned scripts off. Some navigations
+  cannot wait, see [known issues](docs/known-issues.md).
+- A page keeps the keyboard when the window manager activates its window after the application has
+  given it the focus, as at the start of an application. What was typed went nowhere until the page
+  was clicked.
 - The loader and `wv2host` of this version belong together: neither works with one of v0.1.11.
 - Not tested with real applications: sign-in, downloads, and applications that set
   `AreDevToolsEnabled` or `ZoomFactor`. The tests of this repository cover them only in part.

@@ -15409,7 +15409,7 @@ static void page_window_watch(uint32_t view, ::Window win) {
   std::lock_guard<std::mutex> lock(page_windows_lock);
   PageWindow& p = page_windows[win];
   p.view = view;
-  XSelectInput(watch_display, win, SubstructureNotifyMask | StructureNotifyMask);
+  XSelectInput(watch_display, win, SubstructureNotifyMask | StructureNotifyMask | FocusChangeMask);
   XDamageCreate(watch_display, win, XDamageReportRawRectangles);
   ::Window root, parent, *children = nullptr;
   unsigned int count = 0;
@@ -15421,7 +15421,20 @@ static void page_window_watch(uint32_t view, ::Window win) {
 
 // TRUE when the event was about one of these windows only
 static bool page_window_event(const XEvent& ev) {
-  std::lock_guard<std::mutex> lock(page_windows_lock);
+  std::unique_lock<std::mutex> lock(page_windows_lock);
+  if (ev.type == FocusIn || ev.type == FocusOut) {
+    // Wine gives the keyboard to the application's window when the window manager activates that,
+    // also after a WebView in it had got it. The loader knows whether the WebView should have it.
+    auto it = page_windows.find(ev.xfocus.window);
+    if (ev.type == FocusOut && ev.xfocus.detail == NotifyAncestor && ev.xfocus.mode != NotifyGrab &&
+        ev.xfocus.mode != NotifyUngrab && it != page_windows.end()) {
+      uint32_t view = it->second.view;
+      lock.unlock();
+      hlog("keyboard_gone view=%u", view);
+      send_msg(make_msg(WV2_KEYBOARD_GONE, view, 0));
+    }
+    return true;
+  }
   if (ev.type == CreateNotify) {
     auto it = page_windows.find(ev.xcreatewindow.parent);
     if (it != page_windows.end()) page_window_inner(it->second, ev.xcreatewindow.window);
@@ -15477,6 +15490,29 @@ static bool page_window_event(const XEvent& ev) {
 // page, which CEF can only turn off when it creates the browser. While a WebView's is off, it is
 // taken off the screen as soon as it is shown.
 static std::set<::Window> status_bar_off;    // the windows of these WebViews; parents_lock
+
+// Gives the page the keyboard back from the application's window around it, and only from that:
+// Chromium does not ask for it while it has not noticed yet that it lost it
+static void page_take_keyboard(::Window page) {
+  Display* d = cef_get_xdisplay();
+  ::Window focus = 0;
+  int revert;
+  XWindowAttributes a;
+  XGetInputFocus(d, &focus, &revert);
+  if (!page || !XGetWindowAttributes(d, page, &a) || a.map_state != IsViewable) return;
+  bool around = false;
+  for (::Window win = page; !around;) {
+    ::Window root, parent, *children = nullptr;
+    unsigned int count;
+    if (!XQueryTree(d, win, &root, &parent, &children, &count)) return;
+    if (children) XFree(children);
+    if (!parent || parent == root) return;
+    around = parent == focus;
+    win = parent;
+  }
+  XSetInputFocus(d, page, RevertToParent, CurrentTime);
+  XFlush(d);
+}
 
 // Where the keyboard is, for the log
 static void focus_log(View* v, const char* when) {
@@ -16430,8 +16466,8 @@ static void handle_msg(Msg m) {
     }
     case WV2_FOCUS:
       host->SetFocus(true);
+      if (m.num(0)) page_take_keyboard(host->GetWindowHandle());
       focus_log(v, "set");
-      CefPostDelayedTask(TID_UI, base::BindOnce([](uint32_t id) { auto it = views.find(id); if (it != views.end()) focus_log(it->second, "later"); }, m.view), 500);
       break;
     case WV2_EXTENSION_ADD: {
       std::string id = m.str(0), path = m.str(1);
