@@ -3219,6 +3219,8 @@ static HRESULT STDMETHODCALLTYPE webview_CapturePreview( ICoreWebView2_29 *iface
     list_add_tail( &webview->capture_requests, &request->entry );
     msg_start( &w, WV2_CAPTURE_PREVIEW, webview->view, request->req );
     msg_add_int( &w, image_format );
+    msg_add_int( &w, webview->controller ? controller_dpi( webview->controller ) : page_dpi() );
+    msg_add_int( &w, page_dpi() );
     if (FAILED(hr = host_send( webview->host, &w )))
     {
         list_remove( &request->entry );

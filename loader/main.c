@@ -856,6 +856,27 @@ static WCHAR *env_browser_args(void)
     return value;
 }
 
+/* The DPI pages are drawn at: the system's, also in an application that is not DPI aware, whose
+ * windows Wine enlarges */
+UINT page_dpi(void)
+{
+    DPI_AWARENESS_CONTEXT context = SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_SYSTEM_AWARE );
+    UINT dpi = GetDpiForSystem();
+    if (context) SetThreadDpiAwarenessContext( context );
+    return dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
+}
+
+/* A browser belongs to one process, and a process keeps the DPI it started with: one scale does.
+ * An application's own argument counts. */
+static void host_args_add_scale( char **buf, size_t *len )
+{
+    UINT dpi = page_dpi(), thousandths = MulDiv( dpi, 1000, USER_DEFAULT_SCREEN_DPI );
+    WCHAR arg[64];
+    if (dpi == USER_DEFAULT_SCREEN_DPI || (*buf && strstr( *buf, "--force-device-scale-factor" ))) return;
+    swprintf( arg, ARRAY_SIZE(arg), L"--force-device-scale-factor=%u.%03u", thousandths / 1000, thousandths % 1000 );
+    host_args_add( buf, len, arg );
+}
+
 static char *options_host_args( ICoreWebView2EnvironmentOptions *options )
 {
     ICoreWebView2EnvironmentOptions4 *options4;
@@ -869,7 +890,11 @@ static char *options_host_args( ICoreWebView2EnvironmentOptions *options )
         host_args_add_line( &buf, &len, env_args );
         free( env_args );
     }
-    if (!options) return buf;
+    if (!options)
+    {
+        host_args_add_scale( &buf, &len );
+        return buf;
+    }
     if (!from_env && SUCCEEDED(ICoreWebView2EnvironmentOptions_get_AdditionalBrowserArguments( options, &value )) &&
         value)
     {
@@ -924,6 +949,7 @@ static char *options_host_args( ICoreWebView2EnvironmentOptions *options )
         }
         if (style == COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY) host_args_add( &buf, &len, L"--wv2-overlay-scrollbars" );
     }
+    host_args_add_scale( &buf, &len );
     if (buf) TRACE( "host arguments %s\n", debugstr_a( buf ) );
     return buf;
 }

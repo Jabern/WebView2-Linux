@@ -148,6 +148,7 @@ HRESULT controller_create( struct environment *env, HWND parent, ICoreWebView2Co
 HRESULT controller_create_composition( struct environment *env, HWND parent, ICoreWebView2ControllerOptions *options,
                            ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler *handler );
 HWND controller_window( struct controller *controller );
+UINT controller_dpi( struct controller *controller );
 void controller_get_profile_options( struct controller *controller, const WCHAR **name, const WCHAR **script_locale,
                                      BOOL *in_private );
 void controller_got_focus( struct controller *controller );
@@ -448,5 +449,7 @@ static inline char *wstr_to_utf8( const WCHAR *str )
     if (ret) WideCharToMultiByte( CP_UTF8, 0, str, -1, ret, count, NULL, NULL );
     return ret;
 }
+
+extern UINT page_dpi(void);
 
 #endif /* __WINE_WEBVIEW2LOADER_PRIVATE_H */

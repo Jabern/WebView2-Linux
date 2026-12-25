@@ -49,6 +49,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <locale>
+#include <sstream>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -732,6 +734,11 @@ static bool resource_context_match(int filter, int request) {
 
 class Client;
 
+// Pixels in a unit of Chromium's. X counts in pixels, CEF in units
+static double page_scale = 1;
+static int from_pixels(double v) { return static_cast<int>(std::floor(v / page_scale)); }
+static int to_pixels(double v) { return static_cast<int>(std::lround(v * page_scale)); }
+
 struct View {
   std::string user_agent;  // the application's, empty for Edge's default
   uint32_t id = 0;
@@ -759,7 +766,12 @@ struct View {
   std::map<int, uint32_t> script_requests;       // DevTools message id -> Wine request
   std::map<int, uint32_t> document_script_requests;
   std::map<int, uint32_t> cdp_requests;
-  std::map<int, uint32_t> capture_requests;
+  struct Capture {
+    uint32_t req = 0;
+    bool jpeg = false;
+    double shrink = 1;   // to the pixels of an application that is not DPI aware
+  };
+  std::map<int, Capture> capture_requests;
   std::map<std::string, std::pair<std::string, int>> virtual_hosts;  // host -> (folder, access kind)
   std::string favicon_url;
   std::string title;
@@ -4759,6 +4771,48 @@ static std::string extension_asset_path(ExtensionRuntime* rt, const std::string&
   while (!path.empty() && path[0] == '/') path.erase(0, 1);
   if (path.empty() || path.find("://") != std::string::npos) return "";
   return rt->path + "/" + path;
+}
+
+// A picture made smaller, each pixel the mean of those it covers; empty if that fails
+static std::string shrink_png(const std::string& png, double factor, bool jpeg) {
+  CefRefPtr<CefImage> image = CefImage::CreateImage();
+  int w = 0, h = 0;
+  if (!image || !image->AddPNG(1.0f, png.data(), png.size())) return "";
+  CefRefPtr<CefBinaryValue> bitmap = image->GetAsBitmap(1.0f, CEF_COLOR_TYPE_BGRA_8888, CEF_ALPHA_TYPE_PREMULTIPLIED, w, h);
+  if (!bitmap || w <= 0 || h <= 0 || bitmap->GetSize() < static_cast<size_t>(w) * h * 4) return "";
+  std::vector<uint8_t> from(bitmap->GetSize());
+  bitmap->GetData(from.data(), from.size(), 0);
+  const int nw = std::max(1, static_cast<int>(std::lround(w * factor))), nh = std::max(1, static_cast<int>(std::lround(h * factor)));
+  // one direction after the other; a pixel at an edge counts by the part of it that is covered
+  auto mean = [](const std::vector<uint8_t>& in, int count, int size, int lines, int step, int line) {
+    std::vector<uint8_t> out(static_cast<size_t>(count) * lines * 4);
+    const int out_step = step == 4 ? 4 : lines * 4, out_line = step == 4 ? count * 4 : 4;
+    const double ratio = static_cast<double>(size) / count;
+    for (int i = 0; i < count; i++) {
+      const double start = i * ratio, end = std::min<double>(size, start + ratio);
+      for (int l = 0; l < lines; l++) {
+        double sum[4] = {}, covered = 0;
+        for (int k = static_cast<int>(start); k < size && k < end; k++) {
+          const double part = std::min<double>(end, k + 1) - std::max<double>(start, k);
+          const uint8_t* pixel = &in[static_cast<size_t>(k) * step + static_cast<size_t>(l) * line];
+          for (int c = 0; c < 4; c++) sum[c] += pixel[c] * part;
+          covered += part;
+        }
+        for (int c = 0; c < 4 && covered > 0; c++)
+          out[static_cast<size_t>(i) * out_step + static_cast<size_t>(l) * out_line + c] = static_cast<uint8_t>(std::lround(sum[c] / covered));
+      }
+    }
+    return out;
+  };
+  const std::vector<uint8_t> narrow = mean(from, nw, w, h, 4, w * 4);
+  const std::vector<uint8_t> small = mean(narrow, nh, h, nw, nw * 4, 4);
+  CefRefPtr<CefImage> result = CefImage::CreateImage();
+  if (!result->AddBitmap(1.0f, nw, nh, CEF_COLOR_TYPE_BGRA_8888, CEF_ALPHA_TYPE_PREMULTIPLIED, small.data(), small.size())) return "";
+  CefRefPtr<CefBinaryValue> data = jpeg ? result->GetAsJPEG(1.0f, 90, w, h) : result->GetAsPNG(1.0f, true, w, h);
+  if (!data) return "";
+  std::string bytes(data->GetSize(), 0);
+  data->GetData(bytes.data(), bytes.size(), 0);
+  return bytes;
 }
 
 static bool load_icon_rgba(const std::string& file, std::vector<uint8_t>* out,
@@ -14570,7 +14624,7 @@ class Client : public CefClient,
       std::string menu_blob;
       serialize_menu_model(model, menu_blob);
       if (request_sync(make_msg(WV2_CONTEXT_MENU_REQUEST, view_, 0,
-              {std::to_string(params->GetXCoord()), std::to_string(params->GetYCoord()),
+              {std::to_string(params->GetXCoord()), std::to_string(params->GetYCoord()),   // in units, as WebView2
                params->GetPageUrl().ToString(), params->GetFrameUrl().ToString(),
                params->IsEditable() ? "1" : "0", (frame && frame->IsMain()) ? "1" : "0",
                params->GetLinkUrl().ToString(), std::string(),
@@ -14599,8 +14653,8 @@ class Client : public CefClient,
     std::vector<ContextMenuOverlayNode> nodes = context_menu_nodes_from_model(
         model, v->extension_menu_icons, extension_command_ids, &v->context_menu_actions, 0);
     if (!nodes.empty()) {
-      int root_x = params ? params->GetXCoord() : 0;
-      int root_y = params ? params->GetYCoord() : 0;
+      int root_x = params ? to_pixels(params->GetXCoord()) : 0;
+      int root_y = params ? to_pixels(params->GetYCoord()) : 0;
       int parent_x = 0, parent_y = 0;
       Window child = 0;
       if (watch_display && v->parent_xid &&
@@ -14753,7 +14807,8 @@ class Client : public CefClient,
     }
     auto pit = v->capture_requests.find(message_id);
     if (pit != v->capture_requests.end()) {
-      uint32_t req = pit->second;
+      const View::Capture capture = pit->second;
+      const uint32_t req = capture.req;
       v->capture_requests.erase(pit);
       if (!success) {
         send_msg(make_msg(WV2_CAPTURE_RESULT, view_, req, {"0", text}));
@@ -14775,7 +14830,8 @@ class Client : public CefClient,
         bytes.resize(binary->GetSize());
         if (!bytes.empty()) binary->GetData(bytes.data(), bytes.size(), 0);
       }
-      send_msg(make_msg(WV2_CAPTURE_RESULT, view_, req, {"1", bytes}));
+      if (capture.shrink < 1) bytes = shrink_png(bytes, capture.shrink, capture.jpeg);
+      send_msg(make_msg(WV2_CAPTURE_RESULT, view_, req, {bytes.empty() ? "0" : "1", bytes}));
       return;
     }
     if (!retried) CefPostTask(TID_UI, base::BindOnce(&Client::method_result_retry, v->id, message_id, success, text));
@@ -16888,8 +16944,8 @@ static void handle_msg(Msg m) {
       int vkeys = static_cast<int>(m.num(1));
       int data = static_cast<int>(m.num(2));
       CefMouseEvent ev;
-      ev.x = static_cast<int>(m.num(3));
-      ev.y = static_cast<int>(m.num(4));
+      ev.x = from_pixels(m.num(3));
+      ev.y = from_pixels(m.num(4));
       ev.modifiers = 0;
       if (vkeys & 0x4) ev.modifiers |= EVENTFLAG_SHIFT_DOWN;
       if (vkeys & 0x8) ev.modifiers |= EVENTFLAG_CONTROL_DOWN;
@@ -16916,8 +16972,8 @@ static void handle_msg(Msg m) {
     case WV2_POINTER_INPUT: {
       int kind = static_cast<int>(m.num(0));
       CefMouseEvent ev;
-      ev.x = static_cast<int>(m.num(4));
-      ev.y = static_cast<int>(m.num(5));
+      ev.x = from_pixels(m.num(4));
+      ev.y = from_pixels(m.num(5));
       ev.modifiers = 0;
       if (kind == 0x246) host->SendMouseClickEvent(ev, MBT_LEFT, false, 1);
       else if (kind == 0x247) host->SendMouseClickEvent(ev, MBT_LEFT, true, 1);
@@ -17039,12 +17095,17 @@ static void handle_msg(Msg m) {
     case WV2_CAPTURE_PREVIEW: {
       int format = static_cast<int>(m.num(0));
       CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
-      p->SetString("format", format == 1 ? "jpeg" : "png");
-      if (format == 1) p->SetInt("quality", 90);
+      View::Capture capture;
+      capture.req = m.req;
+      capture.jpeg = format == 1;
+      if (m.num(1) > 0 && m.num(2) > m.num(1)) capture.shrink = static_cast<double>(m.num(1)) / m.num(2);
+      const bool jpeg = capture.jpeg && capture.shrink == 1;
+      p->SetString("format", jpeg ? "jpeg" : "png");
+      if (jpeg) p->SetInt("quality", 90);
       p->SetBool("fromSurface", true);
       int id = 0;
       devtools_call(v, "Page.captureScreenshot", p, &id);
-      if (id) v->capture_requests[id] = m.req;
+      if (id) v->capture_requests[id] = capture;
       else send_msg(make_msg(WV2_CAPTURE_RESULT, m.view, m.req, {"0", "could not capture"}));
       break;
     }
@@ -17971,6 +18032,12 @@ __attribute__((no_stack_protector)) int main(int argc, char* argv[]) {
     if (!strncmp(argv[i], "--ipc-fd=", 9)) ipc_fd = atoi(argv[i] + 9);
     else if (!strncmp(argv[i], "--cache-path=", 13)) cache = argv[i] + 13;
     else if (!strncmp(argv[i], "--lang=", 7)) language = argv[i] + 7;
+    else if (!strncmp(argv[i], "--force-device-scale-factor=", 28)) {
+      std::istringstream in(argv[i] + 28);   // not atof, which goes by the locale
+      in.imbue(std::locale::classic());
+      double scale = 0;
+      if (in >> scale && scale > 0) page_scale = scale;
+    }
     else if (!strncmp(argv[i], "--drive-c=", 10)) {
       g_drive_c = argv[i] + 10;
       while (!g_drive_c.empty() && g_drive_c.back() == '/') g_drive_c.pop_back();

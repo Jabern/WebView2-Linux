@@ -821,6 +821,13 @@ static HRESULT STDMETHODCALLTYPE controller_put_DefaultBackgroundColor( ICoreWeb
     return S_OK;
 }
 
+/* The DPI the application counts its pixels in */
+UINT controller_dpi( struct controller *controller )
+{
+    UINT dpi = GetDpiForWindow( controller->parent );
+    return dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
+}
+
 static HRESULT STDMETHODCALLTYPE controller_get_RasterizationScale( ICoreWebView2Controller4 *iface, double *value )
 {
     struct controller *controller = impl_from_ICoreWebView2Controller4( iface );
@@ -979,6 +986,12 @@ static HRESULT STDMETHODCALLTYPE composition_put_RootVisualTarget( ICoreWebView2
     return S_OK;
 }
 
+/* The application's pixels to those of the screen, which differ if it is not DPI aware */
+static LONG to_screen_pixels( struct controller *controller, LONG value )
+{
+    return MulDiv( value, page_dpi(), controller_dpi( controller ) );
+}
+
 static HRESULT STDMETHODCALLTYPE composition_SendMouseInput( ICoreWebView2CompositionController5 *iface,
         COREWEBVIEW2_MOUSE_EVENT_KIND event_kind, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS virtual_keys,
         UINT32 mouse_data, POINT point )
@@ -990,8 +1003,8 @@ static HRESULT STDMETHODCALLTYPE composition_SendMouseInput( ICoreWebView2Compos
     msg_add_int( &w, event_kind );
     msg_add_int( &w, virtual_keys );
     msg_add_int( &w, mouse_data );
-    msg_add_int( &w, point.x );
-    msg_add_int( &w, point.y );
+    msg_add_int( &w, to_screen_pixels( controller, point.x ) );
+    msg_add_int( &w, to_screen_pixels( controller, point.y ) );
     return host_send( controller->host, &w );
 }
 
@@ -1015,8 +1028,8 @@ static HRESULT STDMETHODCALLTYPE composition_SendPointerInput( ICoreWebView2Comp
     msg_add_int( &w, kind );
     msg_add_int( &w, flags );
     msg_add_int( &w, frame_id );
-    msg_add_int( &w, location.x );
-    msg_add_int( &w, location.y );
+    msg_add_int( &w, to_screen_pixels( controller, location.x ) );
+    msg_add_int( &w, to_screen_pixels( controller, location.y ) );
     return host_send( controller->host, &w );
 }
 
@@ -1252,7 +1265,7 @@ static HRESULT controller_create_internal( struct environment *env, HWND parent,
     controller->visible = TRUE;
     controller->is_composition = composition;
     controller->zoom = 1.0;
-    controller->rasterization_scale = 1.0;
+    controller->rasterization_scale = (double)controller_dpi( controller ) / USER_DEFAULT_SCREEN_DPI;
     controller->detect_scale_changes = TRUE;
     controller->allow_external_drop = TRUE;
     controller->cursor = LoadCursorW( NULL, (const WCHAR *)IDC_ARROW );

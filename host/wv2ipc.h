@@ -20,7 +20,7 @@
 #ifndef WV2IPC_H
 #define WV2IPC_H
 
-#define WV2_PROTOCOL_VERSION 5
+#define WV2_PROTOCOL_VERSION 6
 
 enum wv2_msg
 {
@@ -58,7 +58,7 @@ enum wv2_msg
     WV2_CLEAR_VIRTUAL_HOST, /* host name */
     WV2_NAVIGATE_REQUEST,   /* req; uri, method, headers, body */
     WV2_CDP_CALL,           /* req; method, parameters JSON */
-    WV2_CAPTURE_PREVIEW,    /* req; format 0 png 1 jpeg */
+    WV2_CAPTURE_PREVIEW,    /* req; format 0 png 1 jpeg, the application's DPI, the page's */
     WV2_PRINT_TO_PDF,       /* req; path, settings fields, then for Print(): 1, printer name, copies */
     WV2_PRINT_UI,           /* kind */
     WV2_GET_FAVICON,        /* req; format 0 png 1 ico */
