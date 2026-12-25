@@ -9,6 +9,7 @@ is the reference for the exact packages and commands.
   cross-compilers for x86_64 and i686 (`x86_64-w64-mingw32-gcc`, `i686-w64-mingw32-gcc`
   and their `g++`).
 - XDamage and XFixes development files (`libxdamage-dev`, `libxfixes-dev`): the patches use XDamage, the host both.
+- XInput 2 headers (`libxi-dev`), for the host.
 - A C++20 compiler (`g++`), CMake and the X11 development files, for the host.
 - The CEF binary distribution for Linux 64-bit, version
   `156.0.14+g4fa4ab5+chromium-156.0.8078.48`, from

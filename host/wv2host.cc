@@ -11,11 +11,13 @@
 //
 //   wv2host --ipc-fd=N --cache-path=DIR [chromium switches]
 
+#include <dlfcn.h>
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <X11/extensions/Xdamage.h>
+#include <X11/extensions/XInput2.h>
 #undef Status
 #include <dirent.h>
 #include <ftw.h>
@@ -123,6 +125,8 @@ static Msg make_msg(uint32_t type, uint32_t view, uint32_t req, std::vector<std:
 static int ipc_fd = -1;
 static std::mutex ipc_write_lock;
 static Display* watch_display = nullptr;
+static bool focus_given = false;    // UI thread: the application gives a page the focus just now
+static int xi_opcode = 0;    // XInput 2, when it reports mouse buttons to watch_display
 static int damage_event = 0;   // the first event of XDamage, 0 without it
 static std::mutex hidden_extension_views_lock;
 static std::set<uint32_t> hidden_extension_view_ids;
@@ -12847,9 +12851,10 @@ static std::string permission_intent_wrapper_js() {
         installCtor('RelativeOrientationSensor', 5); } catch (e) {}
   try { if (window.HTMLMediaElement) install(window.HTMLMediaElement.prototype, 'play', 9); } catch (e) {}
   const gestureNotify = window.__wv2_nativeUserGesture;
+  try { delete window.__wv2_nativeUserGesture; } catch (e) {}
   if (typeof gestureNotify === 'function') {
     const markGesture = function(ev) {
-      if (ev && ev.isTrusted) { try { gestureNotify(); } catch (e) {} }
+      if (ev && ev.isTrusted) { try { gestureNotify(ev.type === 'touchstart'); } catch (e) {} }
     };
     ['pointerdown', 'mousedown', 'keydown', 'touchstart', 'click'].forEach(function(type) {
       try { window.addEventListener(type, markGesture, true); } catch (e) {}
@@ -13052,7 +13057,10 @@ class Client : public CefClient,
         v->last_user_gesture = now;
         v->frame_gestures[fid] = now;
       }
-      hlog("user_gesture view=%u frame=%u", view_, fid);
+      bool touch = message->GetArgumentList()->GetBool(0);
+      hlog("user_gesture view=%u frame=%u touch=%d", view_, fid, touch);
+      // X reports touches to Chromium only, not to page_clicked
+      if (touch) send_msg(make_msg(WV2_GOT_FOCUS, view_, 0, {"0"}));
       return true;
     }
     if (name == "wv2_name_changed") {
@@ -14359,7 +14367,19 @@ class Client : public CefClient,
   void OnTakeFocus(CefRefPtr<CefBrowser>, bool next) override {
     send_msg(make_msg(WV2_TAKE_FOCUS, view_, 0, {next ? "1" : "0"}));
   }
-  void OnGotFocus(CefRefPtr<CefBrowser>) override { hlog("focus_got view=%u", view_); send_msg(make_msg(WV2_GOT_FOCUS, view_, 0)); }
+  // Chromium raises this for what the application asked for, for a page that loads, for a new browser
+  // and for a mouse pointer over the page when its window is activated. Only a click is the user's
+  // choice, and page_clicked reports that.
+  // A browser that takes the focus by itself, as a new one and one that loads a page, would also take
+  // the keyboard and have the window manager activate its window
+  bool OnSetFocus(CefRefPtr<CefBrowser>, FocusSource source) override {
+    hlog("focus_wanted view=%u source=%d asked=%d", view_, source, focus_given);
+    return xi_opcode && !focus_given && source == FOCUS_SOURCE_NAVIGATION && view();
+  }
+  void OnGotFocus(CefRefPtr<CefBrowser>) override {
+    hlog("focus_got view=%u", view_);
+    send_msg(make_msg(WV2_GOT_FOCUS, view_, 0, {xi_opcode ? "1" : "0"}));
+  }
 
   // CefContextMenuHandler
   void OnBeforeContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
@@ -15404,12 +15424,33 @@ static void page_window_inner(PageWindow& p, ::Window inner) {
   if (!p.inner.count(inner)) p.inner[inner] = XDamageCreate(watch_display, inner, XDamageReportRawRectangles);
 }
 
+// libXi is loaded here, as in Wine, so that the host starts without it
+static decltype(&XISelectEvents) xi_select = nullptr;
+
+static void clicks_init() {
+  int opcode, event, error, major = 2, minor = 0;
+  void* lib = dlopen("libXi.so.6", RTLD_NOW);
+  auto version = lib ? reinterpret_cast<decltype(&XIQueryVersion)>(dlsym(lib, "XIQueryVersion")) : nullptr;
+  if (lib) xi_select = reinterpret_cast<decltype(&XISelectEvents)>(dlsym(lib, "XISelectEvents"));
+  if (version && xi_select && XQueryExtension(watch_display, "XInputExtension", &opcode, &event, &error) &&
+      version(watch_display, &major, &minor) == Success)
+    xi_opcode = opcode;
+  else
+    fprintf(stderr, "wv2host: no XInput 2: pages can take the focus without a click\n");
+}
+
 static void page_window_watch(uint32_t view, ::Window win) {
   if (!watch_display || !damage_event || !win) return;
   std::lock_guard<std::mutex> lock(page_windows_lock);
   PageWindow& p = page_windows[win];
   p.view = view;
   XSelectInput(watch_display, win, SubstructureNotifyMask | StructureNotifyMask | FocusChangeMask);
+  if (xi_opcode) {
+    unsigned char bits[XIMaskLen(XI_ButtonPress)] = {};
+    XIEventMask mask = {XIAllMasterDevices, sizeof(bits), bits};
+    XISetMask(bits, XI_ButtonPress);
+    xi_select(watch_display, win, &mask, 1);
+  }
   XDamageCreate(watch_display, win, XDamageReportRawRectangles);
   ::Window root, parent, *children = nullptr;
   unsigned int count = 0;
@@ -15417,6 +15458,26 @@ static void page_window_watch(uint32_t view, ::Window win) {
     for (unsigned int i = 0; i < count; i++) page_window_inner(p, children[i]);
   if (children) XFree(children);
   XFlush(watch_display);
+}
+
+// A click in a page gives its WebView the focus. X sends it here only when the page gets it too: not
+// when something is above the page, or while a menu somewhere has grabbed the mouse.
+static bool page_clicked(XEvent& ev) {
+  if (!xi_opcode || ev.type != GenericEvent || ev.xcookie.extension != xi_opcode) return false;
+  if (!XGetEventData(watch_display, &ev.xcookie)) return true;
+  uint32_t view = 0;
+  if (ev.xcookie.evtype == XI_ButtonPress) {
+    const XIDeviceEvent& click = *static_cast<XIDeviceEvent*>(ev.xcookie.data);
+    std::lock_guard<std::mutex> lock(page_windows_lock);
+    auto it = page_windows.find(click.event);
+    if (it != page_windows.end() && (click.detail < 4 || click.detail > 7)) view = it->second.view;  // 4 to 7: the wheel
+  }
+  XFreeEventData(watch_display, &ev.xcookie);
+  if (view) {
+    hlog("click view=%u", view);
+    send_msg(make_msg(WV2_GOT_FOCUS, view, 0, {"0"}));
+  }
+  return true;
 }
 
 // TRUE when the event was about one of these windows only
@@ -15432,6 +15493,12 @@ static bool page_window_event(const XEvent& ev) {
       lock.unlock();
       hlog("keyboard_gone view=%u", view);
       send_msg(make_msg(WV2_KEYBOARD_GONE, view, 0));
+    } else if (ev.type == FocusIn && ev.xfocus.detail <= NotifyNonlinear && ev.xfocus.mode != NotifyGrab &&
+               ev.xfocus.mode != NotifyUngrab && it != page_windows.end() && xi_opcode) {
+      // the loader looks whether it should
+      uint32_t view = it->second.view;
+      lock.unlock();
+      send_msg(make_msg(WV2_GOT_FOCUS, view, 0, {"1"}));
     }
     return true;
   }
@@ -15522,15 +15589,26 @@ static void page_take_keyboard(::Window page) {
   XFlush(d);
 }
 
-// A control of the application has the focus: its window gets the keyboard back from the page
+// Something else of the application has the focus: its window gets the keyboard back from the page,
+// or with none given the one that is active for the window manager
 static void page_leave_keyboard(::Window page, ::Window window) {
   Display* d = cef_get_xdisplay();
   ::Window focus = 0;
   int revert;
+  XWindowAttributes a;
   XGetInputFocus(d, &focus, &revert);
-  if (!page || !window || focus <= PointerRoot || (focus != page && !window_inside(d, focus, page)) ||
-      !window_inside(d, page, window))
-    return;
+  if (!page || focus <= PointerRoot || (focus != page && !window_inside(d, focus, page))) return;
+  if (!window) {
+    Atom type;
+    int format;
+    unsigned long count = 0, left;
+    unsigned char* data = nullptr;
+    if (XGetWindowProperty(d, DefaultRootWindow(d), XInternAtom(d, "_NET_ACTIVE_WINDOW", False), 0, 1, False, XA_WINDOW,
+                           &type, &format, &count, &left, &data) == Success && data && count && format == 32)
+      window = *reinterpret_cast<unsigned long*>(data);
+    if (data) XFree(data);
+  }
+  if (!window || !XGetWindowAttributes(d, window, &a) || a.map_state != IsViewable) return;
   hlog("keyboard_leave page=%lx to=%lx", page, window);
   XSetInputFocus(d, window, RevertToParent, CurrentTime);
   XFlush(d);
@@ -15608,6 +15686,7 @@ static void watch_parents() {
       if (ev.type == MapNotify) status_bar_shown(ev.xmap);
       continue;
     }
+    if (page_clicked(ev)) continue;
     if (page_window_event(ev)) continue;
     if (ev.type == Expose) {
       bool is_menu = false;
@@ -16491,7 +16570,9 @@ static void handle_msg(Msg m) {
         page_take_keyboard(host->GetWindowHandle());
         break;
       }
+      focus_given = true;
       host->SetFocus(true);
+      focus_given = false;
       focus_log(v, "set");
       break;
     case WV2_UNFOCUS:
@@ -17131,12 +17212,13 @@ class SharedV8Handler : public CefV8Handler {
 
 class UserGestureV8Handler : public CefV8Handler {
  public:
-  bool Execute(const CefString&, CefRefPtr<CefV8Value>, const CefV8ValueList&,
+  bool Execute(const CefString&, CefRefPtr<CefV8Value>, const CefV8ValueList& args,
                CefRefPtr<CefV8Value>& retval, CefString&) override {
     CefRefPtr<CefV8Context> ctx = CefV8Context::GetCurrentContext();
     CefRefPtr<CefFrame> frame = ctx ? ctx->GetFrame() : nullptr;
     if (frame) {
       CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("wv2_user_gesture");
+      msg->GetArgumentList()->SetBool(0, !args.empty() && args[0]->IsBool() && args[0]->GetBoolValue());
       frame->SendProcessMessage(PID_BROWSER, msg);
     }
     retval = CefV8Value::CreateUndefined();
@@ -17715,6 +17797,7 @@ __attribute__((no_stack_protector)) int main(int argc, char* argv[]) {
     major = minor = 1;
     if (XDamageQueryVersion(watch_display, &major, &minor) && (major > 1 || minor >= 1)) damage_event = event_base;
   }
+  if (damage_event) clicks_init();    // page_windows is empty without
   std::thread(watch_parents).detach();
 
   CefSettings settings;

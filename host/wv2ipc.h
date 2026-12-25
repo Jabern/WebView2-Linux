@@ -46,7 +46,7 @@ enum wv2_msg
     WV2_SET_BACKGROUND,     /* ARGB */
     WV2_SET_ZOOM,           /* factor */
     WV2_FOCUS,              /* [1: take the X keyboard focus, should a window around the page have it] */
-    WV2_UNFOCUS,            /* X window: gets the X keyboard focus if the page has it */
+    WV2_UNFOCUS,            /* X window, 0 for the active one: gets the X keyboard focus if the page has it */
     WV2_OPEN_DEVTOOLS,
     WV2_POST_MESSAGE,       /* JSON, frame id (0 main) */
     WV2_POST_SHARED_BUFFER, /* frame id, access, additional data JSON, bytes */
@@ -103,7 +103,7 @@ enum wv2_msg
     WV2_NEW_WINDOW,         /* req; url, user initiated -> WV2_REPLY: handled */
     WV2_ACCELERATOR_KEY,    /* req; key down (0/1), Windows virtual key, modifiers, repeat -> WV2_REPLY: handled,
                                whether the browser may use the key */
-    WV2_GOT_FOCUS,
+    WV2_GOT_FOCUS,          /* 0: the user clicked in the page, 1: Chromium says so, for whatever reason */
     WV2_WEB_MESSAGE,        /* source url, JSON, frame id (0 main) */
     WV2_PROCESS_FAILED,     /* the browser is gone (the loader posts it to itself) */
     WV2_STATUS_BAR_TEXT,    /* text */

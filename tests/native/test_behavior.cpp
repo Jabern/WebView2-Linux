@@ -3655,6 +3655,150 @@ static void test_keyboard_focus(View& v)
     DestroyWindow(panel);
 }
 
+// Only the application and a click give a WebView the focus: a page that loads does not, nor a new
+// WebView, nor a mouse pointer that rests on a page
+static void test_focus_stays(View& v)
+{
+    wprintf(L"== the focus stays where it is ==\n");
+    if (!GetEnvironmentVariableW(L"WV2_HEADLESS", nullptr, 0)) return;   // moves the mouse
+    const wchar_t* page = L"<body><script>window.keys='';addEventListener('keydown',e=>keys+=e.key)</script></body>";
+    HWND edit = CreateWindowExW(0, L"edit", L"", WS_CHILD | WS_VISIBLE, 0, 0, 200, 30, v.hwnd, nullptr, nullptr, nullptr);
+    RECT rc = client_area(v.hwnd);
+    rc.top = 40;
+    v.controller->put_Bounds(rc);
+    static HWND control;
+    control = edit;
+    SetWindowLongPtrW(v.hwnd, GWLP_WNDPROC, (LONG_PTR)(WNDPROC)[](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (msg == WM_ACTIVATE && LOWORD(wp)) { SetFocus(control); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    });
+    POINT at_page = {300, 300}, at_edit = {50, 15};
+    ClientToScreen(v.hwnd, &at_page);
+    ClientToScreen(v.hwnd, &at_edit);
+    auto mouse = [](POINT p, const wchar_t* then) {
+        run_sh(L"xdotool mousemove " + std::to_wstring(p.x) + L" " + std::to_wstring(p.y) + then);
+    };
+    auto text = [&] { WCHAR t[32] = {}; GetWindowTextW(edit, t, 32); return std::wstring(t); };
+    run_sh(L"xdotool mousemove 0 0");
+    navigate_to_string(v, page);
+    SetForegroundWindow(v.hwnd);
+    SetFocus(edit);
+    pump_ms(1000);
+
+    g_got_focus = 0;
+    for (int i = 0; i < 3; i++) { navigate_to_string(v, page); pump_ms(300); }
+    check(GetFocus() == edit && !g_got_focus, L"focus stays: while a page loads", std::to_wstring(g_got_focus) + L" times");
+    SetFocus(edit);
+    run_sh(L"xdotool key a");
+    check(text() == L"a", L"focus stays: the control gets keys after that", text() + L" page " + exec(v, L"keys"));
+
+    SetFocus(edit);
+    g_got_focus = 0;
+    View other;
+    if (create_view(other, L"a new one")) navigate_to_string(other, page);
+    pump_ms(500);
+    // (its window may be activated all the same: known issue)
+    check(!g_got_focus, L"focus stays: a new WebView does not get it", std::to_wstring(g_got_focus) + L" times");
+    SetForegroundWindow(other.hwnd);
+    pump_ms(700);
+
+    mouse(at_page, L"");
+    g_got_focus = 0;
+    SetForegroundWindow(v.hwnd);
+    pump_ms(1000);
+    check(GetFocus() == edit && !g_got_focus, L"focus stays: below a resting mouse pointer", std::to_wstring(g_got_focus) + L" times");
+    close_view(other);
+    SetForegroundWindow(v.hwnd);
+    SetFocus(edit);
+    pump_ms(500);
+
+    SetWindowTextW(edit, L"");
+    exec(v, L"keys=''");
+    for (int i = 0; i < 3; i++) {
+        std::wstring n = std::to_wstring(i + 1);
+        mouse(at_page, L" click 1");
+        check(GetFocus() != edit && IsChild(v.hwnd, GetFocus()), (L"focus stays: a click gives it to the page, " + n).c_str());
+        run_sh(L"xdotool key p");
+        mouse(at_edit, L" click 1");
+        check(GetFocus() == edit, (L"focus stays: a click gives it to the control, " + n).c_str());
+        run_sh(L"xdotool key e");
+    }
+    check(exec(v, L"keys") == L"\"ppp\"", L"focus stays: the page got its keys", exec(v, L"keys"));
+    check(text() == L"eee", L"focus stays: the control got its keys", text());
+
+    // other buttons, and a click that somebody else gets, as while a menu is open in another application
+    mouse(at_page, L" click 4 click 5");
+    check(GetFocus() == edit, L"focus stays: the wheel does not give it to the page");
+    mouse(at_page, L"");
+    std::wstring grab = L"python3 -I $WV2_HERE/grab_mouse.py ";
+    int grabbed = count_lines(L"{ f=$(mktemp); (timeout 6 " + grab + L"4 $f; rm -f $f) >/dev/null & sleep 0.7; grep -x 0 $f; xdotool click 1; }");
+    check(grabbed == 1, L"focus stays: somebody else has the mouse", std::to_wstring(grabbed));
+    check(GetFocus() == edit, L"focus stays: a click the page does not get");
+    pump_ms(3500);
+    mouse(at_page, L" click 3");
+    check(GetFocus() != edit, L"focus stays: the right button gives it to the page");
+    run_sh(L"xdotool key Escape");
+    mouse(at_edit, L" click 1");
+
+    // a touch, which X does not report as a click
+    for (const wchar_t* touch : {L"{\"type\":\"touchStart\",\"touchPoints\":[{\"x\":200,\"y\":200}]}",
+                                 L"{\"type\":\"touchEnd\",\"touchPoints\":[]}"})
+        v.webview->CallDevToolsProtocolMethod(L"Input.dispatchTouchEvent", touch, nullptr);
+    pump_ms(1000);
+    bool touched = GetFocus() != edit;
+    wprintf(L"  a touch by the DevTools Protocol gives the page the focus: %d\n", touched);
+    if (!GetEnvironmentVariableW(L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", nullptr, 0)) check(touched, L"focus stays: a touch gives it to the page");
+    SetFocus(edit);
+    pump_ms(300);
+
+    // a click soon after the application moved the focus
+    mouse(at_page, L"");
+    v.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    pump_ms(50);
+    SetFocus(edit);
+    mouse(at_page, L" click 1");
+    check(GetFocus() != edit, L"focus stays: a click right after it was taken from the page");
+    SetWindowLongPtrW(v.hwnd, GWLP_WNDPROC, (LONG_PTR)DefWindowProcW);
+    run_sh(L"xdotool mousemove 0 0");
+    DestroyWindow(edit);
+}
+
+// Two WebViews in windows of their own, given the focus one right after the other: it stays with the
+// second. That the first reports it meanwhile must not take it back
+static void test_focus_two_windows(View& v)
+{
+    wprintf(L"== the focus given to two WebViews at once ==\n");
+    View other;
+    if (!create_view(other, L"the other window")) { check(false, L"two windows: a second view"); return; }
+    navigate_to_string(v, L"<body>one</body>");
+    navigate_to_string(other, L"<body>two</body>");
+    pump_ms(1000);
+    int most = 0, wrong = 0;
+    for (int i = 0; i < 10; i++) {
+        View& first = i % 2 ? other : v;
+        View& second = i % 2 ? v : other;
+        // (activating a window, another and the first again at once is too much for window managers)
+        SetForegroundWindow(first.hwnd);
+        SetFocus(first.hwnd);
+        pump_ms(500);
+        g_got_focus = 0;
+        first.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        pump_ms(1 + i);
+        SetForegroundWindow(second.hwnd);
+        second.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        pump_ms(1000);
+        most = (std::max)(most, g_got_focus);
+        if (IsChild(second.hwnd, GetFocus()) && exec(second, L"document.hasFocus()") == L"true") continue;
+        wrong++;
+        wprintf(L"  round %d: focus %ls, in front %ls\n", i, IsChild(first.hwnd, GetFocus()) ? L"first" : L"elsewhere",
+                GetForegroundWindow() == first.hwnd ? L"first" : GetForegroundWindow() == second.hwnd ? L"second" : L"other");
+    }
+    check(most <= 4, L"two windows: the focus does not go back and forth", std::to_wstring(most) + L" times");
+    check(!wrong, L"two windows: the second keeps it", std::to_wstring(wrong) + L" of 10 wrong");
+    g_got_focus = 0;
+    close_view(other);
+}
+
 static void test_user_settings(View& v)
 {
     wprintf(L"== what the user can do, and the settings for it ==\n");
@@ -4340,6 +4484,8 @@ int wmain(int argc, wchar_t** argv)
         {L"navigation_handler_pumps", test_navigation_handler_pumps},
         {L"settings_defaults", test_settings_defaults},
         {L"keyboard_focus", test_keyboard_focus},
+        {L"focus_two_windows", test_focus_two_windows},
+        {L"focus_stays", test_focus_stays},
         {L"user_settings", test_user_settings},
         {L"cross_site_frames", test_cross_site_frames},
         {L"close_while_waited_on", test_close_while_waited_on},

@@ -60,8 +60,11 @@ documentation. Fixes are welcome; each item says what an application would notic
 - `MoveFocusRequested` has no default action, and `MoveFocus` ignores the reason.
 - A control of the application that gets the focus while the mouse pointer is over a page in the
   same window does not get the keys: X gives them to the window under the pointer.
-- `MoveFocus`, or `SetFocus` on the WebView's window, gives the page the keyboard also when the
-  user is typing in another application.
+- A new WebView takes the keyboard for a tenth of a second or longer. If its window is not the active
+  one, that can activate it.
+- Without XInput 2 and XDamage in the X server, a page takes the focus when it loads.
+- When the window manager does not let an application come to the front, a WebView that the
+  application gives the focus then can still take the keyboard from another application.
 - HTTP 4xx and 5xx responses are reported as successful navigations, and some network
   errors map to other `WebErrorStatus` values.
 - `HistoryChanged` is raised only when `CanGoBack` or `CanGoForward` change, and late.

@@ -51,6 +51,8 @@ struct controller
     DWORD keyboard_time;    /* when and how often the page was given the keyboard back */
     UINT keyboard_count;
     UINT focus_checks;      /* how often to look yet, in quick succession, whether the page has the keyboard */
+    BOOL focus_pending;     /* the page has not been given the focus yet */
+    BOOL leave_pending;     /* LEAVE_TIMER runs */
     BOOL has_focus;         /* the host window has the Win32 focus */
     BOOL focus_reported;    /* GotFocus raised last, rather than LostFocus */
     BOOL is_composition;
@@ -109,32 +111,54 @@ static void send_simple( struct controller *controller, UINT type )
 }
 
 #define FOCUS_TIMER 1
+#define LEAVE_TIMER 2
 
-/* While the WebView has the focus, the page is to have the X keyboard focus, not the application's
- * window it is in */
-static void controller_take_keyboard( struct controller *controller )
+static BOOL in_menu(void)
 {
     GUITHREADINFO info = { sizeof(info) };
+    return GetGUIThreadInfo( 0, &info ) &&
+           (info.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE | GUI_INMOVESIZE));
+}
+
+/* Whether the window the WebView is in is the active one: for Windows that is the first that is not
+ * a child, also when it has a parent */
+static BOOL in_foreground( struct controller *controller )
+{
+    HWND active = GetForegroundWindow(), hwnd = controller->window;
+
+    while (hwnd && (GetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD)) hwnd = GetAncestor( hwnd, GA_PARENT );
+    return active && (active == hwnd || active == GetAncestor( controller->window, GA_ROOT ));
+}
+
+/* While the WebView has the focus, the page is to have the X keyboard focus, not the application's
+ * window it is in. Only while that is the active one: the window manager would activate it, although
+ * the user, or the application itself, has gone on to another. */
+static void controller_take_keyboard( struct controller *controller )
+{
     struct msg_writer w;
 
     if (controller->closed || !controller->window || GetFocus() != controller->window ||
-        GetForegroundWindow() != GetAncestor( controller->window, GA_ROOT )) return;
+        !in_foreground( controller )) return;
+    if (controller->focus_pending)
+    {
+        controller->focus_pending = FALSE;
+        send_simple( controller, WV2_FOCUS );
+    }
     /* a menu gets its keys through the application's window */
-    if (GetGUIThreadInfo( 0, &info ) &&
-        (info.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE | GUI_INMOVESIZE))) return;
+    if (in_menu()) return;
     msg_start( &w, WV2_FOCUS, controller->view, 0 );
     msg_add_int( &w, 1 );
     host_send( controller->host, &w );
 }
 
-/* and when another control of that window gets the focus, the window */
+/* and when something else has the focus, its window */
 static void controller_leave_keyboard( struct controller *controller, HWND focus )
 {
-    HWND root = GetAncestor( controller->window, GA_ROOT );
+    HWND root = GetAncestor( focus, GA_ROOT );
     struct msg_writer w;
     char xid[32];
 
-    if (controller->closed || !focus || GetAncestor( focus, GA_ROOT ) != root) return;
+    if (controller->closed) return;
     sprintf( xid, "%lu", (unsigned long)(UINT_PTR)GetPropW( root, L"__wine_x11_whole_window" ) );
     msg_start( &w, WV2_UNFOCUS, controller->view, 0 );
     msg_add_str( &w, xid );
@@ -152,7 +176,7 @@ static LRESULT host_window_message( struct controller *controller, HWND hwnd, UI
      * from inside the call that moved the focus, MoveFocus or SetFocus */
     case WM_SETFOCUS:
         if (!controller) break;
-        send_simple( controller, WV2_FOCUS );
+        controller->focus_pending = TRUE;   /* when it is clear that the focus stays */
         controller->has_focus = TRUE;
         /* the X keyboard focus moves later: Wine may still give it to the application's window, or that
          * is not on the screen yet, for however long */
@@ -161,6 +185,13 @@ static LRESULT host_window_message( struct controller *controller, HWND hwnd, UI
         PostMessageW( hwnd, WM_WV2_FOCUS_CHANGED, 0, 0 );
         return 0;
     case WM_TIMER:
+        if (controller && wparam == LEAVE_TIMER)
+        {
+            KillTimer( hwnd, LEAVE_TIMER );
+            controller->leave_pending = FALSE;
+            if (GetFocus() != hwnd) controller_leave_keyboard( controller, GetFocus() );
+            return 0;
+        }
         if (!controller || wparam != FOCUS_TIMER) break;
         if (GetFocus() != hwnd) KillTimer( hwnd, FOCUS_TIMER );
         else if (controller->focus_checks && !--controller->focus_checks) SetTimer( hwnd, FOCUS_TIMER, 500, NULL );
@@ -168,21 +199,28 @@ static LRESULT host_window_message( struct controller *controller, HWND hwnd, UI
         return 0;
     case WM_KILLFOCUS:
         if (!controller) break;
-        controller->has_focus = FALSE;
+        controller->has_focus = controller->focus_pending = FALSE;
         KillTimer( hwnd, FOCUS_TIMER );
-        controller_leave_keyboard( controller, (HWND)wparam );
+        /* (when another window gets it, the window manager sees to that) */
+        if (wparam && GetAncestor( (HWND)wparam, GA_ROOT ) == GetAncestor( hwnd, GA_ROOT ))
+            controller_leave_keyboard( controller, (HWND)wparam );
         PostMessageW( hwnd, WM_WV2_FOCUS_CHANGED, 0, 0 );
         return 0;
     case WM_WV2_MOVE_FOCUS:
     {
         HWND focus = GetFocus();
         if (!controller || controller->closed) return 0;
-        if (focus == hwnd) send_simple( controller, WV2_FOCUS );
+        if (focus == hwnd)
+        {
+            controller->focus_pending = TRUE;
+            controller_take_keyboard( controller );
+        }
         /* unless the focus went somewhere else in the meantime */
         else if (focus == (HWND)lparam || focus == GetParent( hwnd )) SetFocus( hwnd );
         return 0;
     }
     case WM_WV2_FOCUS_CHANGED:
+        if (controller && controller->focus_pending) controller_take_keyboard( controller );
         if (!controller || controller->closed || controller->has_focus == controller->focus_reported) return 0;
         controller->focus_reported = controller->has_focus;
         event_invoke( controller->has_focus ? &controller->got_focus : &controller->lost_focus,
@@ -268,6 +306,7 @@ void controller_got_focus( struct controller *controller )
 {
     /* the user clicked in the browser: the focus is in our window as far as Win32 knows */
     if (GetFocus() != controller->window) SetFocus( controller->window );
+    else controller_take_keyboard( controller );
 }
 
 /* The X window of the application took the keyboard from the page, as it does when the window manager
@@ -397,7 +436,14 @@ static void controller_message_dispatch( struct controller *controller, struct m
         }
         break;
     case WV2_GOT_FOCUS:
-        controller_got_focus( controller );
+        if (!msg_int( msg, 0 )) controller_got_focus( controller );
+        /* Nobody asked for that, or something else got the focus meanwhile: the page is not to keep
+         * the keyboard, unless a click comes that is still on its way */
+        else if (controller->window && GetFocus() != controller->window)
+        {
+            if (!controller->leave_pending) SetTimer( controller->window, LEAVE_TIMER, 100, NULL );
+            controller->leave_pending = TRUE;
+        }
         return;
     case WV2_KEYBOARD_GONE:
         controller_keyboard_gone( controller );
