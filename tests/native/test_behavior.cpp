@@ -4642,6 +4642,20 @@ static void test_download_paths(View& v)
         profile->put_DefaultDownloadFolderPath(folder.c_str());
     }
 
+    // one that takes a while: the browser writes it under another name first
+    navigate_to_string(v, L"<p>large");
+    if (op) { op->Release(); op = nullptr; }
+    exec(v, L"a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([new Uint8Array(6e7)])); a.download = 'large.bin';"
+            L"document.body.append(a); a.click()");
+    COREWEBVIEW2_DOWNLOAD_STATE large = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+    wait_until([&] { if (op) op->get_State(&large); return large != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS; }, 20000);
+    pump_ms(500);
+    std::wstring parts;
+    for (const std::wstring& name : files_in(folder)) if (name.rfind(L"large", 0) == 0) parts += name + L" ";
+    check(large == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED && parts == L"large.bin " && file_size(folder + L"\\large.bin") == 60000000,
+          L"downloads: a large one ends as one file of its name", std::to_wstring(large) + L" " + parts);
+    DeleteFileW((folder + L"\\large.bin").c_str());
+
     // cancelled while it is written
     navigate_to_string(v, L"<p>cancelled");
     if (op) { op->Release(); op = nullptr; }
