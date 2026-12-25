@@ -62,6 +62,8 @@ documentation. Fixes are welcome; each item says what an application would notic
   same window does not get the keys: X gives them to the window under the pointer.
 - A new WebView takes the keyboard for a tenth of a second or longer. If its window is not the active
   one, that can activate it.
+- Downloads in windows a page opens by itself go to the Linux user's Downloads folder, not to
+  `DefaultDownloadFolderPath`. An InPrivate WebView has a download folder of its own.
 - Without XInput 2 and XDamage in the X server, a page takes the focus when it loads.
 - A touch gives a page the focus only where scripts run: not with `IsScriptEnabled` off, not in a
   sandboxed iframe without scripts, and not in a page that has replaced itself with `document.open`.

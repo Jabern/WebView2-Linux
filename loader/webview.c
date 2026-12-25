@@ -21,6 +21,7 @@
 #include "private.h"
 #include <shellapi.h>
 #include <shlwapi.h>
+#include "shlobj.h"
 #include "args.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(webview2);
@@ -119,6 +120,7 @@ struct webview
     struct list script_requests;
     struct list frames;
     struct list downloads;
+    struct list downloads_reserved;
     struct list cdp_requests;
     struct list capture_requests;
     struct list content_requests;
@@ -384,6 +386,15 @@ struct pending_reply
 {
     struct webview *webview;
     UINT view, req;
+};
+
+struct pending_download
+{
+    struct pending_reply reply;
+    INT64 id;
+    BOOL dialog;             /* the user is asked for the file */
+    WCHAR *suggested;
+    WCHAR *default_path;     /* what the application was told; NULL: there is none */
 };
 
 static void new_window_done( void *context, BOOL handled )
@@ -1028,26 +1039,167 @@ static void download_starting_reply_done( void *context, BOOL cancel, BOOL handl
     download_reply( pending, cancel, handled, result_path );
 }
 
+/* The file for the browser, whose folder is made. NULL: there can be none */
+static char *download_unix_path( const WCHAR *path )
+{
+    WCHAR *full, *name = NULL;
+    char *unix_path = NULL;
+    DWORD len;
+
+    if (!path || !*path || !(len = GetFullPathNameW( path, 0, NULL, NULL ))) return NULL;
+    if (!(full = malloc( len * sizeof(WCHAR) ))) return NULL;
+    if (GetFullPathNameW( path, len, full, &name ) < len && name && *name)
+    {
+        WCHAR first = *name;
+        *name = 0;
+        SHCreateDirectoryExW( NULL, full, NULL );
+        *name = first;
+        unix_path = wine_get_unix_file_name( full );
+    }
+    free( full );
+    return unix_path;
+}
+
+/* Where the suggested name's number goes: before ".txt", and before all of ".tar.gz" */
+static const WCHAR *download_name_extension( const WCHAR *name )
+{
+    const WCHAR *ext = wcsrchr( name, '.' );
+    if (!ext || ext == name) return name + wcslen( name );
+    if (ext - name > 4 && !wcsnicmp( ext - 4, L".tar", 4 )) ext -= 4;
+    return ext;
+}
+
+/* A file in the folder that is not there yet. With reserve it is made, empty: no other download, of
+ * this or another application, gets the name. */
+static WCHAR *download_free_path( struct webview *webview, const WCHAR *folder, const WCHAR *suggested, BOOL reserve )
+{
+    WCHAR *name = wcsdup( suggested && *suggested ? suggested : L"download" ), *path, *p;
+    const WCHAR *ext, *sep;
+    size_t len = wcslen( folder ), size;
+    UINT i;
+
+    if (!name) return NULL;
+    for (p = name; *p; p++) if (*p < 32 || wcschr( L"\\/:*?\"<>|", *p )) *p = '_';
+    while (p > name && (p[-1] == ' ' || p[-1] == '.')) *--p = 0;
+    if (!*name) wcscpy( name, L"_" );   /* it was not empty */
+    ext = download_name_extension( name );
+    size = len + wcslen( name ) + 16;
+    if (!(path = malloc( size * sizeof(WCHAR) )))
+    {
+        free( name );
+        return NULL;
+    }
+    sep = len && (folder[len - 1] == '\\' || folder[len - 1] == '/') ? L"" : L"\\";
+    if (reserve) SHCreateDirectoryExW( NULL, folder, NULL );
+    for (i = 0; i < 10000; i++)
+    {
+        if (!i) swprintf( path, size, L"%ls%ls%ls", folder, sep, name );
+        else swprintf( path, size, L"%ls%ls%.*ls (%u)%ls", folder, sep, (int)(ext - name), name, i, ext );
+        if (reserve)
+        {
+            HANDLE file = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       NULL, CREATE_NEW, 0, NULL );
+            if (file != INVALID_HANDLE_VALUE)
+            {
+                CloseHandle( file );
+                break;
+            }
+            if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) i = 10000;   /* there can be none */
+        }
+        else if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES &&
+                 !download_path_taken( &webview->downloads, path )) break;
+    }
+    free( name );
+    if (i < 10000) return path;
+    free( path );
+    return NULL;
+}
+
+/* Where a download goes unless the application says otherwise: the profile's folder */
+static WCHAR *download_default_path( struct webview *webview, const WCHAR *suggested, BOOL reserve )
+{
+    ICoreWebView2Profile *profile = NULL;
+    WCHAR *folder = NULL, *path = NULL;
+
+    if (SUCCEEDED(ICoreWebView2_29_get_Profile( &webview->ICoreWebView2_19_iface, &profile )) && profile)
+    {
+        ICoreWebView2Profile_get_DefaultDownloadFolderPath( profile, &folder );
+        ICoreWebView2Profile_Release( profile );
+    }
+    if (folder) path = download_free_path( webview, folder, suggested, reserve );
+    CoTaskMemFree( folder );
+    if (path) return path;
+    /* that folder cannot be written to, or is on a drive that is gone */
+    folder = NULL;
+    if (SUCCEEDED(SHGetKnownFolderPath( &FOLDERID_Downloads, KF_FLAG_CREATE, NULL, &folder )) && folder)
+        path = download_free_path( webview, folder, suggested, reserve );
+    CoTaskMemFree( folder );
+    return path;
+}
+
+/* The empty files made for downloads that have not ended */
+struct download_reserved
+{
+    struct list entry;
+    INT64 id;
+    WCHAR path[1];
+};
+
+static void download_reserved_end( struct download_reserved *reserved, BOOL unused )
+{
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (unused && GetFileAttributesExW( reserved->path, GetFileExInfoStandard, &info ) &&
+        !info.nFileSizeLow && !info.nFileSizeHigh) DeleteFileW( reserved->path );
+    list_remove( &reserved->entry );
+    free( reserved );
+}
+
+static void download_reserve( struct webview *webview, INT64 id, const WCHAR *path )
+{
+    struct download_reserved *reserved = malloc( sizeof(*reserved) + wcslen( path ) * sizeof(WCHAR) );
+    if (!reserved) return;
+    reserved->id = id;
+    wcscpy( reserved->path, path );
+    list_add_tail( &webview->downloads_reserved, &reserved->entry );
+}
+
+static void download_ended( struct webview *webview, INT64 id, BOOL complete )
+{
+    struct download_reserved *reserved, *next;
+    LIST_FOR_EACH_ENTRY_SAFE( reserved, next, &webview->downloads_reserved, struct download_reserved, entry )
+        if (reserved->id == id) download_reserved_end( reserved, !complete );
+}
+
 static void download_reply( struct pending_reply *pending, BOOL cancel, BOOL handled, const WCHAR *result_path )
 {
     struct msg_writer w;
-    msg_start( &w, WV2_REPLY, pending->view, pending->req );
-    msg_add_int( &w, cancel );
-    msg_add_int( &w, handled );
-    if (result_path && *result_path)
+    struct pending_download *download = CONTAINING_RECORD( pending, struct pending_download, reply );
+    char *unix_path = NULL;
+
+    if (!cancel && result_path && download->default_path && !wcscmp( result_path, download->default_path ) &&
+        !download->dialog)
     {
-        char *unix_path = wine_get_unix_file_name( result_path );
-        if (unix_path)
-        {
-            msg_add_str( &w, unix_path );
-            HeapFree( GetProcessHeap(), 0, unix_path );
-        }
-        else msg_add_wstr( &w, result_path );
+        WCHAR *path = download_default_path( pending->webview, download->suggested, TRUE );
+        if (path && (unix_path = download_unix_path( path ))) download_reserve( pending->webview, download->id, path );
+        else if (path) DeleteFileW( path );
+        free( path );
     }
-    else msg_add_str( &w, "" );
+    /* without a folder there is only the page's name: not into the current directory */
+    else if (!cancel && (download->default_path || (result_path && wcspbrk( result_path, L"\\/" ))))
+        unix_path = download_unix_path( result_path );
+
+    if (!cancel && !unix_path) ERR( "no file for a download at %s\n", debugstr_w( result_path ) );
+    msg_start( &w, WV2_REPLY, pending->view, pending->req );
+    msg_add_int( &w, cancel || !unix_path );
+    msg_add_int( &w, handled );
+    msg_add_str( &w, unix_path ? unix_path : "" );
+    msg_add_int( &w, download->dialog );
+    HeapFree( GetProcessHeap(), 0, unix_path );
     host_send( pending->webview->host, &w );
     ICoreWebView2_29_Release( &pending->webview->ICoreWebView2_19_iface );
-    free( pending );
+    free( download->suggested );
+    free( download->default_path );
+    free( download );
 }
 
 static WCHAR *host_unix_path_to_dos( const WCHAR *path )
@@ -1069,36 +1221,41 @@ static void download_starting_requested( struct webview *webview, const struct m
     INT64 id = msg_int( msg, 0 );
     WCHAR *uri = msg_wstr( msg, 1 ), *suggested = msg_wstr( msg, 2 ), *full_path = msg_wstr( msg, 3 );
     INT64 total = msg_int( msg, 4 );
-    WCHAR *mime = msg_wstr( msg, 5 ), *disposition = msg_wstr( msg, 6 );
-    struct pending_reply *pending = NULL;
-    WCHAR *dos_path = host_unix_path_to_dos( full_path );
+    WCHAR *mime = msg_wstr( msg, 5 ), *disposition = msg_wstr( msg, 6 ), *path;
+    struct pending_download *pending;
+    BOOL handlers = event_has_handlers( &webview->download_starting );
     ICoreWebView2DownloadStartingEventArgs *args = NULL;
 
-    if (dos_path) { free( full_path ); full_path = dos_path; }
+    /* the browser's is a Unix path, or only a name */
+    free( full_path );
+    path = full_path = download_default_path( webview, suggested, FALSE );
 
-    if (event_has_handlers( &webview->download_starting ) && (pending = malloc( sizeof(*pending) )))
+    if ((pending = calloc( 1, sizeof(*pending) )))
     {
-        pending->webview = webview;
-        pending->view = msg->view;
-        pending->req = msg->req;
+        pending->reply.webview = webview;
+        pending->reply.view = msg->view;
+        pending->reply.req = msg->req;
+        pending->id = id;
+        pending->dialog = !handlers && msg_int( msg, 7 );
+        pending->suggested = suggested;
+        pending->default_path = path;
+        suggested = full_path = NULL;
         ICoreWebView2_29_AddRef( &webview->ICoreWebView2_19_iface );
-        if (SUCCEEDED(download_starting_args_create( webview->host, webview->view, &webview->downloads, id,
-                uri, suggested, full_path, total, mime, disposition, download_starting_reply_done, pending, &args )))
+        if (handlers && SUCCEEDED(download_starting_args_create( webview->host, webview->view, &webview->downloads, id,
+                uri, pending->suggested, path, total, mime, disposition, download_starting_reply_done, &pending->reply, &args )))
         {
             event_invoke( &webview->download_starting, webview_sender( webview ), (IUnknown *)args );
             download_starting_args_complete( args );
             ICoreWebView2DownloadStartingEventArgs_Release( args );
             goto done;
         }
-        download_starting_reply_done( pending, FALSE, FALSE, full_path );
+        download_starting_reply_done( &pending->reply, FALSE, FALSE, path );
     }
     else
     {
         struct msg_writer w;
         msg_start( &w, WV2_REPLY, msg->view, msg->req );
-        msg_add_int( &w, 0 );
-        msg_add_int( &w, 0 );
-        msg_add_wstr( &w, full_path ? full_path : L"" );
+        msg_add_int( &w, 1 );
         host_send( webview->host, &w );
     }
 done:
@@ -1777,6 +1934,7 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
                 (COREWEBVIEW2_DOWNLOAD_STATE)msg_int( msg, 1 ), msg_int( msg, 2 ), msg_int( msg, 3 ),
                 (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON)msg_int( msg, 4 ), path, !!msg_int( msg, 6 ) );
         free( path );
+        if (msg_int( msg, 1 )) download_ended( webview, msg_int( msg, 0 ), msg_int( msg, 1 ) == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED );
         break;
     }
     case WV2_NEW_WINDOW:
@@ -2052,6 +2210,8 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     frames_clear( &webview->frames );
     webview_clear_menu_items( webview );
     download_operations_clear( &webview->downloads );
+    while (!list_empty( &webview->downloads_reserved ))
+        download_reserved_end( LIST_ENTRY( list_head( &webview->downloads_reserved ), struct download_reserved, entry ), TRUE );
     LIST_FOR_EACH_ENTRY_SAFE( cdp, next_cdp, &webview->cdp_requests, struct cdp_request, entry )
     {
         if (cdp->handler) IUnknown_Release( cdp->handler );
@@ -3356,6 +3516,7 @@ struct webview *webview_create( struct controller *controller, ICoreWebView2Envi
     list_init( &webview->script_requests );
     list_init( &webview->frames );
     list_init( &webview->downloads );
+    list_init( &webview->downloads_reserved );
     list_init( &webview->cdp_requests );
     list_init( &webview->capture_requests );
     list_init( &webview->content_requests );

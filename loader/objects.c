@@ -696,6 +696,16 @@ static void download_starting_completion_done( struct completion *completion )
     ICoreWebView2DownloadStartingEventArgs_Release( &args->iface );
 }
 
+/* Whether a download that goes on writes to the file, which may not be there yet */
+BOOL download_path_taken( struct list *downloads, const WCHAR *path )
+{
+    struct download_operation *op;
+    LIST_FOR_EACH_ENTRY( op, downloads, struct download_operation, entry )
+        if (op->state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS && op->result_path && !wcsicmp( op->result_path, path ))
+            return TRUE;
+    return FALSE;
+}
+
 HRESULT download_starting_args_create( struct host *host, UINT view, struct list *downloads, INT64 id,
         const WCHAR *uri, const WCHAR *suggested_name, const WCHAR *full_path, INT64 total_bytes,
         const WCHAR *mime_type, const WCHAR *content_disposition,

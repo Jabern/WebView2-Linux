@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- `ResultFilePath` of a download is a whole path: in the profile's `DefaultDownloadFolderPath`, at first
+  Windows' Downloads folder. It was only a file name, and the file went to the application's current
+  directory. A file of that name that is there already is kept; the new one is called `name (1)`.
+- `DefaultDownloadFolderPath` is used, is kept with the profile, and refuses what is no whole path.
+- Downloads of an application without a `DownloadStarting` handler go to that folder too, no longer to
+  the Linux user's.
+- A download to a folder that is not there makes the folder. It was reported as completed, but the file
+  was not there.
+- "Save image as", "Save link as" and the like in the page's context menu save, and ask where to. They did
+  nothing. With a `DownloadStarting` handler the application decides, without a dialog.
+- The loader and `wv2host` of this version belong together: one of another version is refused.
+
 ## v0.2.1
 
 - Two WebViews in windows of their own that are given the focus one right after the other no longer

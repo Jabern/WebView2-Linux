@@ -746,6 +746,7 @@ struct View {
   // what the user chooses instead lasts until the next page. Levels are powers of 1.2.
   double zoom_level = 0, zoom_reported = 0;
   int menu_x = 0, menu_y = 0;     // where the context menu was opened, for Inspect
+  std::string menu_link_url, menu_source_url;   // and on what, for "Save link as" and "Save image as"
   // IsScriptEnabled (applied from the next navigation on), IsWebMessageEnabled (new documents),
   // AreHostObjectsAllowed
   std::vector<std::function<void()>> script_waiting;  // navigations, until the page's process has it
@@ -776,6 +777,7 @@ struct View {
   std::vector<std::string> crashed_frames;             // name, url...: reported together
   int crashed_reason = 0, crashed_code = 0;
   std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> download_callbacks;
+  std::string save_as_url;          // what the user chose "Save as" for in the context menu
   std::map<std::string, uint32_t> frame_ids;       // CefFrame identifier -> our id
   std::map<uint32_t, std::string> frame_names;
   std::map<uint32_t, CefRefPtr<CefFrame>> frame_refs;
@@ -4387,6 +4389,12 @@ static void execute_context_menu_command(uint32_t view_id, int command_id) {
   View* v = it->second;
   if (extension_dispatch_menu_command(v, command_id)) return;
   CefRefPtr<CefBrowserHost> host = v->browser->GetHost();
+  if (command_id == IDC_CONTENT_CONTEXT_SAVELINKAS || command_id == IDC_CONTENT_CONTEXT_SAVEIMAGEAS ||
+      command_id == IDC_CONTENT_CONTEXT_SAVEAVAS) {
+    v->save_as_url = command_id == IDC_CONTENT_CONTEXT_SAVELINKAS ? v->menu_link_url : v->menu_source_url;
+    if (!v->save_as_url.empty()) host->StartDownload(v->save_as_url);
+    return;
+  }
   std::string native_action;
   auto nait = v->context_menu_actions.find(command_id);
   if (nait != v->context_menu_actions.end()) native_action = nait->second;
@@ -13674,17 +13682,27 @@ class Client : public CefClient,
                         const CefString& suggested_name,
                         CefRefPtr<CefBeforeDownloadCallback> callback) override {
     View* v = view();
-    if (!v || !(v->event_flags & 4)) return false;
+    if (!v || v->hidden_extension_tab) return false;
+    bool save_as = !v->save_as_url.empty() && (item->GetOriginalUrl() == v->save_as_url || item->GetURL() == v->save_as_url);
+    if (save_as) v->save_as_url.clear();
+    // always asked: the loader knows the profile's folder, and Windows' names for it
     std::string full_path = item->GetFullPath().ToString();
     if (full_path.empty()) full_path = suggested_name.ToString();
     request_async_ui(make_msg(WV2_DOWNLOAD_STARTING, view_, 0,
                               {std::to_string(item->GetId()), item->GetURL().ToString(), suggested_name.ToString(),
                                full_path, std::to_string((long long)item->GetTotalBytes()),
-                               item->GetMimeType().ToString(), item->GetContentDisposition().ToString()}),
-                     [callback](const Msg& reply) {
+                               item->GetMimeType().ToString(), item->GetContentDisposition().ToString(),
+                               save_as ? "1" : "0"}),
+                     [callback, id = item->GetId()](const Msg& reply) {
+                       hlog("download_answer id=%u cancel=%d dialog=%d path=%s", id, (int)reply.num(0), (int)reply.num(3),
+                            reply.str(2).c_str());
                        if (reply.num(0) != 0) return;  // cancel: the callback is dropped without Continue
                        std::string path = reply.str(2);
-                       callback->Continue(path.empty() ? CefString() : CefString(path.c_str()), false);
+                       if (path.empty() || path[0] != '/') {   // Chromium would write to a folder of its own
+                         hlog("download_path_unusable %s", path.c_str());
+                         return;
+                       }
+                       callback->Continue(CefString(path.c_str()), reply.num(3) != 0);
                      });
     return true;
   }
@@ -13699,6 +13717,8 @@ class Client : public CefClient,
     if (item->IsCanceled()) interrupt = 26;
     else if (item->IsInterrupted()) interrupt = 12;
     bool can_resume = !(item->IsComplete() || item->IsCanceled());
+    if (state) hlog("download_end view=%u id=%u state=%d reason=%d bytes=%lld path=%s", view_, item->GetId(), state,
+                    (int)item->GetInterruptReason(), (long long)item->GetReceivedBytes(), item->GetFullPath().ToString().c_str());
     send_msg(make_msg(WV2_DOWNLOAD_UPDATED, view_, 0,
         {std::to_string(item->GetId()), std::to_string(state),
          std::to_string((long long)item->GetReceivedBytes()),
@@ -14409,6 +14429,8 @@ class Client : public CefClient,
     if (!v) return;
     v->menu_x = params->GetXCoord();
     v->menu_y = params->GetYCoord();
+    v->menu_link_url = params->GetUnfilteredLinkUrl().ToString();
+    v->menu_source_url = params->GetSourceUrl().ToString();
     if (!v->devtools_enabled) {
       static const int inspect = cef_id_for_command_id_name("IDC_CONTENT_CONTEXT_INSPECTELEMENT");
       model->Remove(inspect);
@@ -14473,8 +14495,11 @@ class Client : public CefClient,
   }
 
   bool OnContextMenuCommand(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
-                            CefRefPtr<CefContextMenuParams>, int command_id, EventFlags) override {
+                            CefRefPtr<CefContextMenuParams> params, int command_id, EventFlags) override {
     View* v = view();
+    if (v && params && command_id == IDC_CONTENT_CONTEXT_SAVELINKAS) v->save_as_url = v->menu_link_url;
+    if (v && params && (command_id == IDC_CONTENT_CONTEXT_SAVEIMAGEAS || command_id == IDC_CONTENT_CONTEXT_SAVEAVAS))
+      v->save_as_url = v->menu_source_url;
     if (v && extension_dispatch_menu_command(v, command_id)) return true;
     if (command_id >= 26500) {
       send_msg(make_msg(WV2_CONTEXT_MENU_COMMAND, view_, 0, {std::to_string(command_id)}));

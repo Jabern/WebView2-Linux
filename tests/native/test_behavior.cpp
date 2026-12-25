@@ -6,6 +6,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <objbase.h>
+#include <shlobj.h>
 #include <stdio.h>
 #include <wchar.h>
 #include <set>
@@ -4513,6 +4514,180 @@ static void test_web_bodies(View& v)
     wv2->Release();
 }
 
+// Where downloads go. Nothing is written to the user's own Downloads folder: a download there
+// is cancelled
+static DWORD file_size(const std::wstring& path)   // 0: not there
+{
+    WIN32_FILE_ATTRIBUTE_DATA info = {};
+    return GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) ? info.nFileSizeLow : 0;
+}
+
+static std::vector<std::wstring> files_in(const std::wstring& folder)
+{
+    std::vector<std::wstring> names;
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW((folder + L"\\*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return names;
+    do {
+        // where a file came from is a file of its own on Wine: "a.txt:Zone.Identifier"
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !wcschr(data.cFileName, L':')) names.push_back(data.cFileName);
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    return names;
+}
+
+static void test_download_paths(View& v)
+{
+    wprintf(L"== where downloads go ==\n");
+    ICoreWebView2_4* wv4 = nullptr;
+    ICoreWebView2_13* wv13 = nullptr;
+    ICoreWebView2Profile* profile = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_4, (void**)&wv4);
+    v.webview->QueryInterface(IID_ICoreWebView2_13, (void**)&wv13);
+    if (wv13) wv13->get_Profile(&profile);
+    if (!wv4 || !profile) { check(false, L"downloads: interfaces"); return; }
+    LPWSTR known = nullptr;
+    SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &known);
+    const std::wstring downloads = take_str(known);
+    auto folder_of = [](ICoreWebView2Profile* p) {
+        LPWSTR text = nullptr;
+        p->get_DefaultDownloadFolderPath(&text);
+        return take_str(text);
+    };
+    std::wstring shown, put;
+    bool cancel = true;
+    ICoreWebView2DownloadOperation* op = nullptr;
+    EventRegistrationToken token = {};
+    auto listen = [&] {
+        wv4->add_DownloadStarting(Handler<ICoreWebView2DownloadStartingEventHandler>(
+            [&](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) {
+                LPWSTR text = nullptr;
+                args->get_ResultFilePath(&text);
+                shown = take_str(text);
+                args->get_DownloadOperation(&op);
+                if (!put.empty()) args->put_ResultFilePath(put.c_str());
+                if (cancel) args->put_Cancel(TRUE);
+                return S_OK;
+            }), &token);
+    };
+    // a new page each time: a page's second download without a click is held back.
+    // Gives the operation's state, -1 without one
+    auto download = [&](const wchar_t* name) {
+        if (op) { op->Release(); op = nullptr; }
+        shown.clear();
+        navigate_to_string(v, std::wstring(L"<p>") + name);
+        exec(v, std::wstring(L"a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['hello']));"
+                             L"a.download = '") + name + L"'; document.body.append(a); a.click()");
+        COREWEBVIEW2_DOWNLOAD_STATE state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+        wait_until([&] { if (op) op->get_State(&state); return state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS; }, 5000);
+        return op ? (int)state : -1;
+    };
+
+    listen();
+    check(!downloads.empty() && folder_of(profile) == downloads, L"downloads: the profile's folder is Downloads at first",
+          folder_of(profile));
+    int state = download(L"wv2 path test.txt");
+    check(shown.rfind(downloads + L"\\wv2 path test", 0) == 0, L"downloads: ResultFilePath is a whole path in Downloads", shown);
+    check(state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, L"downloads: a cancelled one is interrupted", std::to_wstring(state));
+
+    WCHAR temp[MAX_PATH] = L"";
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring root = std::wstring(temp) + L"wv2_behavior_test_downloads_" + std::to_wstring(GetTickCount64());
+    const std::wstring folder = root + L"\\own";   // not there yet
+    cancel = false;
+    check(profile->put_DefaultDownloadFolderPath(L"relative") == E_INVALIDARG &&
+          profile->put_DefaultDownloadFolderPath(L"") == E_INVALIDARG && folder_of(profile) == downloads,
+          L"downloads: a folder that is no whole path is refused", folder_of(profile));
+    check(profile->put_DefaultDownloadFolderPath(folder.c_str()) == S_OK && folder_of(profile) == folder,
+          L"downloads: the application's folder", folder_of(profile));
+    if (folder_of(profile) != folder) return;   // the rest is not for the user's folder
+    download(L"a.txt");
+    check(shown == folder + L"\\a.txt" && file_size(shown) == 5, L"downloads: into the application's folder", shown);
+    download(L"a.txt");
+    check(shown == folder + L"\\a (1).txt" && file_size(shown) == 5, L"downloads: a second one of the name has its own file", shown);
+
+    put = root + L"\\new\\deeper\\b.txt";
+    state = download(L"b.txt");
+    check(state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED && file_size(put) == 5,
+          L"downloads: a ResultFilePath whose folder is missing", std::to_wstring(state) + L" " + std::to_wstring(file_size(put)));
+    put = folder + L"\\a.txt";
+    HANDLE file = CreateFileW(put.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    CloseHandle(file);
+    state = download(L"c.txt");
+    check(state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED && file_size(put) == 5,
+          L"downloads: a ResultFilePath that exists is written over", std::to_wstring(file_size(put)));
+    put.clear();
+
+    View other;
+    if (create_view(other, L"downloads: another WebView")) {
+        ICoreWebView2_13* other13 = nullptr;
+        ICoreWebView2Profile* same = nullptr;
+        other.webview->QueryInterface(IID_ICoreWebView2_13, (void**)&other13);
+        if (other13) other13->get_Profile(&same);
+        check(same && folder_of(same) == folder, L"downloads: another WebView of the profile has the folder too",
+              same ? folder_of(same) : L"");
+        if (same) same->Release();
+        if (other13) other13->Release();
+
+        // both are asked about before either is saved
+        wv4->remove_DownloadStarting(token);
+        ICoreWebView2_4* views[2] = {wv4, nullptr};
+        other.webview->QueryInterface(IID_ICoreWebView2_4, (void**)&views[1]);
+        ICoreWebView2Deferral* held[2] = {};
+        EventRegistrationToken tokens[2] = {};
+        for (int i = 0; i < 2; i++)
+            views[i]->add_DownloadStarting(Handler<ICoreWebView2DownloadStartingEventHandler>(
+                [&, i](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) { return args->GetDeferral(&held[i]); }),
+                &tokens[i]);
+        View* both[2] = {&v, &other};
+        const wchar_t* text[2] = {L"first", L"second"};
+        for (int i = 0; i < 2; i++) {
+            navigate_to_string(*both[i], L"<p>twice");
+            exec(*both[i], std::wstring(L"a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['") + text[i] +
+                 L"'])); a.download = 'twice.txt'; document.body.append(a); a.click()");
+        }
+        check(wait_until([&] { return held[0] && held[1]; }, 8000), L"downloads: two of one name at the same time are asked about");
+        for (auto* deferral : held) if (deferral) { deferral->Complete(); deferral->Release(); }
+        // the second's number can be 2: the browser uses the next name for a moment itself
+        std::vector<DWORD> sizes;
+        wait_until([&] {
+            sizes.clear();
+            for (const std::wstring& name : files_in(folder))
+                if (name.rfind(L"twice", 0) == 0) sizes.push_back(file_size(folder + L"\\" + name));
+            std::sort(sizes.begin(), sizes.end());
+            return sizes == std::vector<DWORD>{5, 6};
+        }, 8000);
+        check(sizes == std::vector<DWORD>{5, 6}, L"downloads: two of one name at the same time have their own files",
+              std::to_wstring(sizes.size()));
+        for (int i = 0; i < 2; i++) views[i]->remove_DownloadStarting(tokens[i]);
+        views[1]->Release();
+    }
+    close_view(other);
+
+    navigate_to_string(v, L"<p>no handler");
+    exec(v, L"a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['hello'])); a.download = 'd.txt';"
+            L"document.body.append(a); a.click()");
+    wait_until([&] { return file_size(folder + L"\\d.txt") != 0; }, 8000);
+    check(file_size(folder + L"\\d.txt") == 5, L"downloads: into the folder without a handler too");
+
+    profile->put_DefaultDownloadFolderPath(downloads.c_str());
+    if (op) op->Release();
+    pump_ms(300);
+    std::wstring left;
+    int count = 0;
+    for (const std::wstring& name : files_in(folder)) {
+        left += name + L" ";
+        count++;
+        DeleteFileW((folder + L"\\" + name).c_str());
+    }
+    check(count == 5, L"downloads: no other files are left in the folder", left);
+    DeleteFileW((root + L"\\new\\deeper\\b.txt").c_str());
+    for (const wchar_t* name : {L"\\own", L"\\new\\deeper", L"\\new", L""}) RemoveDirectoryW((root + name).c_str());
+    profile->Release();
+    wv13->Release();
+    wv4->Release();
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -4565,6 +4740,7 @@ int wmain(int argc, wchar_t** argv)
         {L"keyboard_focus", test_keyboard_focus},
         {L"focus_two_windows", test_focus_two_windows},
         {L"focus_stays", test_focus_stays},
+        {L"download_paths", test_download_paths},
         {L"user_settings", test_user_settings},
         {L"cross_site_frames", test_cross_site_frames},
         {L"close_while_waited_on", test_close_while_waited_on},

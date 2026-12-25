@@ -1731,21 +1731,92 @@ static HRESULT STDMETHODCALLTYPE profile_get_ProfilePath( ICoreWebView2Profile9 
     return *value ? S_OK : E_OUTOFMEMORY;
 }
 
+/* The folder is kept in a file of the profile: other WebViews and later runs have it too */
+static WCHAR *profile_download_folder_file( struct profile *p )
+{
+    static const WCHAR name[] = L"\\DownloadFolder.txt";
+    WCHAR *file;
+    size_t len;
+    if (p->in_private || !p->path || !*p->path) return NULL;
+    len = wcslen( p->path ) + ARRAY_SIZE(name);
+    if ((file = malloc( len * sizeof(WCHAR) ))) swprintf( file, len, L"%ls%ls", p->path, name );
+    return file;
+}
+
+static WCHAR *profile_read_download_folder( struct profile *p )
+{
+    WCHAR *file = profile_download_folder_file( p ), *folder = NULL;
+    HANDLE handle;
+    DWORD size, got;
+
+    if (!file) return *p->download_folder ? wcsdup( p->download_folder ) : NULL;
+    handle = CreateFileW( file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                          OPEN_EXISTING, 0, NULL );
+    free( file );
+    if (handle == INVALID_HANDLE_VALUE) return NULL;
+    size = GetFileSize( handle, NULL );
+    if (size && size <= 65536 && !(size % sizeof(WCHAR)) && (folder = calloc( 1, size + sizeof(WCHAR) )) &&
+        (!ReadFile( handle, folder, size, &got, NULL ) || got != size))
+    {
+        free( folder );
+        folder = NULL;
+    }
+    CloseHandle( handle );
+    return folder;
+}
+
 static HRESULT STDMETHODCALLTYPE profile_get_DefaultDownloadFolderPath( ICoreWebView2Profile9 *iface, LPWSTR *value )
 {
+    WCHAR *own;
     if (!value) return E_POINTER;
-    *value = wcsdup_co( impl_from_ICoreWebView2Profile9( iface )->download_folder );
-    return *value ? S_OK : E_OUTOFMEMORY;
+    *value = NULL;
+    if ((own = profile_read_download_folder( impl_from_ICoreWebView2Profile9( iface ) )))
+    {
+        *value = wcsdup_co( own );
+        free( own );
+        return *value ? S_OK : E_OUTOFMEMORY;
+    }
+    return SHGetKnownFolderPath( &FOLDERID_Downloads, KF_FLAG_CREATE, NULL, value );
 }
 
 static HRESULT STDMETHODCALLTYPE profile_put_DefaultDownloadFolderPath( ICoreWebView2Profile9 *iface, LPCWSTR value )
 {
     struct profile *p = impl_from_ICoreWebView2Profile9( iface );
-    WCHAR *copy = wcsdup( value ? value : L"" );
-    if (!copy) return E_OUTOFMEMORY;
+    WCHAR *copy, *file;
+    HANDLE handle;
+    DWORD size, written;
+    HRESULT hr = S_OK;
+
+    if (!value || !((((value[0] | 32) >= 'a' && (value[0] | 32) <= 'z') && value[1] == ':' && (value[2] == '\\' || value[2] == '/')) ||
+                    (value[0] == '\\' && value[1] == '\\'))) return E_INVALIDARG;
+    if (!(copy = wcsdup( value ))) return E_OUTOFMEMORY;
+    if ((file = profile_download_folder_file( p )))
+    {
+        WCHAR temp[MAX_PATH];
+        SHCreateDirectoryExW( NULL, p->path, NULL );
+        size = wcslen( value ) * sizeof(WCHAR);
+        /* moved into place whole: another application may be reading it */
+        if (!GetTempFileNameW( p->path, L"dl", 0, temp )) *temp = 0;
+        handle = CreateFileW( temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+        if (handle == INVALID_HANDLE_VALUE) hr = HRESULT_FROM_WIN32( GetLastError() );
+        else
+        {
+            if (!WriteFile( handle, value, size, &written, NULL )) hr = HRESULT_FROM_WIN32( GetLastError() );
+            CloseHandle( handle );
+            if (SUCCEEDED(hr) && !MoveFileExW( temp, file, MOVEFILE_REPLACE_EXISTING ))
+                hr = HRESULT_FROM_WIN32( GetLastError() );
+            if (FAILED(hr)) DeleteFileW( temp );
+        }
+        free( file );
+    }
+    if (FAILED(hr))
+    {
+        free( copy );
+        return hr;
+    }
     free( p->download_folder );
     p->download_folder = copy;
-    return S_OK;
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE profile_get_PreferredColorScheme( ICoreWebView2Profile9 *iface,
