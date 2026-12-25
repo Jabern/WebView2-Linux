@@ -15514,12 +15514,27 @@ static void clicks_init() {
     fprintf(stderr, "wv2host: no XInput 2: pages can take the focus without a click\n");
 }
 
+// While the application's window around it has the keyboard, Chromium believes to have the focus as
+// soon as the mouse pointer is in its window. The X server takes that back when the window gets the
+// keyboard with a click: the page lost the focus for a moment, and a drop-down list that the click
+// opened was closed. So it is taken back at once.
+static void page_no_pointer_focus(::Window win) {
+  XEvent ev = {};
+  ev.xfocus.type = FocusOut;
+  ev.xfocus.window = win;
+  ev.xfocus.mode = NotifyNormal;
+  ev.xfocus.detail = NotifyPointer;
+  XSendEvent(watch_display, win, False, FocusChangeMask, &ev);
+  XFlush(watch_display);
+}
+
 static void page_window_watch(uint32_t view, ::Window win) {
   if (!watch_display || !damage_event || !win) return;
   std::lock_guard<std::mutex> lock(page_windows_lock);
   PageWindow& p = page_windows[win];
   p.view = view;
-  XSelectInput(watch_display, win, SubstructureNotifyMask | StructureNotifyMask | FocusChangeMask);
+  XSelectInput(watch_display, win, SubstructureNotifyMask | StructureNotifyMask | FocusChangeMask | EnterWindowMask);
+  page_no_pointer_focus(win);   // the pointer may be in it already
   if (xi_opcode) {
     unsigned char bits[XIMaskLen(XI_ButtonPress)] = {};
     XIEventMask mask = {XIAllMasterDevices, sizeof(bits), bits};
@@ -15558,6 +15573,18 @@ static bool page_clicked(XEvent& ev) {
 // TRUE when the event was about one of these windows only
 static bool page_window_event(const XEvent& ev) {
   std::unique_lock<std::mutex> lock(page_windows_lock);
+  if (ev.type == EnterNotify && page_windows.count(ev.xcrossing.window)) {
+    if (ev.xcrossing.focus && ev.xcrossing.detail != NotifyInferior) page_no_pointer_focus(ev.xcrossing.window);
+    return true;
+  }
+  if (ev.type == FocusIn && ev.xfocus.detail == NotifyPointer && page_windows.count(ev.xfocus.window)) {
+    page_no_pointer_focus(ev.xfocus.window);
+    return true;
+  }
+  // the keyboard went to a window around it: Chromium takes that for the pointer's focus by itself
+  if (ev.type == FocusOut && (ev.xfocus.detail == NotifyAncestor || ev.xfocus.detail == NotifyVirtual) &&
+      ev.xfocus.mode != NotifyGrab && ev.xfocus.mode != NotifyUngrab && page_windows.count(ev.xfocus.window))
+    page_no_pointer_focus(ev.xfocus.window);
   if (ev.type == FocusIn || ev.type == FocusOut) {
     // Wine gives the keyboard to the application's window when the window manager activates that,
     // also after a WebView in it had got it. The loader knows whether the WebView should have it.

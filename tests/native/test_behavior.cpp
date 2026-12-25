@@ -3715,6 +3715,34 @@ static void test_keyboard_focus(View& v)
     DestroyWindow(panel);
 }
 
+// The click that gives a page the focus opens a drop-down list, which stays: the page does not lose the
+// focus again, which closes it, like all that a page closes then
+static void test_click_opens_list(View& v)
+{
+    if (!_wgetenv(L"WV2_HEADLESS")) return;   // not on somebody's desktop
+    run_sh(L"xdotool mousemove 0 0");
+    navigate_to_string(v, L"<body style='margin:0'><select id=s style='position:absolute;left:20px;top:20px;width:100px;height:24px'>"
+        L"<option>a<option>b<option>c</select><script>window.log='';s.onfocus=()=>log+='focus ';s.onblur=()=>log+='blur '</script>");
+    pump_ms(2000);
+    POINT at = {50, 32};
+    ClientToScreen(v.hwnd, &at);
+    run_sh(L"xdotool mousemove " + std::to_wstring(at.x) + L" " + std::to_wstring(at.y));
+    pump_ms(300);
+    // The cause: with the pointer in it the page believed to have the focus, which the X server took
+    // back when the click gave it the keyboard
+    const std::wstring hover = exec(v, L"document.hasFocus()");
+    check(hover == L"false", L"first click: the pointer alone gives a page no focus", hover);
+    run_sh(L"xdotool click 1");
+    pump_ms(500);
+    const std::wstring log = exec(v, L"log");
+    // Edge 116 knows the selector, but not for a list
+    const std::wstring open = exec(v, L"+navigator.userAgent.match(/Chrome.(\\d+)/)[1] < 135 || s.matches(':open')");
+    check(log == L"\"focus \"" && open == L"true", L"first click: opens a list",
+          log + L" open " + open);
+    run_sh(L"xdotool key Escape");
+    run_sh(L"xdotool mousemove 0 0");
+}
+
 // Only the application and a click give a WebView the focus: a page that loads does not, nor a new
 // WebView, nor a mouse pointer that rests on a page
 static void test_focus_stays(View& v)
@@ -4792,6 +4820,7 @@ int wmain(int argc, wchar_t** argv)
         {L"navigation_handler_pumps", test_navigation_handler_pumps},
         {L"settings_defaults", test_settings_defaults},
         {L"keyboard_focus", test_keyboard_focus},
+        {L"click_opens_list", test_click_opens_list},
         {L"focus_two_windows", test_focus_two_windows},
         {L"focus_stays", test_focus_stays},
         {L"download_paths", test_download_paths},
