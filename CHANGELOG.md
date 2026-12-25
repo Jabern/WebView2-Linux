@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Items an application adds to the context menu can be chosen. They were always shown as disabled.
+- The labels in the context menu have no "&" before their access keys any more, and "…" and the letters
+  of all languages are drawn, as far as a font has them. That needs Pango (`libpangocairo-1.0.so.0`);
+  without it, one font has to have them.
+
 ## v0.2.3
 
 - The first click on a drop-down list in a page that does not have the keyboard opens the list, and it

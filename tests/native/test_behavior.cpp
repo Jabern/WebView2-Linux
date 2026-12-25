@@ -3715,6 +3715,101 @@ static void test_keyboard_focus(View& v)
     DestroyWindow(panel);
 }
 
+// The application's own items in the context menu, and the texts in it
+static void test_context_menu_items(View& v)
+{
+    const WCHAR* log_name = _wgetenv(L"WV2HOST_LOG");
+    if (!_wgetenv(L"WV2_HEADLESS") || !log_name) return;   // not on somebody's desktop
+    ICoreWebView2_11* v11 = nullptr;
+    ICoreWebView2_2* v2 = nullptr;
+    ICoreWebView2Environment* env = nullptr;
+    ICoreWebView2Environment9* env9 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_11, (void**)&v11);
+    v.webview->QueryInterface(IID_ICoreWebView2_2, (void**)&v2);
+    v2->get_Environment(&env);
+    env->QueryInterface(IID_ICoreWebView2Environment9, (void**)&env9);
+    std::wstring selected;
+    auto make = [&](const wchar_t* label, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND kind, const wchar_t* mark) {
+        ICoreWebView2ContextMenuItem* item = nullptr;
+        EventRegistrationToken token;
+        env9->CreateContextMenuItem(label, nullptr, kind, &item);
+        item->add_CustomItemSelected(Handler<ICoreWebView2CustomItemSelectedEventHandler>(
+            [&selected, mark](ICoreWebView2ContextMenuItem*, IUnknown*) { selected += mark; return S_OK; }), &token);
+        return item;
+    };
+    ICoreWebView2ContextMenuItem* items[] = {
+        make(L"&Gr\u00f6\u00dfe && Ma\u00df\u2026 \u65e5\u672c\u8a9e", COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, L"[own]"),
+        make(L"Disabled", COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, L"[disabled]"),
+        make(L"More", COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU, L"[submenu]"),
+    };
+    ICoreWebView2ContextMenuItem* inner = make(L"Inner", COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, L"[inner]");
+    items[1]->put_IsEnabled(FALSE);
+    ICoreWebView2ContextMenuItemCollection* children = nullptr;
+    items[2]->get_Children(&children);
+    children->InsertValueAtIndex(0, inner);
+    children->Release();
+    EventRegistrationToken token = {};
+    v11->add_ContextMenuRequested(Handler<ICoreWebView2ContextMenuRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ContextMenuRequestedEventArgs* args) {
+            ICoreWebView2ContextMenuItemCollection* list = nullptr;
+            args->get_MenuItems(&list);
+            for (int i = 0; i < 3; i++) list->InsertValueAtIndex(i, items[i]);
+            list->Release();
+            return S_OK;
+        }), &token);
+    // what the host logged since the last menu or submenu opened
+    auto logged = [&](const char* since) {
+        std::string log;
+        if (FILE* f = _wfopen((std::wstring(L"Z:") + log_name).c_str(), L"rb")) {
+            char buffer[4096];
+            while (size_t n = fread(buffer, 1, sizeof(buffer), f)) log.append(buffer, n);
+            fclose(f);
+        }
+        const size_t at = log.rfind(since);
+        return at == std::string::npos ? std::string() : log.substr(at);
+    };
+    auto click = [](int x, int y, int button) {
+        run_sh(L"xdotool mousemove " + std::to_wstring(x) + L" " + std::to_wstring(y));
+        run_sh(L"xdotool click " + std::to_wstring(button));
+    };
+    auto place = [](const std::string& line, int* x, int* y) {
+        const size_t at = line.find(" x=");
+        return at != std::string::npos && sscanf(line.c_str() + at, " x=%d y=%d", x, y) == 2;
+    };
+    navigate_to_string(v, L"<p>menu");
+    SetForegroundWindow(v.hwnd);
+    POINT at = {200, 100};
+    ClientToScreen(v.hwnd, &at);
+    int x = 0, y = 0;
+    click(at.x, at.y, 3);
+    std::string menu = logged("context_menu_overlay_open");
+    auto shown = [&](const char* text) { return menu.find(std::string(" text=") + text + "\n") != std::string::npos; };
+    check(shown("Gr\xc3\xb6\xc3\x9f" "e & Ma\xc3\x9f\xe2\x80\xa6 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"),
+          L"context menu: the text of the application's item, one & of two");
+    check(shown("Print\xe2\x80\xa6") && shown("Back"), L"context menu: no & in the browser's items");
+    if (place(menu, &x, &y)) {
+        click(x + 60, y + 40, 1);
+        check(selected.empty(), L"context menu: a disabled item of the application", selected);
+        click(x + 60, y + 16, 1);
+    }
+    check(selected == L"[own]", L"context menu: the application's item is selected", selected);
+    selected.clear();
+    click(at.x, at.y, 3);
+    if (place(logged("context_menu_overlay_open"), &x, &y)) {
+        click(x + 60, y + 64, 1);
+        if (place(logged("context_menu_overlay_submenu_open"), &x, &y)) click(x + 60, y + 16, 1);
+    }
+    check(selected == L"[inner]", L"context menu: an item in the application's submenu is selected", selected);
+    run_sh(L"xdotool mousemove 0 0");
+    v11->remove_ContextMenuRequested(token);
+    for (auto item : items) item->Release();
+    inner->Release();
+    env9->Release();
+    env->Release();
+    v2->Release();
+    v11->Release();
+}
+
 // The click that gives a page the focus opens a drop-down list, which stays: the page does not lose the
 // focus again, which closes it, like all that a page closes then
 static void test_click_opens_list(View& v)
@@ -5035,6 +5130,7 @@ int wmain(int argc, wchar_t** argv)
         {L"settings_defaults", test_settings_defaults},
         {L"keyboard_focus", test_keyboard_focus},
         {L"click_opens_list", test_click_opens_list},
+        {L"context_menu_items", test_context_menu_items},
         {L"focus_two_windows", test_focus_two_windows},
         {L"focus_stays", test_focus_stays},
         {L"download_paths", test_download_paths},

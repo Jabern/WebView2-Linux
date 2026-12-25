@@ -4891,7 +4891,8 @@ static bool draw_icon_rgba(Display* d, Drawable drawable, GC gc, const std::vect
 }
 
 // What the host draws itself, its context menu and the bar of extension buttons, is laid out in
-// units. At 100 % those are pixels, and Xlib draws. Larger, cairo does: the X server's fonts have one size.
+// units. Cairo and Pango draw: the X server's fonts have one size and few letters. The bar at 100 %,
+// where units are pixels, is left to Xlib.
 namespace cairo {
 struct Surface;
 struct Context;
@@ -4952,9 +4953,76 @@ static bool load() {
   }();
   return loaded;
 }
-static void set_font(Context* cr) {
+
+// Pango takes the letters a font lacks from others. Without it cairo draws what one font has
+struct Layout;
+struct Description;
+static Layout* (*create_layout)(Context*);
+static void (*show_layout)(Context*, Layout*);
+static void (*layout_text)(Layout*, const char*, int);
+static void (*layout_font)(Layout*, const Description*);
+static void (*layout_size)(Layout*, int*, int*);
+static int (*layout_baseline)(Layout*);
+static Description* (*description)(const char*);
+static void (*description_size)(Description*, double);
+static void (*description_free)(Description*);
+static void (*unref)(void*);
+
+static bool load_pango() {
+  static const bool loaded = [] {
+    void* lib = dlopen("libpangocairo-1.0.so.0", RTLD_NOW);   // it brings the other two
+    if (!lib) {
+      hlog("no_pangocairo");
+      return false;
+    }
+    bool all = true;
+    auto get = [&](auto& f, const char* name) {
+      f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(dlsym(lib, name));
+      all = all && f;
+    };
+    get(create_layout, "pango_cairo_create_layout");
+    get(show_layout, "pango_cairo_show_layout");
+    get(layout_text, "pango_layout_set_text");
+    get(layout_font, "pango_layout_set_font_description");
+    get(layout_size, "pango_layout_get_size");
+    get(layout_baseline, "pango_layout_get_baseline");
+    get(description, "pango_font_description_from_string");
+    get(description_size, "pango_font_description_set_absolute_size");
+    get(description_free, "pango_font_description_free");
+    get(unref, "g_object_unref");
+    return all;
+  }();
+  return loaded;
+}
+// The width of the text in units, drawn with its baseline at y if there is a y
+static double text(Context* cr, const std::string& text, const double* x, const double* y) {
+  const int size = 12;
+  if (load_pango()) {
+    const double unit = 1024;
+    Layout* layout = create_layout(cr);
+    Description* d = description("sans-serif");
+    int w = 0, h = 0;
+    description_size(d, size * unit);
+    layout_font(layout, d);
+    layout_text(layout, text.c_str(), static_cast<int>(text.size()));
+    layout_size(layout, &w, &h);
+    if (y) {
+      move_to(cr, *x, *y - layout_baseline(layout) / unit);
+      show_layout(cr, layout);
+    }
+    description_free(d);
+    unref(layout);
+    return w / unit;
+  }
+  Extents extents = {};
   font(cr, "sans-serif", 0, 0);
-  font_size(cr, 12);
+  font_size(cr, size);
+  text_extents(cr, text.c_str(), &extents);
+  if (y) {
+    move_to(cr, *x, *y);
+    show_text(cr, text.c_str());
+  }
+  return extents.x_advance;
 }
 }  // namespace cairo
 
@@ -4962,16 +5030,25 @@ static double ui_scale() { return page_scale != 1 && cairo::load() ? page_scale 
 static int ui_pixels(int units) { return static_cast<int>(std::lround(units * ui_scale())); }
 static int ui_units(int pixels) { return static_cast<int>(std::floor(pixels / ui_scale())); }
 
+// A menu item's label without the "&" before its access key; "&&" is one
+static std::string ui_label(const std::string& label) {
+  std::string text;
+  for (size_t i = 0; i < label.size(); i++) {
+    if (label[i] == '&' && ++i == label.size()) break;
+    text += label[i];
+  }
+  return text;
+}
+
 static int ui_text_width(XFontStruct* font, const std::string& text) {
-  if (ui_scale() != 1) {
+  if (cairo::load()) {
     cairo::Surface* surface = cairo::image_surface(0, 1, 1);
     cairo::Context* cr = cairo::create(surface);
-    cairo::Extents extents = {};
-    cairo::set_font(cr);
-    cairo::text_extents(cr, text.c_str(), &extents);
+    cairo::scale(cr, ui_scale(), ui_scale());
+    const double width = cairo::text(cr, text, nullptr, nullptr);
     cairo::destroy(cr);
     cairo::surface_destroy(surface);
-    return static_cast<int>(std::ceil(extents.x_advance));
+    return static_cast<int>(std::ceil(width));
   }
   if (font) return XTextWidth(font, text.c_str(), static_cast<int>(text.size()));
   return static_cast<int>(text.size()) * 7;
@@ -4980,14 +5057,13 @@ static int ui_text_width(XFontStruct* font, const std::string& text) {
 // Draws on a window of the host's, in units
 class UiPainter {
  public:
-  UiPainter(unsigned long xid, int w, int h, XFontStruct* font) : xid_(xid) {
-    if (ui_scale() != 1) {
+  UiPainter(unsigned long xid, int w, int h, XFontStruct* font, bool any_text) : xid_(xid) {
+    if (ui_scale() != 1 || (any_text && cairo::load())) {
       surface_ = cairo::xlib_surface(watch_display, xid, DefaultVisual(watch_display, DefaultScreen(watch_display)),
                                      ui_pixels(w), ui_pixels(h));
       cr_ = cairo::create(surface_);
       cairo::scale(cr_, ui_scale(), ui_scale());
       cairo::width(cr_, 1);
-      cairo::set_font(cr_);
       return;
     }
     gc_ = XCreateGC(watch_display, xid, 0, nullptr);
@@ -5024,8 +5100,8 @@ class UiPainter {
   }
   void text(int x, int y, const std::string& text) {
     if (!cr_) { XDrawString(watch_display, xid_, gc_, x, y, text.c_str(), static_cast<int>(text.size())); return; }
-    cairo::move_to(cr_, x, y);
-    cairo::show_text(cr_, text.c_str());
+    const double at_x = x, at_y = y;
+    cairo::text(cr_, text, &at_x, &at_y);
   }
   bool icon(const std::vector<uint8_t>& rgba, int x, int y) {
     if (!cr_) return draw_icon_rgba(watch_display, xid_, gc_, rgba, x, y);
@@ -5068,7 +5144,7 @@ static void action_bar_draw(unsigned long xid) {
     action_bar_font = XLoadQueryFont(watch_display, "fixed");
     if (!action_bar_font) action_bar_font = XLoadQueryFont(watch_display, "9x15");
   }
-  UiPainter paint(xid, width, height, action_bar_font);
+  UiPainter paint(xid, width, height, action_bar_font, false);
   if (!paint.ok()) return;
   paint.color(WhitePixel(watch_display, screen));
   paint.fill(0, 0, width, height);
@@ -5595,7 +5671,7 @@ static void context_menu_build_rows(const std::vector<ContextMenuOverlayNode>& n
     if (!n.icon_rgba.empty()) has_icon = true;
     if (n.kind == 1 || n.kind == 2) has_indicator = true;
     if (n.kind == 4) has_submenu = true;
-    max_label = std::max(max_label, context_menu_text_width(n.label));
+    max_label = std::max(max_label, context_menu_text_width(ui_label(n.label)));
   }
   win->indicator_x = has_indicator ? 8 : -1;
   win->icon_x = has_icon ? (8 + (has_indicator ? 16 : 0)) : -1;
@@ -5635,7 +5711,7 @@ static void context_menu_overlay_draw(unsigned long xid) {
   if (!win) return;
   int screen = DefaultScreen(watch_display);
   if (!context_menu_font_tried) context_menu_text_width("");
-  UiPainter paint(xid, win->w, win->h, context_menu_font);
+  UiPainter paint(xid, win->w, win->h, context_menu_font, true);
   if (!paint.ok()) return;
   paint.color(WhitePixel(watch_display, screen));
   paint.fill(0, 0, win->w, win->h);
@@ -5676,7 +5752,7 @@ static void context_menu_overlay_draw(unsigned long xid) {
       paint.color(fg);
     }
     int baseline = row.y + row.h / 2 + 5;
-    paint.text(win->text_x, baseline, row.label);
+    paint.text(win->text_x, baseline, ui_label(row.label));
     if (row.kind == 4)
       paint.text(win->w - 14, baseline, ">");
   }
@@ -5744,6 +5820,7 @@ static std::shared_ptr<ContextMenuOverlayWindow> context_menu_overlay_create(
     hlog("context_menu_overlay_item xid=%lu view=%u index=%d cmd=%d kind=%d x=0 y=%d w=%d h=%d has_icon=%d label=%s",
          xid, view_id, index, row.command_id, row.kind, ui_pixels(row.y), w, ui_pixels(row.h),
          row.icon_rgba.empty() ? 0 : 1, row.label.c_str());
+    hlog("context_menu_overlay_text view=%u index=%d text=%s", view_id, index, ui_label(row.label).c_str());
     index++;
   }
   context_menu_overlay_draw(xid);
