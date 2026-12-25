@@ -3928,9 +3928,8 @@ static void test_scale(View& v)
         }));
     wait_until([&] { return result != E_PENDING; }, 30000);
     if (first.webview) {
-        RECT rc;
-        GetClientRect(first.hwnd, &rc);
         pump_ms(1500);
+        const RECT rc = client_area(first.hwnd);
         size_is(first, rc.right / app, rc.bottom / app, L"scale: the first size of a page");
     } else check(false, L"scale: a second WebView");
     close_view(first);
