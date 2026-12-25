@@ -8,6 +8,8 @@
   application's own pixels. The context menu, the extension bar and extension popups grow with it. At
   100 % pages are as before. A program reads the scale when it starts, and an application's own
   `--force-device-scale-factor` counts instead.
+  Two limits: at other scales than 100 % up to two units at a page's right and lower edge can be cut off,
+  and input methods have not been tried there.
 - A page that is on the screen again, or was painted over, is drawn anew: rarely, one stayed black after
   its window was minimized and restored.
 - `BoundsMode` is applied: with `USE_RASTERIZATION_SCALE`, `Bounds` are in units of the page.
