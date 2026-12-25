@@ -62,10 +62,10 @@ clear_profiles() {
     done
     echo "warning: could not remove the old $1 profiles"
 }
-run_test() {  # run_test EXE LOG PATTERN [SECONDS]: a test that prints a summary line
+run_test() {  # run_test EXE LOG PATTERN [SECONDS [ARGUMENT]]: a test that prints a summary line
     clear_profiles wv2_perm_  # a new profile
     set +e
-    timeout "${4:-150}" "$WINE" "$1" > "$2" 2>&1
+    timeout "${4:-150}" "$WINE" "$1" ${5:+"$5"} > "$2" 2>&1
     rc=$?
     set -e
     grep -E '^FAIL|SUMMARY' "$2"
@@ -120,6 +120,12 @@ WV2HOST_LOG="$ART/behavior-host.log"
 export WV2HOST_LOG
 run_test "$HERE/build/test_behavior.exe" "$ART/behavior.log" 'BEHAVIOR TEST SUMMARY' 600
 unset WV2HOST_LOG
+echo "== cancelled iframes, the request ends before the answer is handled =="
+clear_profiles wv2_behavior_test_
+WV2HOST_TEST_CANCEL_MS=200
+export WV2HOST_TEST_CANCEL_MS
+run_test "$HERE/build/test_behavior.exe" "$ART/behavior-cancel.log" 'BEHAVIOR TEST SUMMARY' 100 frame_navigation_pairs
+unset WV2HOST_TEST_CANCEL_MS
 echo "== several applications on one user data folder =="
 clear_profiles wv2_shared_folder_
 # browsers that take 3 s to end, so that an application started again at once has to wait

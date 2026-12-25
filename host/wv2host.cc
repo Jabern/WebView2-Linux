@@ -10360,6 +10360,13 @@ static bool nav_gate_cancelled(uint32_t view, const std::string& frame) {
   return it != nav_gates.end() && it->second->cancel;
 }
 
+// Whether the application cancelled this navigation
+static bool nav_gate_cancelled_id(uint32_t view, const std::string& frame, uint64_t id) {
+  std::lock_guard<std::mutex> lock(nav_gates_lock);
+  auto it = nav_gates.find(std::make_pair(view, frame));
+  return it != nav_gates.end() && it->second->id == id && it->second->cancel;
+}
+
 // Whether a cancelled navigation is still the frame's latest and no request of it was refused
 static bool nav_gate_missed(uint32_t view, const std::string& frame, const std::shared_ptr<NavGate>& gate) {
   std::lock_guard<std::mutex> lock(nav_gates_lock);
@@ -13907,7 +13914,9 @@ class Client : public CefClient,
         uint64_t* id = nav.pending && url == nav.pending_url ? &nav.pending
                      : nav.current && url == nav.current_url ? &nav.current : nullptr;
         if (!id) return;  // one the application cancelled: completed already
-        frame_nav_complete(it->second, *id, false, ERR_CONNECTION_ABORTED);
+        // the end of the request can be here before navigation_answered is
+        bool cancelled = nav_gate_cancelled_id(view_, frame_key(frame), *id);
+        frame_nav_complete(it->second, *id, false, cancelled ? ERR_ABORTED : ERR_CONNECTION_ABORTED);
         *id = 0;
         return;
       }
@@ -14132,7 +14141,10 @@ class Client : public CefClient,
     request_async(ask, [self, gate, key, answered](const Msg& reply) {
       bool cancel = reply.num(0) != 0;
       if (cancel) nav_gate_refuse(gate);
-      CefPostTask(TID_UI, base::BindOnce(&Client::navigation_answered, self, key, gate, answered, cancel));
+      // for the tests: the end of a cancelled request is there before the answer
+      static const char* const late = getenv("WV2HOST_TEST_CANCEL_MS");
+      CefPostDelayedTask(TID_UI, base::BindOnce(&Client::navigation_answered, self, key, gate, answered, cancel),
+                         cancel && late ? atoi(late) : 0);
     });
     return false;
   }
