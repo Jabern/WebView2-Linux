@@ -4880,6 +4880,165 @@ static bool draw_icon_rgba(Display* d, Drawable drawable, GC gc, const std::vect
   return true;
 }
 
+// What the host draws itself, its context menu and the bar of extension buttons, is laid out in
+// units. At 100 % those are pixels, and Xlib draws. Larger, cairo does: the X server's fonts have one size.
+namespace cairo {
+struct Surface;
+struct Context;
+struct Matrix;
+struct Extents { double x_bearing, y_bearing, width, height, x_advance, y_advance; };
+static Surface* (*xlib_surface)(Display*, Drawable, Visual*, int, int);
+static Surface* (*image_surface)(int, int, int);
+static Surface* (*image_surface_for)(unsigned char*, int, int, int, int);
+static void (*surface_destroy)(Surface*);
+static Context* (*create)(Surface*);
+static void (*destroy)(Context*);
+static void (*scale)(Context*, double, double);
+static void (*rgb)(Context*, double, double, double);
+static void (*source)(Context*, Surface*, double, double);
+static void (*width)(Context*, double);
+static void (*rectangle)(Context*, double, double, double, double);
+static void (*move_to)(Context*, double, double);
+static void (*line_to)(Context*, double, double);
+static void (*fill)(Context*);
+static void (*stroke)(Context*);
+static void (*paint)(Context*);
+static void (*font)(Context*, const char*, int, int);
+static void (*font_size)(Context*, double);
+static void (*show_text)(Context*, const char*);
+static void (*text_extents)(Context*, const char*, Extents*);
+
+static bool load() {
+  static const bool loaded = [] {
+    void* lib = dlopen("libcairo.so.2", RTLD_NOW);   // libcef needs it too
+    if (!lib) return false;
+    bool all = true;
+    auto get = [&](auto& f, const char* name) {
+      f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(dlsym(lib, name));
+      all = all && f;
+    };
+    get(xlib_surface, "cairo_xlib_surface_create");
+    get(image_surface, "cairo_image_surface_create");
+    get(image_surface_for, "cairo_image_surface_create_for_data");
+    get(surface_destroy, "cairo_surface_destroy");
+    get(create, "cairo_create");
+    get(destroy, "cairo_destroy");
+    get(scale, "cairo_scale");
+    get(rgb, "cairo_set_source_rgb");
+    get(source, "cairo_set_source_surface");
+    get(width, "cairo_set_line_width");
+    get(rectangle, "cairo_rectangle");
+    get(move_to, "cairo_move_to");
+    get(line_to, "cairo_line_to");
+    get(fill, "cairo_fill");
+    get(stroke, "cairo_stroke");
+    get(paint, "cairo_paint");
+    get(font, "cairo_select_font_face");
+    get(font_size, "cairo_set_font_size");
+    get(show_text, "cairo_show_text");
+    get(text_extents, "cairo_text_extents");
+    if (!all) hlog("cairo_incomplete");
+    return all;
+  }();
+  return loaded;
+}
+static void set_font(Context* cr) {
+  font(cr, "sans-serif", 0, 0);
+  font_size(cr, 12);
+}
+}  // namespace cairo
+
+static double ui_scale() { return page_scale != 1 && cairo::load() ? page_scale : 1; }
+static int ui_pixels(int units) { return static_cast<int>(std::lround(units * ui_scale())); }
+static int ui_units(int pixels) { return static_cast<int>(std::floor(pixels / ui_scale())); }
+
+static int ui_text_width(XFontStruct* font, const std::string& text) {
+  if (ui_scale() != 1) {
+    cairo::Surface* surface = cairo::image_surface(0, 1, 1);
+    cairo::Context* cr = cairo::create(surface);
+    cairo::Extents extents = {};
+    cairo::set_font(cr);
+    cairo::text_extents(cr, text.c_str(), &extents);
+    cairo::destroy(cr);
+    cairo::surface_destroy(surface);
+    return static_cast<int>(std::ceil(extents.x_advance));
+  }
+  if (font) return XTextWidth(font, text.c_str(), static_cast<int>(text.size()));
+  return static_cast<int>(text.size()) * 7;
+}
+
+// Draws on a window of the host's, in units
+class UiPainter {
+ public:
+  UiPainter(unsigned long xid, int w, int h, XFontStruct* font) : xid_(xid) {
+    if (ui_scale() != 1) {
+      surface_ = cairo::xlib_surface(watch_display, xid, DefaultVisual(watch_display, DefaultScreen(watch_display)),
+                                     ui_pixels(w), ui_pixels(h));
+      cr_ = cairo::create(surface_);
+      cairo::scale(cr_, ui_scale(), ui_scale());
+      cairo::width(cr_, 1);
+      cairo::set_font(cr_);
+      return;
+    }
+    gc_ = XCreateGC(watch_display, xid, 0, nullptr);
+    if (gc_ && font) XSetFont(watch_display, gc_, font->fid);
+  }
+  ~UiPainter() {
+    if (cr_) cairo::destroy(cr_);
+    if (surface_) cairo::surface_destroy(surface_);
+    if (gc_) XFreeGC(watch_display, gc_);
+    XFlush(watch_display);
+  }
+  UiPainter(const UiPainter&) = delete;
+  UiPainter& operator=(const UiPainter&) = delete;
+  bool ok() const { return gc_ || cr_; }
+  void color(unsigned long pixel) {
+    if (cr_) cairo::rgb(cr_, (pixel >> 16 & 255) / 255.0, (pixel >> 8 & 255) / 255.0, (pixel & 255) / 255.0);
+    else XSetForeground(watch_display, gc_, pixel);
+  }
+  void fill(int x, int y, int w, int h) {
+    if (!cr_) { XFillRectangle(watch_display, xid_, gc_, x, y, w, h); return; }
+    cairo::rectangle(cr_, x, y, w, h);
+    cairo::fill(cr_);
+  }
+  void frame(int x, int y, int w, int h) {
+    if (!cr_) { XDrawRectangle(watch_display, xid_, gc_, x, y, w, h); return; }
+    cairo::rectangle(cr_, x + 0.5, y + 0.5, w, h);
+    cairo::stroke(cr_);
+  }
+  void line(int x, int y, int x2, int y2) {
+    if (!cr_) { XDrawLine(watch_display, xid_, gc_, x, y, x2, y2); return; }
+    cairo::move_to(cr_, x + 0.5, y + 0.5);
+    cairo::line_to(cr_, x2 + 0.5, y2 + 0.5);
+    cairo::stroke(cr_);
+  }
+  void text(int x, int y, const std::string& text) {
+    if (!cr_) { XDrawString(watch_display, xid_, gc_, x, y, text.c_str(), static_cast<int>(text.size())); return; }
+    cairo::move_to(cr_, x, y);
+    cairo::show_text(cr_, text.c_str());
+  }
+  bool icon(const std::vector<uint8_t>& rgba, int x, int y) {
+    if (!cr_) return draw_icon_rgba(watch_display, xid_, gc_, rgba, x, y);
+    if (rgba.size() < 16 * 16 * 4) return false;
+    std::vector<uint32_t> pixels(16 * 16);   // the icons are opaque
+    for (size_t i = 0; i < pixels.size(); i++)
+      pixels[i] = 0xff000000u | rgba[i * 4] << 16 | rgba[i * 4 + 1] << 8 | rgba[i * 4 + 2];
+    cairo::Surface* image = cairo::image_surface_for(reinterpret_cast<unsigned char*>(pixels.data()), 0, 16, 16, 64);
+    cairo::source(cr_, image, x, y);
+    cairo::rectangle(cr_, x, y, 16, 16);
+    cairo::fill(cr_);
+    cairo::rgb(cr_, 0, 0, 0);
+    cairo::surface_destroy(image);
+    return true;
+  }
+
+ private:
+  unsigned long xid_;
+  GC gc_ = nullptr;
+  cairo::Surface* surface_ = nullptr;
+  cairo::Context* cr_ = nullptr;
+};
+
 static void action_bar_draw(unsigned long xid) {
   if (!watch_display || !xid) return;
   ActionBarWindowInfo info;
@@ -4893,44 +5052,33 @@ static void action_bar_draw(unsigned long xid) {
   for (const auto& b : info.buttons) width = std::max(width, b.x + b.w + 4);
   if (width < 1) width = 1;
   const int height = 28;
-  GC gc = XCreateGC(watch_display, xid, 0, nullptr);
-  if (gc) {
-    XSetForeground(watch_display, gc, WhitePixel(watch_display, DefaultScreen(watch_display)));
-    XFillRectangle(watch_display, xid, gc, 0, 0, width, height);
-    if (!action_bar_font_tried) {
-      action_bar_font_tried = true;
-      action_bar_font = XLoadQueryFont(watch_display, "fixed");
-      if (!action_bar_font) action_bar_font = XLoadQueryFont(watch_display, "9x15");
-    }
-    if (action_bar_font) XSetFont(watch_display, gc, action_bar_font->fid);
-    XSetForeground(watch_display, gc, BlackPixel(watch_display, DefaultScreen(watch_display)));
-    XDrawRectangle(watch_display, xid, gc, 0, 0, width - 1, height - 1);
-    for (const auto& b : info.buttons) {
-      XDrawRectangle(watch_display, xid, gc, b.x, b.y, b.w - 1, b.h - 1);
-      int baseline = b.y + b.h / 2 + 5;
-      int text_x = b.x + 6;
-      if (!b.icon_rgba.empty()) {
-        if (draw_icon_rgba(watch_display, xid, gc, b.icon_rgba, b.x + 4, b.y + (b.h - 16) / 2))
-          text_x = b.x + 24;
-      }
-      XDrawString(watch_display, xid, gc, text_x, baseline, b.label.c_str(),
-                  static_cast<int>(b.label.size()));
-      if (!b.badge.empty()) {
-        unsigned long color = (static_cast<unsigned long>(b.badge_r) << 16) |
-                              (static_cast<unsigned long>(b.badge_g) << 8) |
-                              static_cast<unsigned long>(b.badge_b);
-        XSetForeground(watch_display, gc, color);
-        int bx = b.x + b.w - static_cast<int>(b.badge.size()) * 7 - 8;
-        XFillRectangle(watch_display, xid, gc, bx, b.y + 4, static_cast<unsigned int>(b.badge.size() * 7 + 4), 14);
-        XSetForeground(watch_display, gc, WhitePixel(watch_display, DefaultScreen(watch_display)));
-        XDrawString(watch_display, xid, gc, bx + 2, baseline - 2, b.badge.c_str(),
-                    static_cast<int>(b.badge.size()));
-        XSetForeground(watch_display, gc, BlackPixel(watch_display, DefaultScreen(watch_display)));
-      }
-    }
-    XFreeGC(watch_display, gc);
+  const int screen = DefaultScreen(watch_display);
+  if (!action_bar_font_tried) {
+    action_bar_font_tried = true;
+    action_bar_font = XLoadQueryFont(watch_display, "fixed");
+    if (!action_bar_font) action_bar_font = XLoadQueryFont(watch_display, "9x15");
   }
-  XFlush(watch_display);
+  UiPainter paint(xid, width, height, action_bar_font);
+  if (!paint.ok()) return;
+  paint.color(WhitePixel(watch_display, screen));
+  paint.fill(0, 0, width, height);
+  paint.color(BlackPixel(watch_display, screen));
+  paint.frame(0, 0, width - 1, height - 1);
+  for (const auto& b : info.buttons) {
+    paint.frame(b.x, b.y, b.w - 1, b.h - 1);
+    int baseline = b.y + b.h / 2 + 5;
+    int text_x = b.x + 6;
+    if (!b.icon_rgba.empty() && paint.icon(b.icon_rgba, b.x + 4, b.y + (b.h - 16) / 2)) text_x = b.x + 24;
+    paint.text(text_x, baseline, b.label);
+    if (b.badge.empty()) continue;
+    paint.color((static_cast<unsigned long>(b.badge_r) << 16) | (static_cast<unsigned long>(b.badge_g) << 8) |
+                static_cast<unsigned long>(b.badge_b));
+    int bx = b.x + b.w - static_cast<int>(b.badge.size()) * 7 - 8;
+    paint.fill(bx, b.y + 4, static_cast<int>(b.badge.size()) * 7 + 4, 14);
+    paint.color(WhitePixel(watch_display, screen));
+    paint.text(bx + 2, baseline - 2, b.badge);
+    paint.color(BlackPixel(watch_display, screen));
+  }
 }
 
 static void action_ui_rebuild_view(uint32_t view_id) {
@@ -5008,8 +5156,7 @@ static void action_ui_rebuild_view(uint32_t view_id) {
                           DefaultRootWindow(watch_display), 0, 0,
                           &parent_x, &parent_y, &child);
   }
-  int width = cursor;
-  int height = 28;
+  const int width = ui_pixels(cursor), height = ui_pixels(28);
   int bar_x = parent_x;
   int bar_y = parent_y > height + 4 ? parent_y - height - 4 : parent_y;
   if (!xid) {
@@ -5033,16 +5180,16 @@ static void action_ui_rebuild_view(uint32_t view_id) {
   hlog("action_bar_ready view=%u xid=%lu width=%d", view_id, xid, width);
   for (const auto& b : buttons) {
     hlog("action_button view=%u xid=%lu ext=%s x=%d y=%d w=%d h=%d label=%s",
-         view_id, xid, b.ext_id.c_str(), b.x, b.y, b.w, b.h, b.label.c_str());
+         view_id, xid, b.ext_id.c_str(), ui_pixels(b.x), ui_pixels(b.y), ui_pixels(b.w), ui_pixels(b.h), b.label.c_str());
     int sx = b.x, sy = b.y;
     Window child = 0;
     XTranslateCoordinates(watch_display, xid, DefaultRootWindow(watch_display),
-                          b.x, b.y, &sx, &sy, &child);
+                          ui_pixels(b.x), ui_pixels(b.y), &sx, &sy, &child);
     char color_buf[16];
     snprintf(color_buf, sizeof(color_buf), "#%02x%02x%02x",
              b.badge_r, b.badge_g, b.badge_b);
     hlog("action_button_state view=%u xid=%lu ext=%s screen_x=%d screen_y=%d w=%d h=%d label=%s badge=%s badge_color=%s",
-         view_id, xid, b.ext_id.c_str(), sx, sy, b.w, b.h, b.label.c_str(),
+         view_id, xid, b.ext_id.c_str(), sx, sy, ui_pixels(b.w), ui_pixels(b.h), b.label.c_str(),
          b.badge.c_str(), color_buf);
   }
 }
@@ -5095,7 +5242,8 @@ struct ContextMenuOverlayRow {
 struct ContextMenuOverlayWindow {
   unsigned long xid = 0;
   uint32_t view_id = 0;
-  int x = 0, y = 0, w = 0, h = 0, hover = -1;
+  int x = 0, y = 0;   // on the screen, in pixels; all in it is in units
+  int w = 0, h = 0, hover = -1;
   int indicator_x = -1, icon_x = -1, text_x = 10;
   bool is_root = true;
   std::vector<ContextMenuOverlayRow> rows;
@@ -5112,9 +5260,7 @@ static int context_menu_text_width(const std::string& text) {
     context_menu_font = XLoadQueryFont(watch_display, "fixed");
     if (!context_menu_font) context_menu_font = XLoadQueryFont(watch_display, "9x15");
   }
-  if (context_menu_font)
-    return XTextWidth(context_menu_font, text.c_str(), static_cast<int>(text.size()));
-  return static_cast<int>(text.size()) * 7;
+  return ui_text_width(context_menu_font, text);
 }
 static unsigned long context_menu_hover_pixel() {
   static bool tried = false;
@@ -5477,57 +5623,53 @@ static void context_menu_overlay_draw(unsigned long xid) {
     win = it->second;
   }
   if (!win) return;
-  GC gc = XCreateGC(watch_display, xid, 0, nullptr);
-  if (!gc) return;
   int screen = DefaultScreen(watch_display);
-  XSetForeground(watch_display, gc, WhitePixel(watch_display, screen));
-  XFillRectangle(watch_display, xid, gc, 0, 0, win->w, win->h);
   if (!context_menu_font_tried) context_menu_text_width("");
-  if (context_menu_font) XSetFont(watch_display, gc, context_menu_font->fid);
-  XSetForeground(watch_display, gc, BlackPixel(watch_display, screen));
-  XDrawRectangle(watch_display, xid, gc, 0, 0, win->w - 1, win->h - 1);
+  UiPainter paint(xid, win->w, win->h, context_menu_font);
+  if (!paint.ok()) return;
+  paint.color(WhitePixel(watch_display, screen));
+  paint.fill(0, 0, win->w, win->h);
+  paint.color(BlackPixel(watch_display, screen));
+  paint.frame(0, 0, win->w - 1, win->h - 1);
   for (size_t i = 0; i < win->rows.size(); i++) {
     const auto& row = win->rows[i];
     if (row.kind == 3) {
-      XSetForeground(watch_display, gc, BlackPixel(watch_display, screen));
-      XDrawLine(watch_display, xid, gc, 6, row.y + row.h / 2, win->w - 6, row.y + row.h / 2);
+      paint.color(BlackPixel(watch_display, screen));
+      paint.line(6, row.y + row.h / 2, win->w - 6, row.y + row.h / 2);
       continue;
     }
     if (static_cast<int>(i) == win->hover) {
       unsigned long hp = context_menu_hover_pixel();
       if (hp) {
-        XSetForeground(watch_display, gc, hp);
-        XFillRectangle(watch_display, xid, gc, 1, row.y, win->w - 2, row.h);
+        paint.color(hp);
+        paint.fill(1, row.y, win->w - 2, row.h);
       }
     }
     unsigned long fg = row.enabled ? BlackPixel(watch_display, screen)
                                    : context_menu_disabled_pixel();
     if (!fg) fg = BlackPixel(watch_display, screen);
-    XSetForeground(watch_display, gc, fg);
+    paint.color(fg);
     if (win->indicator_x >= 0) {
       int iy = row.y + (row.h - 12) / 2;
-      XDrawRectangle(watch_display, xid, gc, win->indicator_x, iy, 11, 11);
+      paint.frame(win->indicator_x, iy, 11, 11);
       if (row.kind == 1 && row.checked) {
-        XDrawLine(watch_display, xid, gc, win->indicator_x + 2, iy + 6,
+        paint.line(win->indicator_x + 2, iy + 6,
                   win->indicator_x + 5, iy + 9);
-        XDrawLine(watch_display, xid, gc, win->indicator_x + 5, iy + 9,
+        paint.line(win->indicator_x + 5, iy + 9,
                   win->indicator_x + 9, iy + 2);
       } else if (row.kind == 2 && row.checked) {
-        XFillRectangle(watch_display, xid, gc, win->indicator_x + 3, iy + 3, 6, 6);
+        paint.fill(win->indicator_x + 3, iy + 3, 6, 6);
       }
     }
     if (win->icon_x >= 0 && !row.icon_rgba.empty()) {
-      draw_icon_rgba(watch_display, xid, gc, row.icon_rgba, win->icon_x, row.y + (row.h - 16) / 2);
-      XSetForeground(watch_display, gc, fg);
+      paint.icon(row.icon_rgba, win->icon_x, row.y + (row.h - 16) / 2);
+      paint.color(fg);
     }
     int baseline = row.y + row.h / 2 + 5;
-    XDrawString(watch_display, xid, gc, win->text_x, baseline, row.label.c_str(),
-                static_cast<int>(row.label.size()));
+    paint.text(win->text_x, baseline, row.label);
     if (row.kind == 4)
-      XDrawString(watch_display, xid, gc, win->w - 14, baseline, ">", 1);
+      paint.text(win->w - 14, baseline, ">");
   }
-  XFreeGC(watch_display, gc);
-  XFlush(watch_display);
 }
 
 static void context_menu_overlay_grab(unsigned long xid) {
@@ -5552,13 +5694,14 @@ static std::shared_ptr<ContextMenuOverlayWindow> context_menu_overlay_create(
   int screen_h = DisplayHeight(watch_display, DefaultScreen(watch_display));
   if (x < 0) x = 0;
   if (y < 0) y = 0;
-  if (x + win->w > screen_w) x = std::max(0, screen_w - win->w);
-  if (y + win->h > screen_h) y = std::max(0, screen_h - win->h);
+  const int w = ui_pixels(win->w), h = ui_pixels(win->h);
+  if (x + w > screen_w) x = std::max(0, screen_w - w);
+  if (y + h > screen_h) y = std::max(0, screen_h - h);
   win->x = x;
   win->y = y;
   int screen = DefaultScreen(watch_display);
   unsigned long xid = XCreateSimpleWindow(
-      watch_display, DefaultRootWindow(watch_display), x, y, win->w, win->h, 1,
+      watch_display, DefaultRootWindow(watch_display), x, y, w, h, 1,
       BlackPixel(watch_display, screen), WhitePixel(watch_display, screen));
   if (!xid) return nullptr;
   XStoreName(watch_display, xid, "WV2 Context Menu");
@@ -5580,16 +5723,16 @@ static std::shared_ptr<ContextMenuOverlayWindow> context_menu_overlay_create(
     if (row.kind != 3 && !row.icon_rgba.empty()) icon_count++;
   if (is_root) {
     hlog("context_menu_overlay_open view=%u xid=%lu x=%d y=%d w=%d h=%d items=%zu icons=%d",
-         view_id, xid, x, y, win->w, win->h, win->rows.size(), icon_count);
+         view_id, xid, x, y, w, h, win->rows.size(), icon_count);
   } else {
     hlog("context_menu_overlay_submenu_open view=%u xid=%lu x=%d y=%d w=%d h=%d",
-         view_id, xid, x, y, win->w, win->h);
+         view_id, xid, x, y, w, h);
   }
   int index = 0;
   for (const auto& row : win->rows) {
     if (row.kind == 3) continue;
     hlog("context_menu_overlay_item xid=%lu view=%u index=%d cmd=%d kind=%d x=0 y=%d w=%d h=%d has_icon=%d label=%s",
-         xid, view_id, index, row.command_id, row.kind, row.y, win->w, row.h,
+         xid, view_id, index, row.command_id, row.kind, ui_pixels(row.y), w, ui_pixels(row.h),
          row.icon_rgba.empty() ? 0 : 1, row.label.c_str());
     index++;
   }
@@ -5649,6 +5792,8 @@ static bool context_menu_overlay_show(uint32_t view_id,
 static void context_menu_overlay_handle_press(std::shared_ptr<ContextMenuOverlayWindow> win,
                                               int x, int y, int button) {
   if (!win) return;
+  x = ui_units(x);
+  y = ui_units(y);
   hlog("context_menu_overlay_press xid=%lu x=%d y=%d button=%d w=%d h=%d",
        win->xid, x, y, button, win->w, win->h);
   if (button != Button1 || x < 0 || y < 0 || x >= win->w || y >= win->h) {
@@ -5669,8 +5814,8 @@ static void context_menu_overlay_handle_press(std::shared_ptr<ContextMenuOverlay
   if (row.kind == 3 || !row.enabled) return;
   if (row.kind == 4 && !row.children.empty()) {
     context_menu_overlay_remove_submenus();
-    int sx = win->x + win->w - 4;
-    int sy = win->y + row.y;
+    int sx = win->x + ui_pixels(win->w - 4);
+    int sy = win->y + ui_pixels(row.y);
     auto sub = context_menu_overlay_create(win->view_id, row.children, sx, sy, false);
     if (sub) context_menu_overlay_grab(sub->xid);
     return;
@@ -15402,7 +15547,7 @@ static bool action_ui_open_popup_ui(ExtensionRuntime* rt, const std::string& url
                                     bool has_anchor) {
   if (!rt || !watch_display) return false;
   uint32_t id = next_extension_virtual_tab++;
-  const int popup_w = 360, popup_h = 260;
+  const int popup_w = to_pixels(360), popup_h = to_pixels(260);
   int screen_w = DisplayWidth(watch_display, DefaultScreen(watch_display));
   int screen_h = DisplayHeight(watch_display, DefaultScreen(watch_display));
   int px = 140, py = 170;
@@ -15963,10 +16108,11 @@ static void watch_parents() {
         if (it != context_menu_windows.end()) menu_win = it->second;
       }
       if (menu_win) {
+        const int y = ui_units(ev.xmotion.y);
         int hover = -1;
         for (size_t i = 0; i < menu_win->rows.size(); i++) {
           const auto& row = menu_win->rows[i];
-          if (row.kind != 3 && ev.xmotion.y >= row.y && ev.xmotion.y < row.y + row.h) {
+          if (row.kind != 3 && y >= row.y && y < row.y + row.h) {
             hover = static_cast<int>(i);
             break;
           }
@@ -16002,15 +16148,15 @@ static void watch_parents() {
         std::lock_guard<std::mutex> lock(action_ui_lock);
         auto it = action_bars.find(ev.xbutton.window);
         if (it != action_bars.end()) {
+          const int x = ui_units(ev.xbutton.x), y = ui_units(ev.xbutton.y);
           for (const auto& b : it->second.buttons) {
-            if (ev.xbutton.x >= b.x && ev.xbutton.x < b.x + b.w &&
-                ev.xbutton.y >= b.y && ev.xbutton.y < b.y + b.h) {
+            if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) {
               view_id = it->second.view_id;
               ext_id = b.ext_id;
-              button_x = b.x;
-              button_y = b.y;
-              button_w = b.w;
-              button_h = b.h;
+              button_x = ui_pixels(b.x);
+              button_y = ui_pixels(b.y);
+              button_w = ui_pixels(b.w);
+              button_h = ui_pixels(b.h);
               break;
             }
           }
