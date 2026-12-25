@@ -118,7 +118,7 @@ enum wv2_msg
     WV2_SCRIPT_DIALOG,      /* req; kind, uri, message, default text -> WV2_REPLY: accept, result text */
     WV2_PERMISSION_REQUEST, /* req; kind, uri, user initiated, frame id -> WV2_REPLY: state, handled, saves */
     WV2_TAKE_FOCUS,         /* next (1 forward, 0 previous) */
-    WV2_DOWNLOAD_STARTING,  /* req; id, url, suggested name, full path, total, mime, disposition, by a "Save as" menu item -> WV2_REPLY: cancel, handled, path, ask the user */
+    WV2_DOWNLOAD_STARTING,  /* req; id, url, suggested name, full path, total, mime, disposition, by a "Save as" menu item -> WV2_REPLY: cancel, handled, path, ask the user, whether the loader made the file */
     WV2_DOWNLOAD_UPDATED,   /* id, state, received, total, interrupt reason, full path, can resume */
     WV2_CONTEXT_MENU_REQUEST, /* req; x, y, page url, frame url, editable, main frame, link url, link text, source url, selection text, menu blob, media type -> WV2_REPLY: handled, selected command id */
     WV2_COOKIES_RESULT,     /* req; ok, cookie blob */

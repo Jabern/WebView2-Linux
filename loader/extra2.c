@@ -1792,13 +1792,15 @@ static HRESULT STDMETHODCALLTYPE profile_put_DefaultDownloadFolderPath( ICoreWeb
     if (!(copy = wcsdup( value ))) return E_OUTOFMEMORY;
     if ((file = profile_download_folder_file( p )))
     {
-        WCHAR temp[MAX_PATH];
+        size_t len = wcslen( file ) + 24;
+        WCHAR *temp = malloc( len * sizeof(WCHAR) );
         SHCreateDirectoryExW( NULL, p->path, NULL );
         size = wcslen( value ) * sizeof(WCHAR);
         /* moved into place whole: another application may be reading it */
-        if (!GetTempFileNameW( p->path, L"dl", 0, temp )) *temp = 0;
-        handle = CreateFileW( temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
-        if (handle == INVALID_HANDLE_VALUE) hr = HRESULT_FROM_WIN32( GetLastError() );
+        if (temp) swprintf( temp, len, L"%ls.%x.%x", file, GetCurrentProcessId(), GetCurrentThreadId() );
+        handle = temp ? CreateFileW( temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL ) : INVALID_HANDLE_VALUE;
+        if (!temp) hr = E_OUTOFMEMORY;
+        else if (handle == INVALID_HANDLE_VALUE) hr = HRESULT_FROM_WIN32( GetLastError() );
         else
         {
             if (!WriteFile( handle, value, size, &written, NULL )) hr = HRESULT_FROM_WIN32( GetLastError() );
@@ -1807,6 +1809,7 @@ static HRESULT STDMETHODCALLTYPE profile_put_DefaultDownloadFolderPath( ICoreWeb
                 hr = HRESULT_FROM_WIN32( GetLastError() );
             if (FAILED(hr)) DeleteFileW( temp );
         }
+        free( temp );
         free( file );
     }
     if (FAILED(hr))

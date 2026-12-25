@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.2
 
 - `ResultFilePath` of a download is a whole path: in the profile's `DefaultDownloadFolderPath`, at first
   Windows' Downloads folder. It was only a file name, and the file went to the application's current

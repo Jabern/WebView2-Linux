@@ -4600,7 +4600,10 @@ static void test_download_paths(View& v)
           L"downloads: a folder that is no whole path is refused", folder_of(profile));
     check(profile->put_DefaultDownloadFolderPath(folder.c_str()) == S_OK && folder_of(profile) == folder,
           L"downloads: the application's folder", folder_of(profile));
-    if (folder_of(profile) != folder) return;   // the rest is not for the user's folder
+    if (folder_of(profile) != folder) {   // the rest is not for the user's folder
+        wv4->remove_DownloadStarting(token);
+        return;
+    }
     download(L"a.txt");
     check(shown == folder + L"\\a.txt" && file_size(shown) == 5, L"downloads: into the application's folder", shown);
     download(L"a.txt");
@@ -4639,6 +4642,23 @@ static void test_download_paths(View& v)
         profile->put_DefaultDownloadFolderPath(folder.c_str());
     }
 
+    // cancelled while it is written
+    navigate_to_string(v, L"<p>cancelled");
+    if (op) { op->Release(); op = nullptr; }
+    exec(v, L"a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([new Uint8Array(4e8)])); a.download = 'big.bin';"
+            L"document.body.append(a); a.click()");
+    wait_until([&] { return op != nullptr; }, 8000);
+    pump_ms(50);
+    if (op) op->Cancel();
+    COREWEBVIEW2_DOWNLOAD_STATE ended = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+    wait_until([&] { if (op) op->get_State(&ended); return ended != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS; }, 8000);
+    pump_ms(500);
+    std::wstring big;
+    for (const std::wstring& name : files_in(folder)) if (name.rfind(L"big", 0) == 0) big += name + L" ";
+    check(ended == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && big.empty(), L"downloads: nothing is left of a cancelled one",
+          std::to_wstring(ended) + L" " + big);
+    wv4->remove_DownloadStarting(token);
+
     View other;
     if (create_view(other, L"downloads: another WebView")) {
         ICoreWebView2_13* other13 = nullptr;
@@ -4651,7 +4671,6 @@ static void test_download_paths(View& v)
         if (other13) other13->Release();
 
         // both are asked about before either is saved
-        wv4->remove_DownloadStarting(token);
         ICoreWebView2_4* views[2] = {wv4, nullptr};
         other.webview->QueryInterface(IID_ICoreWebView2_4, (void**)&views[1]);
         ICoreWebView2Deferral* held[2] = {};

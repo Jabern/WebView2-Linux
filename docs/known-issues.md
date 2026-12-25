@@ -64,6 +64,10 @@ documentation. Fixes are welcome; each item says what an application would notic
   one, that can activate it.
 - Downloads in windows a page opens by itself go to the Linux user's Downloads folder, not to
   `DefaultDownloadFolderPath`. An InPrivate WebView has a download folder of its own.
+- While a download runs, an empty file has its name; it stays if the browser ends first. A folder that
+  cannot be written to means the Downloads folder.
+- "Save image as" and "Save link as" ask the server again, without a referrer: a site can refuse that,
+  and what a form was sent for is not saved.
 - Without XInput 2 and XDamage in the X server, a page takes the focus when it loads.
 - A touch gives a page the focus only where scripts run: not with `IsScriptEnabled` off, not in a
   sandboxed iframe without scripts, and not in a page that has replaced itself with `document.open`.
