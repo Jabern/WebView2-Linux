@@ -3904,8 +3904,9 @@ static void test_scale(View& v)
     check(raster == app, L"scale: RasterizationScale", std::to_wstring(raster));
 
     // the size of a page before the application gives one: here its window's, in Edge one of its own
-    // at 125 or 150 % Chromium rounds the place and the size of a page up to units: two more at most
-    const double more = page == floor(page) ? 1 : 2.99;
+    // Chromium rounds the place and the size of a page up to units. At 200 % that is one more if the
+    // window is at an odd pixel, at 125 or 150 % up to two
+    const double more = page == 1 ? 1 : page == floor(page) ? 2 : 2.99;
     auto size_is = [&](View& w, double width, double height, const wchar_t* name) {
         int x = 0, y = 0;
         std::wstring got;

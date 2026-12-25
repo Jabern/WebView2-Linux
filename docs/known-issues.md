@@ -117,8 +117,8 @@ documentation. Fixes are welcome; each item says what an application would notic
   the next start of the application on. Edge applies both at once.
 - In an application that is not DPI aware, a page is drawn at Wine's scale and has a `devicePixelRatio` of
   1.5 at 150 %. In Edge it has 1 and is enlarged, which is blurred.
-- At a scale that is not a whole number, such as 125 %, a page can be up to two of its units wider and
-  higher than its WebView, and that much of its right and lower edge is cut off.
+- At other scales than 100 % a page can be a unit wider and higher than its WebView, or two at a scale such
+  as 125 %, and that much of its right and lower edge is cut off.
 - Not tried at other scales than 100 %: input methods, and a real touchscreen.
 - Some setting defaults differ from the documented ones.
 
