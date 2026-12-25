@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.1
 
 - Two WebViews in windows of their own that are given the focus one right after the other no longer
   take it from each other, for up to seconds. It stays with the second.
@@ -9,6 +9,7 @@
 - A page that loads no longer takes the focus from the control that has it, nor does a page below
   the mouse pointer when its window is activated. Only the application and a click give it to a page.
 - A click in a page gives it the focus. After the focus had been elsewhere, some did not.
+- The loader and `wv2host` of this version belong together.
 
 ## v0.2
 

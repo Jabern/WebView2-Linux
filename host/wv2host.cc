@@ -12853,10 +12853,18 @@ static std::string permission_intent_wrapper_js() {
   const gestureNotify = window.__wv2_nativeUserGesture;
   try { delete window.__wv2_nativeUserGesture; } catch (e) {}
   if (typeof gestureNotify === 'function') {
+    // strict: a page's getter could get hold of these by its .caller otherwise. And the type is not
+    // asked for, as a page can change what that says; isTrusted it cannot
     const markGesture = function(ev) {
-      if (ev && ev.isTrusted) { try { gestureNotify(ev.type === 'touchstart'); } catch (e) {} }
+      'use strict';
+      if (ev && ev.isTrusted) { try { gestureNotify(false); } catch (e) {} }
     };
-    ['pointerdown', 'mousedown', 'keydown', 'touchstart', 'click'].forEach(function(type) {
+    const markTouch = function(ev) {
+      'use strict';
+      if (ev && ev.isTrusted) { try { gestureNotify(true); } catch (e) {} }
+    };
+    try { window.addEventListener('touchstart', markTouch, {capture: true, passive: true}); } catch (e) {}
+    ['pointerdown', 'mousedown', 'keydown', 'click'].forEach(function(type) {
       try { window.addEventListener(type, markGesture, true); } catch (e) {}
     });
   }

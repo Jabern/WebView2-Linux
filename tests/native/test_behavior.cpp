@@ -1681,6 +1681,65 @@ static bool frame_server_start(FrameServer& server)
     return true;
 }
 
+// The application cancels an iframe's navigation while the page around it still loads: that goes on
+static void test_frame_cancel_page_loads(View& v)
+{
+    wprintf(L"== a cancelled iframe in a page that still loads ==\n");
+    static FrameServer server;  // its threads may still use it after the section ends
+    if (!frame_server_start(server)) { check(false, L"cancelled iframe: local server starts"); return; }
+    const std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    int cancelled = 0;
+    EventRegistrationToken token;
+    v.webview->add_FrameNavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) {
+            LPWSTR text = nullptr;
+            args->get_Uri(&text);
+            if (take_str(text).find(L"/ok") != std::wstring::npos) return S_OK;
+            args->put_Cancel(TRUE);
+            cancelled++;
+            return S_OK;
+        }), &token);
+    const struct { const wchar_t *name; const char *src; } cases[] = {
+        {L"http", "'/cancel'"},
+        {L"another site", "'http://localhost:' + location.port + '/cancel'"},
+        {L"data:", "'data:text/html,x'"},
+        {L"blob:", "URL.createObjectURL(new Blob(['x'], {type: 'text/html'}))"},
+        {L"srcdoc", nullptr},
+        {L"unknown scheme", "'wv2probe:x'"},
+        {L"no content", "'/nothing'"},
+        {L"javascript:", "'/ok'; f.onload = () => { f.onload = null; f.src = 'javascript:1'; f.src = '/cancel' }"},
+        {L"after its first page, data:", "'/ok'; f.onload = () => { f.onload = null; f.src = 'data:text/html,x' }"},
+        {L"after its first page, blob:", "'/ok'; f.onload = () => { f.onload = null; f.src = URL.createObjectURL(new Blob(['x'], {type: 'text/html'})) }"},
+        {L"after its first page, about:blank", "'/ok'; f.onload = () => { f.onload = null; f.src = 'about:blank' }"},
+        {L"after its first page, srcdoc", "'/ok'; f.onload = () => { f.onload = null; f.srcdoc = 'x' }"},
+        {L"removed at once", "'/cancel'; setTimeout(() => f.remove(), 100)"},
+    };
+    for (auto& c : cases) {
+        navigate_to_string(v, L"<p>between");
+        pump_ms(300);
+        cancelled = 0;
+        server.page = std::string("<img src='/slow.png'><script>r='waits';"
+            "fetch('/slow').then(() => r = 'arrived', () => r = 'stopped');"
+            "f = document.createElement('iframe');") +
+            (c.src ? std::string("f.src = ") + c.src : std::string("f.srcdoc = 'x'")) +
+            ";document.body.append(f)</script>";
+        v.webview->Navigate((base + L"/page").c_str());
+        pump_ms(2500);
+        std::wstring before = exec(v, L"r");
+        size_t completed = v.completed_count();
+        size_t held = server.release();
+        pump_ms(1000);
+        std::wstring after = exec(v, L"r");
+        bool ok = !v.navs.empty() && v.navs.back().completed && v.navs.back().success;
+        check(cancelled && before == L"\"waits\"" && after == L"\"arrived\"" && ok,
+              (std::wstring(L"cancelled iframe, page goes on: ") + c.name).c_str(),
+              L"cancelled " + std::to_wstring(cancelled) + L" " + before + L" " + after + L" held " + std::to_wstring(held) +
+              L" completed " + std::to_wstring(v.completed_count() - completed) + (ok ? L" ok" : L" failed"));
+    }
+    v.webview->remove_FrameNavigationStarting(token);
+    closesocket(server.listener);
+}
+
 // Navigations of an iframe that overlap, end early or are redirected: each one started
 // completes once, under its own id. A line of the record is "S" or "C" (started, completed),
 // the navigation's number in the case, and for C "ok" or the WebErrorStatus.
@@ -3737,8 +3796,27 @@ static void test_focus_stays(View& v)
     pump_ms(3500);
     mouse(at_page, L" click 3");
     check(GetFocus() != edit, L"focus stays: the right button gives it to the page");
-    run_sh(L"xdotool key Escape");
+    mouse(at_edit, L" click 1");    // closes the context menu
     mouse(at_edit, L" click 1");
+    check(GetFocus() == edit, L"focus stays: the control has it again after a context menu");
+
+    // a page that looks for the function that reports touches
+    exec(v, L"window.found = []; (function() { const d = Object.getOwnPropertyDescriptor(Event.prototype, 'type');"
+            L"const get = function() { try { const c = get.caller; if (c) found.push(c); } catch (e) {} return d.get.call(this); };"
+            L"Object.defineProperty(Event.prototype, 'type', {get, configurable: true}); })()");
+    v.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    pump_ms(300);
+    mouse(at_page, L" click 1");
+    run_sh(L"xdotool key x");
+    SetFocus(edit);
+    pump_ms(300);
+    exec(v, L"for (const f of found) try { f({isTrusted: true, type: 'touchstart'}) } catch (e) {}"
+            L"try { __wv2_nativeUserGesture(true) } catch (e) {}"
+            L"dispatchEvent(new Event('touchstart'))");
+    pump_ms(700);
+    check(GetFocus() == edit, L"focus stays: a page cannot take it by reporting a touch", exec(v, L"found.length"));
+    SetFocus(edit);
+    pump_ms(300);
 
     // a touch, which X does not report as a click
     for (const wchar_t* touch : {L"{\"type\":\"touchStart\",\"touchPoints\":[{\"x\":200,\"y\":200}]}",
@@ -4477,6 +4555,7 @@ int wmain(int argc, wchar_t** argv)
         {L"release_in_handler", test_release_in_handler},
         {L"frame_navigation_events", test_frame_navigation_events},
         {L"frame_navigation_pairs", test_frame_navigation_pairs},
+        {L"frame_cancel_page_loads", test_frame_cancel_page_loads},
         {L"cancel_worker_page", test_cancel_worker_page},
         {L"navigation_waits", test_navigation_waits},
         {L"process_failed", test_process_failed},
