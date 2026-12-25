@@ -377,7 +377,7 @@ HRESULT permission_args_create( const WCHAR *uri, COREWEBVIEW2_PERMISSION_KIND k
         void (*done)( void *, COREWEBVIEW2_PERMISSION_STATE, BOOL, BOOL ), void *context,
         ICoreWebView2PermissionRequestedEventArgs **out );
 void permission_args_complete( ICoreWebView2PermissionRequestedEventArgs *iface );
-BOOL download_path_taken( struct list *downloads, const WCHAR *path );
+BOOL download_path_taken( struct list *downloads, INT64 id, const WCHAR *path );
 HRESULT download_starting_args_create( struct host *host, UINT view, struct list *downloads, INT64 id,
         const WCHAR *uri, const WCHAR *suggested_name, const WCHAR *full_path, INT64 total_bytes,
         const WCHAR *mime_type, const WCHAR *content_disposition,

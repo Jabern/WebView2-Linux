@@ -696,12 +696,13 @@ static void download_starting_completion_done( struct completion *completion )
     ICoreWebView2DownloadStartingEventArgs_Release( &args->iface );
 }
 
-/* Whether a download that goes on writes to the file, which may not be there yet */
-BOOL download_path_taken( struct list *downloads, const WCHAR *path )
+/* Whether another download that goes on writes to the file, which may not be there yet */
+BOOL download_path_taken( struct list *downloads, INT64 id, const WCHAR *path )
 {
     struct download_operation *op;
     LIST_FOR_EACH_ENTRY( op, downloads, struct download_operation, entry )
-        if (op->state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS && op->result_path && !wcsicmp( op->result_path, path ))
+        if (op->id != id && (op->state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS ||
+             op->interrupt_reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED) && op->result_path && !wcsicmp( op->result_path, path ))
             return TRUE;
     return FALSE;
 }
@@ -738,7 +739,7 @@ HRESULT download_starting_args_create( struct host *host, UINT view, struct list
     op->total_bytes = total_bytes;
     op->state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
     op->interrupt_reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
-    op->can_resume = TRUE;
+    op->can_resume = FALSE;
     event_list_init( &op->bytes_received_changed );
     event_list_init( &op->estimated_end_time_changed );
     event_list_init( &op->state_changed );
@@ -750,6 +751,17 @@ HRESULT download_starting_args_create( struct host *host, UINT view, struct list
     }
     if (downloads)
     {
+        struct download_operation *old, *next;
+        /* a download that is resumed has a new operation, and the old one hears no more of it */
+        LIST_FOR_EACH_ENTRY_SAFE( old, next, downloads, struct download_operation, entry )
+        {
+            if (old->id != id) continue;
+            op->interrupt_reason = old->interrupt_reason;
+            op->received_bytes = old->received_bytes;
+            list_remove( &old->entry );
+            old->registered = FALSE;
+            old->owner_list = NULL;
+        }
         op->owner_list = downloads;
         list_add_tail( downloads, &op->entry );
         op->registered = TRUE;

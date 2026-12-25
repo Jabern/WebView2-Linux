@@ -64,6 +64,10 @@ documentation. Fixes are welcome; each item says what an application would notic
   one, that can activate it.
 - Downloads in windows a page opens by itself go to the Linux user's Downloads folder, not to
   `DefaultDownloadFolderPath`. An InPrivate WebView has a download folder of its own.
+- After a download broke off and was resumed, its file keeps the name; Edge gives it a new one, such as
+  `file (1).txt`.
+- On a slow or very busy machine an iframe of another site rarely has no `chrome.webview` and answers no
+  `ExecuteScript` until it is loaded again.
 - While a download runs, an empty file has its name; it stays if the browser ends first. A folder that
   cannot be written to means the Downloads folder.
 - "Save image as" and "Save link as" ask the server again, without a referrer: a site can refuse that,

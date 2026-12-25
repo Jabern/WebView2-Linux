@@ -1071,9 +1071,9 @@ static const WCHAR *download_name_extension( const WCHAR *name )
 
 /* A file in the folder that is not there yet. With reserve it is made, empty: no other download, of
  * this or another application, gets the name. */
-static WCHAR *download_free_path( struct webview *webview, const WCHAR *folder, const WCHAR *suggested, BOOL reserve )
+static WCHAR *download_free_path( struct webview *webview, INT64 id, const WCHAR *folder, const WCHAR *suggested, BOOL reserve )
 {
-    static const WCHAR *devices[] = { L"con", L"prn", L"aux", L"nul", L"com", L"lpt" };
+    static const WCHAR *devices[] = { L"con", L"prn", L"aux", L"nul", L"com", L"lpt", L"conin$", L"conout$" };
     WCHAR *name, *path, *p;
     const WCHAR *ext, *sep;
     size_t len = wcslen( folder ), size;
@@ -1085,8 +1085,8 @@ static WCHAR *download_free_path( struct webview *webview, const WCHAR *folder, 
     for (i = 0; i < ARRAY_SIZE(devices); i++)
     {
         /* "NUL.txt" is no file on Windows, nor is "COM1" */
-        size_t end = i < 4 ? 3 : 4;
-        if (wcsnicmp( name, devices[i], 3 ) || (i >= 4 && !(name[3] >= '0' && name[3] <= '9'))) continue;
+        size_t digit = i == 4 || i == 5, end = wcslen( devices[i] ) + digit;
+        if (wcsnicmp( name, devices[i], end - digit ) || (digit && !(name[3] >= '0' && name[3] <= '9'))) continue;
         if (name[end] && name[end] != '.' && name[end] != ' ') continue;
         *name = '_';
         wcscpy( name + 1, suggested );
@@ -1121,7 +1121,7 @@ static WCHAR *download_free_path( struct webview *webview, const WCHAR *folder, 
                 GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) i = 10000;   /* there can be none */
         }
         else if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES &&
-                 !download_path_taken( &webview->downloads, path )) break;
+                 !download_path_taken( &webview->downloads, id, path )) break;
     }
     free( name );
     if (i < 10000) return path;
@@ -1130,7 +1130,7 @@ static WCHAR *download_free_path( struct webview *webview, const WCHAR *folder, 
 }
 
 /* Where a download goes unless the application says otherwise: the profile's folder */
-static WCHAR *download_default_path( struct webview *webview, const WCHAR *suggested, BOOL reserve )
+static WCHAR *download_default_path( struct webview *webview, INT64 id, const WCHAR *suggested, BOOL reserve )
 {
     ICoreWebView2Profile *profile = NULL;
     WCHAR *folder = NULL, *path = NULL;
@@ -1140,13 +1140,13 @@ static WCHAR *download_default_path( struct webview *webview, const WCHAR *sugge
         ICoreWebView2Profile_get_DefaultDownloadFolderPath( profile, &folder );
         ICoreWebView2Profile_Release( profile );
     }
-    if (folder) path = download_free_path( webview, folder, suggested, reserve );
+    if (folder) path = download_free_path( webview, id, folder, suggested, reserve );
     CoTaskMemFree( folder );
     if (path) return path;
     /* that folder cannot be written to, or is on a drive that is gone */
     folder = NULL;
     if (SUCCEEDED(SHGetKnownFolderPath( &FOLDERID_Downloads, KF_FLAG_CREATE, NULL, &folder )) && folder)
-        path = download_free_path( webview, folder, suggested, reserve );
+        path = download_free_path( webview, id, folder, suggested, reserve );
     CoTaskMemFree( folder );
     return path;
 }
@@ -1166,10 +1166,19 @@ static void download_file_end( struct download_file *file )
     free( file );
 }
 
+static struct download_file *download_file_find( struct webview *webview, INT64 id )
+{
+    struct download_file *file;
+    LIST_FOR_EACH_ENTRY( file, &webview->download_files, struct download_file, entry )
+        if (file->id == id) return file;
+    return NULL;
+}
+
 static void download_file_add( struct webview *webview, INT64 id, const WCHAR *path )
 {
     DWORD len = GetFullPathNameW( path, 0, NULL, NULL );
-    struct download_file *file;
+    struct download_file *file = download_file_find( webview, id );
+    if (file) download_file_end( file );   /* resumed, with a new name */
     if (!len || !(file = malloc( sizeof(*file) + len * sizeof(WCHAR) ))) return;
     if (GetFullPathNameW( path, len, file->path, NULL ) >= len)
     {
@@ -1180,14 +1189,6 @@ static void download_file_add( struct webview *webview, INT64 id, const WCHAR *p
     list_add_tail( &webview->download_files, &file->entry );
 }
 
-static struct download_file *download_file_find( struct webview *webview, INT64 id )
-{
-    struct download_file *file;
-    LIST_FOR_EACH_ENTRY( file, &webview->download_files, struct download_file, entry )
-        if (file->id == id) return file;
-    return NULL;
-}
-
 static void download_reply( struct pending_reply *pending, BOOL cancel, BOOL handled, const WCHAR *result_path )
 {
     struct msg_writer w;
@@ -1195,10 +1196,11 @@ static void download_reply( struct pending_reply *pending, BOOL cancel, BOOL han
     char *unix_path = NULL;
     BOOL reserved = FALSE;
 
+    if (pending->webview->closed) cancel = TRUE;   /* no file for it any more */
     if (!cancel && result_path && download->default_path && !wcscmp( result_path, download->default_path ) &&
         !download->dialog)
     {
-        WCHAR *path = download_default_path( pending->webview, download->suggested, TRUE );
+        WCHAR *path = download_default_path( pending->webview, download->id, download->suggested, TRUE );
         if (path && (unix_path = download_unix_path( path )))
         {
             download_file_add( pending->webview, download->id, path );
@@ -1256,7 +1258,7 @@ static void download_starting_requested( struct webview *webview, const struct m
 
     /* the browser's is a Unix path, or only a name */
     free( full_path );
-    path = full_path = download_default_path( webview, suggested, FALSE );
+    path = full_path = download_default_path( webview, id, suggested, FALSE );
 
     if ((pending = calloc( 1, sizeof(*pending) )))
     {

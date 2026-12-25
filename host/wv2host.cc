@@ -777,6 +777,7 @@ struct View {
   std::vector<std::string> crashed_frames;             // name, url...: reported together
   int crashed_reason = 0, crashed_code = 0;
   std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> download_callbacks;
+  std::set<uint32_t> broken_downloads;   // interrupted, not paused: only Resume does something
   // what the user chose "Save as" for in the context menu, and when
   std::map<std::string, std::chrono::steady_clock::time_point> save_as_urls;
   std::map<std::string, uint32_t> frame_ids;       // CefFrame identifier -> our id
@@ -4389,8 +4390,88 @@ static void save_as_chosen(View* v, const std::string& url) {
 }
 
 // The empty files the loader made so that no other download takes the name (UI thread), by view and
-// download
-static std::map<std::pair<uint32_t, uint32_t>, std::string> reserved_files;
+// download. Chromium writes to a file of its own beside it until the download is complete.
+struct ReservedFile {
+  std::string path;
+  std::string moved_from;   // the download is broken off: what there is of it was here, and is at path
+  dev_t dev = 0;            // and is this file
+  ino_t ino = 0;
+};
+static std::map<std::pair<uint32_t, uint32_t>, ReservedFile> reserved_files;
+static std::set<std::pair<uint32_t, uint32_t>> asked_downloads;   // the loader has not answered yet
+
+static void remove_if_empty(const std::string& path) {
+  struct stat info;
+  if (!lstat(path.c_str(), &info) && S_ISREG(info.st_mode) && !info.st_size) unlink(path.c_str());
+}
+
+// Never over another file. Some file systems, such as NFS, only know the second way
+static bool rename_to_free_name(const std::string& from, const std::string& to) {
+  if (!renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE)) return true;
+  if (errno != EINVAL && errno != ENOSYS) return false;
+  return !link(from.c_str(), to.c_str()) && !unlink(from.c_str());
+}
+
+// What there is of a broken-off download gets the name the application knows; without anything the
+// name is free again
+static void download_part_show(std::pair<uint32_t, uint32_t> key, const std::string& part) {
+  auto it = reserved_files.find(key);
+  if (it == reserved_files.end() || !it->second.moved_from.empty()) return;
+  struct stat info;
+  const std::string& path = it->second.path;
+  if (!part.empty() && part != path && !lstat(path.c_str(), &info) && S_ISREG(info.st_mode) && !info.st_size &&
+      !lstat(part.c_str(), &info) && S_ISREG(info.st_mode) && !rename(part.c_str(), path.c_str())) {
+    it->second.moved_from = part;
+    it->second.dev = info.st_dev;
+    it->second.ino = info.st_ino;
+    return;
+  }
+  remove_if_empty(path);
+  reserved_files.erase(it);
+}
+
+// Before it is resumed: Chromium looks for the part where it wrote it, and starts again without it.
+// The name stays the download's
+static void download_part_return(std::pair<uint32_t, uint32_t> key) {
+  auto it = reserved_files.find(key);
+  if (it == reserved_files.end()) return;
+  if (it->second.moved_from.empty()) return;
+  int file = -1;
+  if (rename_to_free_name(it->second.path, it->second.moved_from))
+    file = open(it->second.path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+  else
+    hlog("download_part_lost %s errno=%d", it->second.path.c_str(), errno);
+  it->second.moved_from.clear();
+  if (file >= 0) close(file);
+  else reserved_files.erase(it);
+}
+
+// The download gets a new file: the empty one goes, and a part Chromium did not ask for, as it
+// starts some downloads again by itself
+static void download_file_forget(std::pair<uint32_t, uint32_t> key) {
+  auto it = reserved_files.find(key);
+  if (it == reserved_files.end()) return;
+  const ReservedFile& f = it->second;
+  struct stat info;
+  if (f.moved_from.empty()) remove_if_empty(f.path);
+  else if (!lstat(f.path.c_str(), &info) && info.st_dev == f.dev && info.st_ino == f.ino) unlink(f.path.c_str());
+  reserved_files.erase(it);
+}
+
+// COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, and whether Chromium can resume such a download
+static int download_reason(cef_download_interrupt_reason_t reason, bool* can_resume) {
+  static const struct { int cef, wv2; bool resume; } reasons[] = {
+    {1, 1, true}, {2, 2, true}, {3, 3, true}, {5, 4, true}, {6, 5, true}, {7, 6, false}, {10, 7, true},
+    {11, 8, false}, {12, 9, false}, {13, 10, true}, {14, 11, true}, {20, 12, true}, {21, 13, true},
+    {22, 14, true}, {23, 15, true}, {24, 16, false}, {30, 17, true}, {31, 18, true}, {33, 19, false},
+    {34, 20, false}, {35, 21, false}, {36, 22, false}, {37, 23, true}, {38, 24, true}, {39, 25, false},
+    {40, 26, false}, {41, 27, true}, {50, 29, true},
+  };
+  for (const auto& r : reasons)
+    if (r.cef == (int)reason) { *can_resume = r.resume; return r.wv2; }
+  *can_resume = false;
+  return reason == 0 ? 0 : 12;
+}
 
 // Whether the user chose "Save as" for a download that starts now. A choice nothing came of is not
 // to count for a later download of the address
@@ -13708,6 +13789,9 @@ class Client : public CefClient,
     // always asked: the loader knows the profile's folder, and Windows' names for it
     std::string full_path = item->GetFullPath().ToString();
     if (full_path.empty()) full_path = suggested_name.ToString();
+    // resumed, or started again by Chromium: it gets a new file
+    download_file_forget({view_, item->GetId()});
+    asked_downloads.insert({view_, item->GetId()});
     request_async_ui(make_msg(WV2_DOWNLOAD_STARTING, view_, 0,
                               {std::to_string(item->GetId()), item->GetURL().ToString(), suggested_name.ToString(),
                                full_path, std::to_string((long long)item->GetTotalBytes()),
@@ -13716,13 +13800,15 @@ class Client : public CefClient,
                      [callback, view = view_, id = item->GetId()](const Msg& reply) {
                        hlog("download_answer id=%u cancel=%d dialog=%d path=%s", id, (int)reply.num(0), (int)reply.num(3),
                             reply.str(2).c_str());
-                       if (reply.num(0) != 0) return;  // cancel: the callback is dropped without Continue
+                       const bool over = !asked_downloads.erase({view, id});   // cancelled meanwhile
+                       if (over && reply.num(4)) remove_if_empty(reply.str(2));
+                       if (over || reply.num(0) != 0) return;  // cancel: the callback is dropped without Continue
                        std::string path = reply.str(2);
                        if (path.empty() || path[0] != '/') {   // Chromium would write to a folder of its own
                          hlog("download_path_unusable %s", path.c_str());
                          return;
                        }
-                       if (reply.num(4)) reserved_files[{view, id}] = path;
+                       if (reply.num(4)) reserved_files[{view, id}] = {path, "", 0, 0};
                        callback->Continue(CefString(path.c_str()), reply.num(3) != 0);
                      });
     return true;
@@ -13732,21 +13818,26 @@ class Client : public CefClient,
                          CefRefPtr<CefDownloadItemCallback> callback) override {
     if (!item) return;
     // also when the WebView is closed by now
-    auto reserved = reserved_files.find({view_, item->GetId()});
-    if (reserved != reserved_files.end() && (item->IsComplete() || item->IsCanceled())) {
-      struct stat info;
-      if (item->IsCanceled() && !lstat(reserved->second.c_str(), &info) && S_ISREG(info.st_mode) && !info.st_size)
-        unlink(reserved->second.c_str());
+    const std::pair<uint32_t, uint32_t> key{view_, item->GetId()};
+    const bool ended = item->IsComplete() || item->IsCanceled();
+    auto reserved = reserved_files.find(key);
+    if (ended) asked_downloads.erase(key);
+    if (reserved != reserved_files.end() && ended) {
+      if (item->IsCanceled()) remove_if_empty(reserved->second.path);
       reserved_files.erase(reserved);
     }
+    if (item->IsInterrupted()) download_part_show(key, item->GetFullPath().ToString());
     View* v = view();
     if (!v) return;
     if (callback) v->download_callbacks[item->GetId()] = callback;
-    int state = item->IsComplete() ? 2 : (item->IsCanceled() || item->IsInterrupted()) ? 1 : 0;
-    int interrupt = 0;
-    if (item->IsCanceled()) interrupt = 26;
-    else if (item->IsInterrupted()) interrupt = 12;
-    bool can_resume = !(item->IsComplete() || item->IsCanceled());
+    const bool paused = !ended && !item->IsInterrupted() && item->IsPaused();
+    int state = item->IsComplete() ? 2 : (item->IsCanceled() || item->IsInterrupted() || paused) ? 1 : 0;
+    bool can_resume = false;
+    // (a resumed download keeps the reason, as on Edge)
+    int interrupt = item->IsCanceled() ? 26 : paused ? 28 : download_reason(item->GetInterruptReason(), &can_resume);
+    can_resume = paused || (item->IsInterrupted() && can_resume);
+    if (item->IsInterrupted()) v->broken_downloads.insert(item->GetId());
+    else v->broken_downloads.erase(item->GetId());
     if (state) hlog("download_end view=%u id=%u state=%d reason=%d bytes=%lld path=%s", view_, item->GetId(), state,
                     (int)item->GetInterruptReason(), (long long)item->GetReceivedBytes(), item->GetFullPath().ToString().c_str());
     send_msg(make_msg(WV2_DOWNLOAD_UPDATED, view_, 0,
@@ -13754,7 +13845,7 @@ class Client : public CefClient,
          std::to_string((long long)item->GetReceivedBytes()),
          std::to_string((long long)item->GetTotalBytes()), std::to_string(interrupt),
          item->GetFullPath().ToString(), can_resume ? "1" : "0"}));
-    if (item->IsComplete() || item->IsCanceled() || item->IsInterrupted())
+    if (ended || (item->IsInterrupted() && !can_resume))
       v->download_callbacks.erase(item->GetId());
   }
 
@@ -16559,9 +16650,14 @@ static void handle_msg(Msg m) {
       int action = static_cast<int>(m.num(1));
       auto cb = v->download_callbacks.find(id);
       if (cb != v->download_callbacks.end() && cb->second) {
-        if (action == 0) cb->second->Cancel();
-        else if (action == 1) cb->second->Pause();
-        else if (action == 2) cb->second->Resume();
+        const bool broken = v->broken_downloads.count(id);
+        if (action == 0 && !broken) cb->second->Cancel();
+        else if (action == 1 && !broken) cb->second->Pause();
+        else if (action == 2) {
+          if (broken) download_part_return({m.view, id});
+          v->broken_downloads.erase(id);
+          cb->second->Resume();
+        }
       }
       break;
     }

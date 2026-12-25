@@ -5,6 +5,13 @@
 - The first click on a drop-down list in a page that does not have the keyboard opens the list, and it
   stays. It was closed at once, since v0.2.1. A page no longer believes to have the focus because the
   mouse pointer is over it.
+- A download whose connection breaks can be resumed: `Resume` asks for the rest and `DownloadStarting`
+  is raised again, with a new operation. Until then what there is of the file is at `ResultFilePath`,
+  where an empty file was left before.
+- `CanResume` is FALSE while a download goes on, `InterruptReason` gives the reason instead of always
+  `NETWORK_FAILED`, and a paused download is `INTERRUPTED` with `USER_PAUSED`.
+- No empty file is left when an application answers `DownloadStarting` after the WebView was closed or
+  the download was cancelled.
 
 ## v0.2.2
 

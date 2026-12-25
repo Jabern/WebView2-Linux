@@ -4770,6 +4770,220 @@ static void test_download_paths(View& v)
     wv4->Release();
 }
 
+// 300000 of 1000000 bytes, then the connection breaks; the next request for the path is answered
+// unless broken_server_silent.
+// "/norange" cannot give the rest of a file
+static volatile LONG broken_server_silent;
+static char broken_file_byte(int at) { return (char)(at * 7 % 251); }
+static DWORD WINAPI broken_server_thread(void* param)
+{
+    TinyServer* server = (TinyServer*)param;
+    const int total = 1000000;
+    std::string all(total, 0);
+    for (int i = 0; i < total; i++) all[i] = broken_file_byte(i);
+    for (;;) {
+        SOCKET c = accept(server->listener, nullptr, nullptr);
+        if (c == INVALID_SOCKET) return 0;
+        std::string req;
+        char buf[4096];
+        while (req.find("\r\n\r\n") == std::string::npos) {
+            int got = recv(c, buf, sizeof(buf), 0);
+            if (got <= 0) break;
+            req.append(buf, got);
+        }
+        const std::string line = req.substr(0, req.find("\r\n"));
+        if (req.empty() || line.find("range") == std::string::npos) { closesocket(c); continue; }
+        const bool ranges = line.find("/range") != std::string::npos, first = server->find(line).empty();
+        EnterCriticalSection(&server->cs);
+        server->requests.push_back(req.substr(0, req.find("\r\n\r\n")));
+        LeaveCriticalSection(&server->cs);
+        if (broken_server_silent) {
+            linger reset = {1, 0};
+            setsockopt(c, SOL_SOCKET, SO_LINGER, (char*)&reset, sizeof(reset));
+            closesocket(c);
+            continue;
+        }
+        const size_t range = req.find("bytes=");
+        const int start = ranges && range != std::string::npos ? atoi(req.c_str() + range + 6) : 0;
+        std::string head = start ? "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + std::to_string(start) + "-999999/1000000\r\n"
+                                 : "HTTP/1.1 200 OK\r\n";
+        if (ranges) head += "Accept-Ranges: bytes\r\nETag: \"a\"\r\nLast-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\n";
+        head += "Content-Type: text/plain\r\nContent-Disposition: attachment; filename=" + std::string(ranges ? "range" : "norange") +
+                ".txt\r\nConnection: close\r\nContent-Length: " + std::to_string(total - start) + "\r\n\r\n";
+        send(c, head.data(), (int)head.size(), 0);
+        if (first) {
+            send(c, all.data(), 300000, 0);
+            Sleep(4000);
+            linger reset = {1, 0};
+            setsockopt(c, SOL_SOCKET, SO_LINGER, (char*)&reset, sizeof(reset));
+        } else {
+            for (int at = start; at < total;) {
+                int sent = send(c, all.data() + at, total - at, 0);
+                if (sent <= 0) break;
+                at += sent;
+            }
+            shutdown(c, SD_SEND);
+            while (recv(c, buf, sizeof(buf), 0) > 0) {}
+        }
+        closesocket(c);
+    }
+}
+
+// A download whose connection breaks halfway: what there is of it has its name, and it can be resumed
+static void test_broken_downloads(View& v)
+{
+    static TinyServer server;
+    ICoreWebView2_4* wv4 = nullptr;
+    ICoreWebView2_13* wv13 = nullptr;
+    ICoreWebView2Profile* profile = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_4, (void**)&wv4);
+    v.webview->QueryInterface(IID_ICoreWebView2_13, (void**)&wv13);
+    if (wv13) wv13->get_Profile(&profile);
+    if (!wv4 || !profile || !tiny_server_start(server, broken_server_thread)) { check(false, L"broken download: interfaces, server"); return; }
+    LPWSTR text = nullptr;
+    profile->get_DefaultDownloadFolderPath(&text);
+    const std::wstring before = take_str(text), base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring folder = std::wstring(temp) + L"wv2_behavior_test_broken_" + std::to_wstring(GetTickCount64());
+    CreateDirectoryW(folder.c_str(), nullptr);
+    profile->put_DefaultDownloadFolderPath(folder.c_str());
+    std::vector<ICoreWebView2DownloadOperation*> ops;
+    std::wstring own;
+    EventRegistrationToken token = {};
+    wv4->add_DownloadStarting(Handler<ICoreWebView2DownloadStartingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) {
+            ICoreWebView2DownloadOperation* op = nullptr;
+            args->get_DownloadOperation(&op);
+            args->put_Handled(TRUE);
+            if (!own.empty()) args->put_ResultFilePath(own.c_str());
+            ops.push_back(op);
+            return S_OK;
+        }), &token);
+    auto state_of = [](ICoreWebView2DownloadOperation* op) {
+        COREWEBVIEW2_DOWNLOAD_STATE state;
+        op->get_State(&state);
+        return state;
+    };
+    // state, reason, CanResume
+    auto shown = [&](ICoreWebView2DownloadOperation* op) {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason;
+        BOOL can = FALSE;
+        op->get_InterruptReason(&reason);
+        op->get_CanResume(&can);
+        return std::to_wstring(state_of(op)) + L" " + std::to_wstring(reason) + L" " + std::to_wstring(can);
+    };
+    auto path_of = [](ICoreWebView2DownloadOperation* op) { LPWSTR p = nullptr; op->get_ResultFilePath(&p); return take_str(p); };
+    // the names and sizes in the folder; Edge also keeps where a file is from
+    auto files = [&] {
+        std::wstring all;
+        for (const std::wstring& name : files_in(folder))
+            if (name.find(L"Zone.Identifier") == std::wstring::npos)
+                all += L"[" + name + L" " + std::to_wstring(file_size(folder + L"\\" + name)) + L"]";
+        return all;
+    };
+    auto start = [&](const wchar_t* path) {
+        const size_t count = ops.size();
+        navigate_to_string(v, L"<a id=a href='" + base + path + L"'>x</a>");
+        exec(v, L"a.click()");
+        wait_until([&] { return ops.size() > count; }, 5000);
+        if (ops.size() > count) return ops.back();
+        check(false, L"broken download: starts", path);
+        return (ICoreWebView2DownloadOperation*)nullptr;
+    };
+    auto broken = [&](ICoreWebView2DownloadOperation* op) {
+        wait_until([&] { return state_of(op) != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS; }, 8000);
+        pump_ms(300);
+    };
+    auto whole = [&](const std::wstring& path) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        std::string data(1000001, 0);
+        DWORD got = 0;
+        ReadFile(file, data.data(), (DWORD)data.size(), &got, nullptr);
+        CloseHandle(file);
+        bool same = got == 1000000;
+        for (DWORD i = 0; same && i < got; i++) same = data[i] == broken_file_byte(i);
+        return same;
+    };
+
+    if (ICoreWebView2DownloadOperation* op = start(L"/range?1")) {
+        check(shown(op) == L"0 0 0", L"broken download: one that goes on is not to be resumed", shown(op));
+        broken(op);
+        check(shown(op) == L"1 12 1", L"broken download: interrupted, and can be resumed", shown(op));
+        check(files() == L"[range.txt 300000]" && path_of(op) == folder + L"\\range.txt",
+              L"broken download: what there is of it has its name", files() + path_of(op));
+        op->Cancel();
+        op->Pause();
+        pump_ms(500);
+        check(shown(op) == L"1 12 1" && files() == L"[range.txt 300000]", L"broken download: Cancel and Pause change nothing", shown(op) + files());
+        op->Resume();
+        wait_until([&] { return ops.back() != op && state_of(ops.back()) != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS; }, 8000);
+        pump_ms(300);
+        check(ops.back() != op && shown(ops.back()) == L"2 12 0" && shown(op) == L"0 12 0",
+              L"broken download: resumed with a new operation", shown(ops.back()) + L", the old one " + shown(op));
+        const std::wstring all = files(), request = widen(server.find("GET /range?1"));
+        check(whole(path_of(ops.back())) && all.find(L'[') == all.rfind(L'['), L"broken download: resumed, one whole file", all + path_of(ops.back()));
+        check(request.find(L"bytes=300000-") != std::wstring::npos, L"broken download: only the rest is asked for", request);
+        DeleteFileW(path_of(ops.back()).c_str());
+    }
+    if (ICoreWebView2DownloadOperation* op = start(L"/norange?2")) {
+        broken(op);
+        check(shown(op) == L"1 12 1" && files().empty(), L"broken download: nothing is left if the rest cannot be asked for", shown(op) + files());
+        op->Resume();
+        wait_until([&] { return ops.back() != op && state_of(ops.back()) != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS; }, 8000);
+        pump_ms(300);
+        check(whole(path_of(ops.back())), L"broken download: resumed from its start", files());
+        DeleteFileW(path_of(ops.back()).c_str());
+    }
+    if (ICoreWebView2DownloadOperation* op = start(L"/range?twice")) {
+        broken(op);
+        broken_server_silent = TRUE;
+        op->Resume();
+        pump_ms(3000);
+        op = ops.back();
+        // (Edge 116 names "range (1).txt" here, which is not there)
+        check(shown(op) == L"1 12 1" && path_of(op) == folder + L"\\range.txt" && files() == L"[range.txt 300000]",
+              L"broken download: broken again, with its name", shown(op) + files() + path_of(op));
+        broken_server_silent = FALSE;
+        op->Resume();
+        wait_until([&] { return state_of(ops.back()) == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED; }, 8000);
+        pump_ms(300);
+        check(whole(path_of(ops.back())), L"broken download: resumed the second time", files());
+        for (const std::wstring& name : files_in(folder)) DeleteFileW((folder + L"\\" + name).c_str());
+    }
+    own = folder + L"\\own.txt";
+    if (ICoreWebView2DownloadOperation* op = start(L"/range?own")) {
+        broken(op);
+        check(path_of(op) == own && files() == L"[own.txt 300000]", L"broken download: at the application's path", files() + path_of(op));
+        own = L"";
+        op->Resume();
+        op->Cancel();
+        pump_ms(2500);
+        check(shown(ops.back()) == L"1 26 0" && files().empty(), L"broken download: cancelled at once after Resume", shown(ops.back()) + files());
+        for (const std::wstring& name : files_in(folder)) DeleteFileW((folder + L"\\" + name).c_str());
+    }
+    if (ICoreWebView2DownloadOperation* op = start(L"/range?3")) {
+        pump_ms(500);
+        op->Pause();
+        wait_until([&] { return shown(op) == L"1 28 1"; }, 1000);
+        const std::wstring paused = shown(op);
+        op->Resume();
+        wait_until([&] { return shown(op) == L"0 0 0"; }, 1000);
+        check(paused == L"1 28 1" && shown(op) == L"0 0 0", L"broken download: paused and resumed, not broken", paused + L", " + shown(op));
+        op->Cancel();
+        broken(op);
+        check(shown(op) == L"1 26 0" && files().empty(), L"broken download: cancelled", shown(op) + files());
+    }
+    wv4->remove_DownloadStarting(token);
+    for (auto op : ops) op->Release();
+    profile->put_DefaultDownloadFolderPath(before.c_str());
+    for (const std::wstring& name : files_in(folder)) DeleteFileW((folder + L"\\" + name).c_str());
+    RemoveDirectoryW(folder.c_str());
+    profile->Release();
+    wv13->Release();
+    wv4->Release();
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -4824,6 +5038,7 @@ int wmain(int argc, wchar_t** argv)
         {L"focus_two_windows", test_focus_two_windows},
         {L"focus_stays", test_focus_stays},
         {L"download_paths", test_download_paths},
+        {L"broken_downloads", test_broken_downloads},
         {L"user_settings", test_user_settings},
         {L"cross_site_frames", test_cross_site_frames},
         {L"close_while_waited_on", test_close_while_waited_on},
