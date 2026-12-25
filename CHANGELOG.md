@@ -8,6 +8,8 @@
   application's own pixels. The context menu, the extension bar and extension popups grow with it. At
   100 % pages are as before. A program reads the scale when it starts, and an application's own
   `--force-device-scale-factor` counts instead.
+- A page that is on the screen again, or was painted over, is drawn anew: rarely, one stayed black after
+  its window was minimized and restored.
 - `BoundsMode` is applied: with `USE_RASTERIZATION_SCALE`, `Bounds` are in units of the page.
 - The loader and the browser host have to be of the same version, as always; the protocol is a new one.
 - Items an application adds to the context menu can be chosen. They were always shown as disabled, and never

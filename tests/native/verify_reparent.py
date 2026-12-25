@@ -152,6 +152,29 @@ class X:
         self.paint_over(w)
         return True
 
+    def lose_picture(self, w):
+        """What a restored window can be left with: Chromium's own window black, and then painted over.
+        False if Chromium has no window of its own, without a GPU"""
+        browser = self.tree(w)[1]
+        inner = self.tree(browser[0])[1] if browser else []
+        g = self.geometry(inner[0]) if inner else None
+        if not g:
+            return False
+        self.paint_over(w)      # (declares the functions used here)
+        time.sleep(1.5)
+        for _ in range(3):      # a late frame of the page may come after it
+            gc = self.lib.XCreateGC(self.dpy, inner[0], 0, None)
+            self.lib.XSetForeground(self.dpy, gc, 0xff000000)
+            self.lib.XFillRectangle(self.dpy, inner[0], gc, 0, 0, g[2], g[3])
+            self.lib.XFreeGC(self.dpy, gc)
+            self.lib.XSync(self.dpy, 0)
+            time.sleep(0.8)
+            self.was_black = self.center_pixel(w)
+            if self.was_black == (0, 0, 0):
+                break
+        self.paint_over(w)
+        return True
+
     def geometry(self, w):
         a = Attr()
         if not self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)):
@@ -293,6 +316,13 @@ def main() -> int:
                 green, px = shows(1.4)
                 check(painted and green, f"{name}: the page shows again when painted over right after it drew",
                       f"painted {painted} pixel {px}")
+            lost = green and name == "float" and x.lose_picture(child)
+            if name == "float" and not lost:
+                print("SKIP float: a lost picture, Chromium has no window of its own")
+            if lost:
+                check(x.was_black == (0, 0, 0), f"{name}: the page's picture is lost", f"pixel {x.was_black}")
+                green, px = shows(2)
+                check(green, f"{name}: the page is drawn again when its picture was lost", f"pixel {px}")
             # mapped is not enough: its shapes must leave all of it (it is inside its parents here)
             g = x.geometry(child) if child else None
             full = g[2] * g[3] if g else -1

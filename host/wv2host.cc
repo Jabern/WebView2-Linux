@@ -15786,7 +15786,9 @@ static void resize_view(uint32_t view_id, int w, int h) {
 // not draw at that time, have the server copy the page again. Something painted right after
 // Chromium drew looks like the server's own copy, so what was drawn is copied once more later.
 // Without a GPU Chromium has no window of its own and draws in the browser's: anything drawn there
-// may be over the page, so once it is still, Chromium is asked to draw it again.
+// may be over the page, so once it is still, Chromium is asked to draw it again. It is asked with a
+// GPU too when the page is on the screen again and after something was painted over it: what
+// Chromium drew before the server had made its window anew is lost, and the copies are black then.
 struct PageWindow {
   uint32_t view = 0;
   std::map<::Window, Damage> inner;                      // Chromium's
@@ -15796,6 +15798,7 @@ struct PageWindow {
   int left = 0, top = 0, right = 0, bottom = 0;          // to copy once more
   bool settling = false;
   bool asked = false;                                    // Chromium, to draw again
+  bool draw_again = false;                               // to ask it once the page is still
   Time answered = 0;
   std::chrono::steady_clock::time_point changed, since, covered, asked_at;
 };
@@ -15862,6 +15865,8 @@ static void page_settle(::Window win) {
   p.settling = false;
   hlog("page_settle view=%u", p.view);
   page_copy(win, p, p.left, p.top, p.right, p.bottom);
+  if (p.draw_again && !p.inner.empty()) page_draw_again(win, p);
+  p.draw_again = false;
 }
 
 static void page_changed(::Window win, PageWindow& p, int left, int top, int right, int bottom) {
@@ -15915,7 +15920,7 @@ static void page_window_watch(uint32_t view, ::Window win) {
   std::lock_guard<std::mutex> lock(page_windows_lock);
   PageWindow& p = page_windows[win];
   p.view = view;
-  XSelectInput(watch_display, win, SubstructureNotifyMask | StructureNotifyMask | FocusChangeMask | EnterWindowMask);
+  XSelectInput(watch_display, win, SubstructureNotifyMask | StructureNotifyMask | FocusChangeMask | EnterWindowMask | VisibilityChangeMask);
   page_no_pointer_focus(win);   // the pointer may be in it already
   if (xi_opcode) {
     unsigned char bits[XIMaskLen(XI_ButtonPress)] = {};
@@ -15986,6 +15991,16 @@ static bool page_window_event(const XEvent& ev) {
     }
     return true;
   }
+  if (ev.type == VisibilityNotify) {
+    // also when its window is restored; it is not told when it goes
+    auto it = page_windows.find(ev.xvisibility.window);
+    if (it == page_windows.end()) return false;
+    if (ev.xvisibility.state == VisibilityFullyObscured) return true;
+    hlog("page_visible view=%u", it->second.view);
+    page_changed(it->first, it->second, 0, 0, 32767, 32767);
+    it->second.draw_again = true;
+    return true;
+  }
   if (ev.type == CreateNotify) {
     auto it = page_windows.find(ev.xcreatewindow.parent);
     if (it != page_windows.end()) page_window_inner(it->second, ev.xcreatewindow.window);
@@ -16029,6 +16044,7 @@ static bool page_window_event(const XEvent& ev) {
   for (const auto& r : p.drawn)
     if (d.timestamp - r.first <= 20 && rect_inside(d.area, r.second)) return true;   // the server's copy, made at once
   page_changed(d.drawable, p, 0, 0, 32767, 32767);
+  p.draw_again = true;
   auto now = std::chrono::steady_clock::now();
   if (now - p.covered < std::chrono::milliseconds(200)) return true;   // page_settle does it
   p.covered = now;

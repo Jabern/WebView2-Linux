@@ -184,7 +184,7 @@ for gpu in "" --disable-gpu; do
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="${WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:-} $gpu" \
         WV2HOST_LOG="$ART/reparent$gpu-host.log" python3 "$HERE/verify_reparent.py" --wine "$WINE" \
         --prefix "$WINEPREFIX" --log "$ART/reparent$gpu.log" > "$ART/reparent$gpu.out" 2>&1 || true
-    grep -E '^FAIL|SUMMARY|^  test:' "$ART/reparent$gpu.out"
+    grep -E '^FAIL|^SKIP|SUMMARY|^  test:' "$ART/reparent$gpu.out"
     if ! grep -q '^REPARENT_RESULT PASS$' "$ART/reparent$gpu.out"; then
         echo "REPARENT TEST FAILED"
         exit 1
