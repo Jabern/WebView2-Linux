@@ -3586,6 +3586,22 @@ static void wheel(View& v, int delta, int modifiers)
     cdp(v, L"Input.dispatchMouseEvent", b);
 }
 
+// This program is not DPI aware: at 150 % Wine enlarges it, and one of its pixels is 1.5 on the screen,
+// where xdotool is. A page's devicePixelRatio is this one too.
+static double screen_scale()
+{
+    static const double scale = [] {
+        DWORD dpi = 0, size = sizeof(dpi);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"LogPixels", RRF_RT_REG_DWORD, nullptr, &dpi, &size) || !dpi) dpi = 96;
+        return dpi / 96.0;
+    }();
+    return scale;
+}
+
+static std::wstring on_screen(int n) { return std::to_wstring((int)(n * screen_scale() + 0.5)); }
+
+static std::wstring move_to(POINT p) { return L"xdotool mousemove " + on_screen(p.x) + L" " + on_screen(p.y); }
+
 // Runs a program of the desktop's, such as xdotool, and waits for it
 static bool run_sh(const std::wstring& command)
 {
@@ -3768,6 +3784,7 @@ static void test_context_menu_items(View& v)
         const size_t at = log.rfind(since);
         return at == std::string::npos ? std::string() : log.substr(at);
     };
+    // x and y on the screen
     auto click = [](int x, int y, int button) {
         run_sh(L"xdotool mousemove " + std::to_wstring(x) + L" " + std::to_wstring(y));
         run_sh(L"xdotool click " + std::to_wstring(button));
@@ -3780,24 +3797,29 @@ static void test_context_menu_items(View& v)
     SetForegroundWindow(v.hwnd);
     POINT at = {200, 100};
     ClientToScreen(v.hwnd, &at);
+    auto open_menu = [&] { run_sh(move_to(at)); run_sh(L"xdotool click 3"); };
+    // a menu's units are as large as a page's
+    auto click_item = [&](int menu_x, int menu_y, int down) {
+        click(menu_x + (int)(60 * screen_scale()), menu_y + (int)(down * screen_scale()), 1);
+    };
     int x = 0, y = 0;
-    click(at.x, at.y, 3);
+    open_menu();
     std::string menu = logged("context_menu_overlay_open");
     auto shown = [&](const char* text) { return menu.find(std::string(" text=") + text + "\n") != std::string::npos; };
     check(shown("Gr\xc3\xb6\xc3\x9f" "e & Ma\xc3\x9f\xe2\x80\xa6 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"),
           L"context menu: the text of the application's item, one & of two");
     check(shown("Print\xe2\x80\xa6") && shown("Back"), L"context menu: no & in the browser's items");
     if (place(menu, &x, &y)) {
-        click(x + 60, y + 40, 1);
+        click_item(x, y, 40);
         check(selected.empty(), L"context menu: a disabled item of the application", selected);
-        click(x + 60, y + 16, 1);
+        click_item(x, y, 16);
     }
     check(selected == L"[own]", L"context menu: the application's item is selected", selected);
     selected.clear();
-    click(at.x, at.y, 3);
+    open_menu();
     if (place(logged("context_menu_overlay_open"), &x, &y)) {
-        click(x + 60, y + 64, 1);
-        if (place(logged("context_menu_overlay_submenu_open"), &x, &y)) click(x + 60, y + 16, 1);
+        click_item(x, y, 64);
+        if (place(logged("context_menu_overlay_submenu_open"), &x, &y)) click_item(x, y, 16);
     }
     check(selected == L"[inner]", L"context menu: an item in the application's submenu is selected", selected);
     run_sh(L"xdotool mousemove 0 0");
@@ -3808,6 +3830,44 @@ static void test_context_menu_items(View& v)
     env->Release();
     v2->Release();
     v11->Release();
+}
+
+// Clicks arrive where the page is seen: in a WebView not at its parent's corner, and in one that
+// its parent cuts off. A unit of the page is a pixel of this program at any scale.
+static void test_mouse_position(View& v)
+{
+    if (!_wgetenv(L"WV2_HEADLESS")) return;   // moves the mouse
+    const wchar_t* page = L"<body style='margin:0;height:3000px;overflow:hidden'><script>window.at='';"
+                          L"addEventListener('mousedown',e=>at=e.clientX+' '+e.clientY)</script></body>";
+    HWND panel = CreateWindowExW(0, L"static", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 30, 50, 400, 300, v.hwnd, nullptr, nullptr, nullptr);
+    navigate_to_string(v, page);
+    SetForegroundWindow(v.hwnd);
+    auto click = [&](HWND parent, POINT p, POINT want, const wchar_t* name) {
+        pump_ms(700);
+        exec(v, L"at=''");
+        ClientToScreen(parent, &p);
+        run_sh(move_to(p) + L" click 1");
+        const std::wstring got = exec(v, L"at");
+        int x = -1000, y = -1000;
+        if (got.size() > 2) swscanf(got.c_str() + 1, L"%d %d", &x, &y);
+        check(abs(x - want.x) <= 1 && abs(y - want.y) <= 1, name, got);
+    };
+    v.controller->put_Bounds(RECT{130, 90, 530, 490});
+    click(v.hwnd, {135, 95}, {5, 5}, L"mouse position: at the page's corner");
+    click(v.hwnd, {500, 460}, {370, 370}, L"mouse position: at its other end");
+    v.controller->put_Bounds(RECT{0, 0, 600, 500});
+    v.controller->put_ParentWindow(panel);
+    click(panel, {5, 5}, {5, 5}, L"mouse position: in a page its parent cuts off");
+    click(panel, {390, 290}, {390, 290}, L"mouse position: just before where it is cut off");
+    exec(v, L"at=''");
+    POINT outside = {410, 200};
+    ClientToScreen(panel, &outside);
+    run_sh(move_to(outside) + L" click 1");
+    check(exec(v, L"at") == L"\"\"", L"mouse position: none from where it is cut off", exec(v, L"at"));
+    run_sh(L"xdotool mousemove 0 0");
+    v.controller->put_ParentWindow(v.hwnd);
+    v.controller->put_Bounds(client_area(v.hwnd));
+    DestroyWindow(panel);
 }
 
 // The click that gives a page the focus opens a drop-down list, which stays: the page does not lose the
@@ -3821,7 +3881,7 @@ static void test_click_opens_list(View& v)
     pump_ms(2000);
     POINT at = {50, 32};
     ClientToScreen(v.hwnd, &at);
-    run_sh(L"xdotool mousemove " + std::to_wstring(at.x) + L" " + std::to_wstring(at.y));
+    run_sh(move_to(at));
     pump_ms(300);
     // The cause: with the pointer in it the page believed to have the focus, which the X server took
     // back when the click gave it the keyboard
@@ -3859,7 +3919,7 @@ static void test_focus_stays(View& v)
     ClientToScreen(v.hwnd, &at_page);
     ClientToScreen(v.hwnd, &at_edit);
     auto mouse = [](POINT p, const wchar_t* then) {
-        run_sh(L"xdotool mousemove " + std::to_wstring(p.x) + L" " + std::to_wstring(p.y) + then);
+        run_sh(move_to(p) + then);
     };
     auto text = [&] { WCHAR t[32] = {}; GetWindowTextW(edit, t, 32); return std::wstring(t); };
     run_sh(L"xdotool mousemove 0 0");
@@ -4022,7 +4082,7 @@ static void test_user_settings(View& v)
             args->put_Response(r); r->Release(); return S_OK; }), &token);
     auto near_to = [](double a, double b) { return a > b - 0.002 && a < b + 0.002; };
     auto zoom = [&] { double z = 0; v.controller->get_ZoomFactor(&z); return z; };
-    auto ratio = [&] { return _wtof(exec(v, L"devicePixelRatio").c_str()); };
+    auto ratio = [&] { return _wtof(exec(v, L"devicePixelRatio").c_str()) / screen_scale(); };
     // what the WebView reports, what the page has, and how many events that took
     auto state = [&](const wchar_t* name, double want, size_t events) {
         wait_until([&]{ return zooms.size() >= events && near_to(zoom(), want) && near_to(ratio(), want); }, 3000);
@@ -4076,7 +4136,7 @@ static void test_user_settings(View& v)
     bool pointer = _wgetenv(L"WV2_HEADLESS") != nullptr;   // not on somebody's desktop
     POINT at = {200, 150};
     ClientToScreen(v.hwnd, &at);
-    std::wstring move = L"xdotool mousemove " + std::to_wstring(at.x) + L" " + std::to_wstring(at.y);
+    std::wstring move = move_to(at);
     const wchar_t* ctrl_wheel = L"xdotool keydown ctrl click 4 keyup ctrl";
     if (pointer) {
         SetForegroundWindow(v.hwnd);
@@ -4099,10 +4159,10 @@ static void test_user_settings(View& v)
             std::wstring setting = on ? L"IsStatusBarEnabled TRUE: " : L"IsStatusBarEnabled FALSE: ";
             v.settings->put_IsStatusBarEnabled(on);
             navigate(v, on ? L"https://a.test/5" : L"https://a.test/51");
-            run_sh(L"xdotool mousemove_relative 0 300");
+            run_sh(L"xdotool mousemove_relative 0 " + on_screen(300));
             pump_ms(1500);
             int before = count_lines(shown);
-            run_sh(L"xdotool mousemove_relative -- 0 -300");
+            run_sh(L"xdotool mousemove_relative -- 0 -" + on_screen(300));
             int hovering = count_lines(shown);
             check(before > 0 && hovering == before + on, (setting + (on ? L"a status bar" : L"no status bar")).c_str(),
                   std::to_wstring(before) + L" windows, then " + std::to_wstring(hovering));
@@ -5129,6 +5189,7 @@ int wmain(int argc, wchar_t** argv)
         {L"navigation_handler_pumps", test_navigation_handler_pumps},
         {L"settings_defaults", test_settings_defaults},
         {L"keyboard_focus", test_keyboard_focus},
+        {L"mouse_position", test_mouse_position},
         {L"click_opens_list", test_click_opens_list},
         {L"context_menu_items", test_context_menu_items},
         {L"focus_two_windows", test_focus_two_windows},

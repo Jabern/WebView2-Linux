@@ -5,6 +5,7 @@
 #include <shlwapi.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <math.h>
 #include <string>
 #include <functional>
 #include <vector>
@@ -17,6 +18,8 @@ __declspec(dllimport) HRESULT WINAPI CreateCoreWebView2EnvironmentWithOptions(
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
 __declspec(dllimport) HRESULT WINAPI GetAvailableCoreWebView2BrowserVersionString(PCWSTR, LPWSTR*);
 }
+
+static double page_ratio = 1;   // devicePixelRatio of the page without zoom
 
 static int g_passes = 0, g_failures = 0;
 static void check(bool ok, const wchar_t* name, const std::wstring& detail = L"")
@@ -1804,6 +1807,11 @@ int wmain(int argc, wchar_t** argv)
 
         RECT orig_bounds = {0, 0, 0, 0};
         ctrl->get_Bounds(&orig_bounds);
+        // 1.5 at 150 %. This program is not DPI aware: a unit of the page is one of its pixels at any
+        // scale. Where the scale is not a whole number Chromium rounds the page up to whole units.
+        page_ratio = _wtof(eval_js(L"window.devicePixelRatio").c_str());
+        if (page_ratio < 0.1) page_ratio = 1;
+        const int rounding = page_ratio == floor(page_ratio) ? 0 : 1;
         RECT new_bounds = {50, 60, 650, 460};
         ctrl->put_Bounds(new_bounds);
         RECT got_bounds = {0, 0, 0, 0};
@@ -1812,7 +1820,9 @@ int wmain(int argc, wchar_t** argv)
         bool bounds_resize_ok = false;
         for (int attempt = 0; attempt < 60; attempt++) {
             viewport = eval_js(L"String(window.innerWidth) + 'x' + String(window.innerHeight)");
-            if (contains(viewport, L"600x400")) { bounds_resize_ok = true; break; }
+            int vw = 0, vh = 0;
+            if (swscanf(viewport.c_str() + (viewport[0] == L'"'), L"%dx%d", &vw, &vh) == 2 &&
+                vw >= 600 && vw <= 600 + rounding && vh >= 400 && vh <= 400 + rounding) { bounds_resize_ok = true; break; }
             pump_ms(50);
         }
         check(got_bounds.left == 50 && got_bounds.top == 60 && got_bounds.right == 650 &&
@@ -1830,7 +1840,10 @@ int wmain(int argc, wchar_t** argv)
         bool zoom_page_ok = false;
         for (int attempt = 0; attempt < 60; attempt++) {
             zoom_view = eval_js(L"String(window.devicePixelRatio) + '|' + String(window.innerWidth) + 'x' + String(window.innerHeight)");
-            if (contains(zoom_view, L"1.5|400x")) { zoom_page_ok = true; break; }
+            double ratio = 0;
+            int zw = 0;
+            if (swscanf(zoom_view.c_str() + (zoom_view[0] == L'"'), L"%lf|%dx", &ratio, &zw) == 2 &&
+                fabs(ratio - 1.5 * page_ratio) < 0.01 && zw >= 400 && zw <= 400 + rounding) { zoom_page_ok = true; break; }
             pump_ms(50);
         }
         check(zreg == S_OK && zh.count == 0 && z0 == 1.0 && z1 == 1.5 && zoom_page_ok,
@@ -4626,7 +4639,7 @@ int wmain(int argc, wchar_t** argv)
                             if (exp_y + pop_h > scr_h) exp_y = std::max(0, scr_h - pop_h);
                             popup_anchor_ok = anc_x == btn_sx && anc_y == btn_sy &&
                                               anc_w == btn_w && anc_h == btn_h &&
-                                              pop_w == 360 && pop_h == 260 &&
+                                              pop_w == (int)lround(360 * page_ratio) && pop_h == (int)lround(260 * page_ratio) &&
                                               pop_x == exp_x && pop_y == exp_y &&
                                               (pop_y >= anc_y + anc_h || pop_y + pop_h <= anc_y);
                             // When the external click helper log is wired in, also verify

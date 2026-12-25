@@ -16147,9 +16147,10 @@ static void status_bar_shown(const XMapEvent& ev) {
       continue;
     // One line high, in a lower corner. It moves down out of the way of the pointer. (Lists of a
     // page's fields are such windows too, but are where their field is.)
-    bool corner = std::abs(bar.x - x) <= 8 || std::abs(bar.x + bar.width - (x + page.width)) <= 8;
+    const int near = to_pixels(8);
+    bool corner = std::abs(bar.x - x) <= near || std::abs(bar.x + bar.width - (x + page.width)) <= near;
     int below = bar.y + bar.height - (y + page.height);
-    if (!corner || bar.height > 64 || below < -8 || below > bar.height + 8) continue;
+    if (!corner || bar.height > to_pixels(64) || below < -near || below > bar.height + near) continue;
     hlog("status_bar_hidden window=%lx", ev.window);
     XUnmapWindow(watch_display, ev.window);
     XFlush(watch_display);
