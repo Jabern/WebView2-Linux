@@ -20,6 +20,9 @@
 #ifndef WV2IPC_H
 #define WV2IPC_H
 
+/* The commands of context menu items an application makes are above this one, and above Chromium's */
+#define APP_MENU_COMMAND_FIRST 60000
+
 #define WV2_PROTOCOL_VERSION 6
 
 enum wv2_msg

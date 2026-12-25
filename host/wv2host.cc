@@ -4331,6 +4331,10 @@ static bool menu_blob_read_string(const std::string& blob, size_t& pos, std::str
   return true;
 }
 
+// The items of an application's that it has not disabled: CEF says that of all commands it does not
+// know (UI thread, those of the menu that is made)
+static std::set<int> app_menu_enabled;
+
 static bool populate_menu_model(CefRefPtr<CefMenuModel> model, const std::string& blob, size_t& pos) {
   uint32_t count = 0;
   if (!menu_blob_read_u32(blob, pos, count) || count > 4096) return false;
@@ -4342,6 +4346,7 @@ static bool populate_menu_model(CefRefPtr<CefMenuModel> model, const std::string
         !menu_blob_read_u32(blob, pos, flags) ||
         !menu_blob_read_string(blob, pos, label)) return false;
     int command_id = static_cast<int>(static_cast<int32_t>(command_u));
+    if (command_id > APP_MENU_COMMAND_FIRST && (flags & 1)) app_menu_enabled.insert(command_id);
     CefRefPtr<CefMenuModel> sub;
     if (model) {
       switch (kind) {
@@ -4377,6 +4382,7 @@ static bool populate_menu_model(CefRefPtr<CefMenuModel> model, const std::string
 static void rebuild_menu_model(CefRefPtr<CefMenuModel> model, const std::string& blob) {
   if (!model) return;
   model->Clear();
+  app_menu_enabled.clear();
   size_t pos = 0;
   populate_menu_model(model, blob, pos);
 }
@@ -4499,6 +4505,10 @@ static void execute_context_menu_command(uint32_t view_id, int command_id) {
   if (it == views.end() || !it->second->browser) return;
   View* v = it->second;
   if (extension_dispatch_menu_command(v, command_id)) return;
+  if (command_id > APP_MENU_COMMAND_FIRST) {
+    send_msg(make_msg(WV2_CONTEXT_MENU_COMMAND, view_id, 0, {std::to_string(command_id)}));
+    return;
+  }
   CefRefPtr<CefBrowserHost> host = v->browser->GetHost();
   if (command_id == IDC_CONTENT_CONTEXT_SAVELINKAS || command_id == IDC_CONTENT_CONTEXT_SAVEIMAGEAS ||
       command_id == IDC_CONTENT_CONTEXT_SAVEAVAS) {
@@ -5527,7 +5537,7 @@ static std::vector<ContextMenuOverlayNode> context_menu_nodes_from_model(
     ContextMenuOverlayNode node;
     node.command_id = model->GetCommandIdAt(i);
     node.label = model->GetLabelAt(i).ToString();
-    node.enabled = model->IsEnabledAt(i);
+    node.enabled = node.command_id > APP_MENU_COMMAND_FIRST ? app_menu_enabled.count(node.command_id) != 0 : model->IsEnabledAt(i);
     node.checked = model->IsCheckedAt(i);
     CefMenuModel::MenuItemType type = model->GetTypeAt(i);
     switch (type) {

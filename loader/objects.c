@@ -1062,7 +1062,7 @@ static HRESULT STDMETHODCALLTYPE context_menu_item_remove_CustomItemSelected( IC
 HRESULT context_menu_item_create( const WCHAR *label, IStream *icon, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND kind,
         INT32 command_id, ICoreWebView2ContextMenuItem **out )
 {
-    static LONG next_command_id = 40000;
+    static LONG next_command_id = APP_MENU_COMMAND_FIRST;
     struct context_menu_item *item;
     if (!out) return E_POINTER;
     if (!label) return E_INVALIDARG;
