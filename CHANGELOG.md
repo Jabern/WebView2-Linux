@@ -10,8 +10,9 @@
   `--force-device-scale-factor` counts instead.
   Two limits: at other scales than 100 % up to two units at a page's right and lower edge can be cut off,
   and input methods have not been tried there.
-- A page that is on the screen again, or was painted over, is drawn anew: rarely, one stayed black after
-  its window was minimized and restored.
+- A page that is on the screen again, or was painted over, is drawn anew. This is meant for pages that
+  rarely stayed black after their window was minimized and restored, until the next restore; that was only
+  brought about in a test that takes the picture away.
 - `BoundsMode` is applied: with `USE_RASTERIZATION_SCALE`, `Bounds` are in units of the page.
 - The loader and the browser host have to be of the same version, as always; the protocol is a new one.
 - Items an application adds to the context menu can be chosen. They were always shown as disabled, and never

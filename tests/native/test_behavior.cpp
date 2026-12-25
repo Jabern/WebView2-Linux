@@ -3489,7 +3489,7 @@ static void test_reparent(View& v)
                 (long)(nr.right - nr.left), (long)(nr.bottom - nr.top), shaped ? xid(shaped) : 0ull,
                 (int)(screen_scale() * 100 + 0.5));
         fclose(f);
-        pump_ms(strcmp(name, "float") ? 2500 : 8500);   // verify_reparent.py looks now, longer at that one
+        pump_ms(strcmp(name, "float") ? 2500 : 12000);   // verify_reparent.py looks now, longer at that one
     };
     step("start", a);
     v.controller->put_ParentWindow(b);

@@ -175,6 +175,31 @@ class X:
         self.paint_over(w)
         return True
 
+    def lose_picture_shown_again(self, w):
+        """The page's window goes and comes, and what Chromium drew is lost just after that. Nothing is
+        painted over it"""
+        browser = self.tree(w)[1]
+        inner = self.tree(browser[0])[1] if browser else []
+        g = self.geometry(inner[0]) if inner else None
+        if not g:
+            return False
+        for f in (self.lib.XUnmapWindow, self.lib.XMapWindow):
+            f.argtypes = [ctypes.c_void_p, W]
+        self.lib.XUnmapWindow(self.dpy, browser[0])
+        self.lib.XSync(self.dpy, 0)
+        time.sleep(0.3)
+        self.lib.XMapWindow(self.dpy, browser[0])
+        self.lib.XSync(self.dpy, 0)
+        time.sleep(0.15)
+        gc = self.lib.XCreateGC(self.dpy, inner[0], 0, None)
+        self.lib.XSetForeground(self.dpy, gc, 0xff000000)
+        self.lib.XFillRectangle(self.dpy, inner[0], gc, 0, 0, g[2], g[3])
+        self.lib.XFreeGC(self.dpy, gc)
+        self.lib.XSync(self.dpy, 0)
+        time.sleep(0.03)
+        self.was_black = self.center_pixel(w)
+        return True
+
     def geometry(self, w):
         a = Attr()
         if not self.lib.XGetWindowAttributes(self.dpy, w, ctypes.byref(a)):
@@ -323,6 +348,10 @@ def main() -> int:
                 check(x.was_black == (0, 0, 0), f"{name}: the page's picture is lost", f"pixel {x.was_black}")
                 green, px = shows(2)
                 check(green, f"{name}: the page is drawn again when its picture was lost", f"pixel {px}")
+                x.lose_picture_shown_again(child)
+                green, px = shows(2)
+                check(x.was_black == (0, 0, 0) and green, f"{name}: the page is drawn again when it is back on the screen",
+                      f"pixel {x.was_black}, then {px}")
             # mapped is not enough: its shapes must leave all of it (it is inside its parents here)
             g = x.geometry(child) if child else None
             full = g[2] * g[3] if g else -1
