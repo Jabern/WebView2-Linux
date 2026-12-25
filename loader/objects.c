@@ -803,8 +803,9 @@ void download_operation_update( struct list *downloads, INT64 id, COREWEBVIEW2_D
 
     LIST_FOR_EACH_ENTRY( op, downloads, struct download_operation, entry )
     {
-        BOOL bytes_changed, state_changed;
+        BOOL bytes_changed, state_changed, ended;
         if (op->id != id) continue;
+        ended = op->state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
         bytes_changed = op->received_bytes != received || op->total_bytes != total;
         state_changed = op->state != state || op->interrupt_reason != interrupt;
         op->received_bytes = received;
@@ -812,7 +813,7 @@ void download_operation_update( struct list *downloads, INT64 id, COREWEBVIEW2_D
         op->state = state;
         op->interrupt_reason = interrupt;
         op->can_resume = can_resume;
-        if (path && *path)
+        if (path && *path && !ended)   /* reported again later, the path is no longer known by its Windows name */
         {
             free( op->result_path );
             op->result_path = wcsdup( path );

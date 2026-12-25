@@ -4618,6 +4618,27 @@ static void test_download_paths(View& v)
           L"downloads: a ResultFilePath that exists is written over", std::to_wstring(file_size(put)));
     put.clear();
 
+    // Downloads is a link to a folder outside the prefix on most systems
+    typedef char* (CDECL *unix_name_t)(const WCHAR*);
+    auto unix_name = (unix_name_t)(void*)GetProcAddress(GetModuleHandleW(L"kernel32"), "wine_get_unix_file_name");
+    char* unix_root = unix_name ? unix_name(root.c_str()) : nullptr;
+    if (unix_root) {
+        WCHAR wide[1024] = L"";
+        MultiByteToWideChar(CP_UTF8, 0, unix_root, -1, wide, 1024);
+        HeapFree(GetProcessHeap(), 0, unix_root);
+        const std::wstring target = L"/tmp/wv2-test-downloads-" + std::to_wstring(GetTickCount64()), link = std::wstring(wide) + L"/link";
+        run_sh((L"mkdir " + target + L" && ln -s " + target + L" '" + link + L"'").c_str());
+        profile->put_DefaultDownloadFolderPath((root + L"\\link").c_str());
+        state = download(L"l.txt");
+        LPWSTR text = nullptr;
+        if (op) op->get_ResultFilePath(&text);
+        const std::wstring after = take_str(text);
+        check(state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED && shown == root + L"\\link\\l.txt" && after == shown && file_size(after) == 5,
+              L"downloads: the path stays as it was told, also in a linked folder", shown + L" " + after);
+        run_sh((L"rm " + target + L"/l.txt; rm -f " + target + L"/l.txt:Zone.Identifier; rm '" + link + L"'; rmdir " + target).c_str());
+        profile->put_DefaultDownloadFolderPath(folder.c_str());
+    }
+
     View other;
     if (create_view(other, L"downloads: another WebView")) {
         ICoreWebView2_13* other13 = nullptr;

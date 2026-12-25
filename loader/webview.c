@@ -120,7 +120,7 @@ struct webview
     struct list script_requests;
     struct list frames;
     struct list downloads;
-    struct list downloads_reserved;
+    struct list download_files;
     struct list cdp_requests;
     struct list capture_requests;
     struct list content_requests;
@@ -1137,37 +1137,46 @@ static WCHAR *download_default_path( struct webview *webview, const WCHAR *sugge
     return path;
 }
 
-/* The empty files made for downloads that have not ended */
-struct download_reserved
+/* The files of downloads that have not ended, by their Windows names. The browser reports Unix
+ * names, and those lead elsewhere in a folder that is a link, as Downloads often is. */
+struct download_file
 {
     struct list entry;
     INT64 id;
+    BOOL reserved;           /* made here, empty */
     WCHAR path[1];
 };
 
-static void download_reserved_end( struct download_reserved *reserved, BOOL unused )
+static void download_file_end( struct download_file *file, BOOL unused )
 {
     WIN32_FILE_ATTRIBUTE_DATA info;
-    if (unused && GetFileAttributesExW( reserved->path, GetFileExInfoStandard, &info ) &&
-        !info.nFileSizeLow && !info.nFileSizeHigh) DeleteFileW( reserved->path );
-    list_remove( &reserved->entry );
-    free( reserved );
+    if (unused && file->reserved && GetFileAttributesExW( file->path, GetFileExInfoStandard, &info ) &&
+        !info.nFileSizeLow && !info.nFileSizeHigh) DeleteFileW( file->path );
+    list_remove( &file->entry );
+    free( file );
 }
 
-static void download_reserve( struct webview *webview, INT64 id, const WCHAR *path )
+static void download_file_add( struct webview *webview, INT64 id, const WCHAR *path, BOOL reserved )
 {
-    struct download_reserved *reserved = malloc( sizeof(*reserved) + wcslen( path ) * sizeof(WCHAR) );
-    if (!reserved) return;
-    reserved->id = id;
-    wcscpy( reserved->path, path );
-    list_add_tail( &webview->downloads_reserved, &reserved->entry );
+    DWORD len = GetFullPathNameW( path, 0, NULL, NULL );
+    struct download_file *file;
+    if (!len || !(file = malloc( sizeof(*file) + len * sizeof(WCHAR) ))) return;
+    if (GetFullPathNameW( path, len, file->path, NULL ) >= len)
+    {
+        free( file );
+        return;
+    }
+    file->id = id;
+    file->reserved = reserved;
+    list_add_tail( &webview->download_files, &file->entry );
 }
 
-static void download_ended( struct webview *webview, INT64 id, BOOL complete )
+static struct download_file *download_file_find( struct webview *webview, INT64 id )
 {
-    struct download_reserved *reserved, *next;
-    LIST_FOR_EACH_ENTRY_SAFE( reserved, next, &webview->downloads_reserved, struct download_reserved, entry )
-        if (reserved->id == id) download_reserved_end( reserved, !complete );
+    struct download_file *file;
+    LIST_FOR_EACH_ENTRY( file, &webview->download_files, struct download_file, entry )
+        if (file->id == id) return file;
+    return NULL;
 }
 
 static void download_reply( struct pending_reply *pending, BOOL cancel, BOOL handled, const WCHAR *result_path )
@@ -1180,13 +1189,17 @@ static void download_reply( struct pending_reply *pending, BOOL cancel, BOOL han
         !download->dialog)
     {
         WCHAR *path = download_default_path( pending->webview, download->suggested, TRUE );
-        if (path && (unix_path = download_unix_path( path ))) download_reserve( pending->webview, download->id, path );
+        if (path && (unix_path = download_unix_path( path ))) download_file_add( pending->webview, download->id, path, TRUE );
         else if (path) DeleteFileW( path );
         free( path );
     }
     /* without a folder there is only the page's name: not into the current directory */
     else if (!cancel && (download->default_path || (result_path && wcspbrk( result_path, L"\\/" ))))
+    {
         unix_path = download_unix_path( result_path );
+        /* what the user chooses in a dialog is only known from the browser */
+        if (unix_path && !download->dialog) download_file_add( pending->webview, download->id, result_path, FALSE );
+    }
 
     if (!cancel && !unix_path) ERR( "no file for a download at %s\n", debugstr_w( result_path ) );
     msg_start( &w, WV2_REPLY, pending->view, pending->req );
@@ -1928,13 +1941,15 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         break;
     case WV2_DOWNLOAD_UPDATED:
     {
-        WCHAR *path = msg_wstr( msg, 5 ), *dos_path = host_unix_path_to_dos( path );
+        struct download_file *file = download_file_find( webview, msg_int( msg, 0 ) );
+        WCHAR *path = msg_wstr( msg, 5 ), *dos_path = file ? wcsdup( file->path ) : host_unix_path_to_dos( path );
         if (dos_path) { free( path ); path = dos_path; }
+        /* before a handler can close the WebView */
+        if (file && msg_int( msg, 1 )) download_file_end( file, msg_int( msg, 1 ) != COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED );
         download_operation_update( &webview->downloads, msg_int( msg, 0 ),
                 (COREWEBVIEW2_DOWNLOAD_STATE)msg_int( msg, 1 ), msg_int( msg, 2 ), msg_int( msg, 3 ),
                 (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON)msg_int( msg, 4 ), path, !!msg_int( msg, 6 ) );
         free( path );
-        if (msg_int( msg, 1 )) download_ended( webview, msg_int( msg, 0 ), msg_int( msg, 1 ) == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED );
         break;
     }
     case WV2_NEW_WINDOW:
@@ -2210,8 +2225,8 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     frames_clear( &webview->frames );
     webview_clear_menu_items( webview );
     download_operations_clear( &webview->downloads );
-    while (!list_empty( &webview->downloads_reserved ))
-        download_reserved_end( LIST_ENTRY( list_head( &webview->downloads_reserved ), struct download_reserved, entry ), TRUE );
+    while (!list_empty( &webview->download_files ))
+        download_file_end( LIST_ENTRY( list_head( &webview->download_files ), struct download_file, entry ), TRUE );
     LIST_FOR_EACH_ENTRY_SAFE( cdp, next_cdp, &webview->cdp_requests, struct cdp_request, entry )
     {
         if (cdp->handler) IUnknown_Release( cdp->handler );
@@ -3516,7 +3531,7 @@ struct webview *webview_create( struct controller *controller, ICoreWebView2Envi
     list_init( &webview->script_requests );
     list_init( &webview->frames );
     list_init( &webview->downloads );
-    list_init( &webview->downloads_reserved );
+    list_init( &webview->download_files );
     list_init( &webview->cdp_requests );
     list_init( &webview->capture_requests );
     list_init( &webview->content_requests );
