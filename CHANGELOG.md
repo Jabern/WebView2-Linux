@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.3
 
 - The first click on a drop-down list in a page that does not have the keyboard opens the list, and it
   stays. It was closed at once, since v0.2.1. A page no longer believes to have the focus because the
