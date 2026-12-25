@@ -6,6 +6,9 @@ their own for a native application to draw into. Its X window follows the
 Win32 visibility of the window and its parents, including hiding by a parent
 only, and is cut away for input where it is hidden or clipped. The Win32
 focus stays with the window when X focus moves into the embedded browser.
+
+X windows of child windows are placed and clipped in pixels of the screen, not of
+the window's DPI, which differ for a program that is not DPI aware.
 ---
 diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
 --- a/dlls/winex11.drv/bitblt.c
@@ -48,7 +51,36 @@ diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
 diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 --- a/dlls/winex11.drv/window.c
 +++ b/dlls/winex11.drv/window.c
-@@ -2596,9 +2596,19 @@
+@@ -2545,8 +2545,8 @@
+             /* the X window covers the visible rect, not the window rect */
+             RECT rect;
+ 
+-            if (!get_screen_rects( parent, NtUserGetDpiForWindow( parent ), NULL, NULL, &rect ))
+-                NtUserGetWindowRect( parent, &rect, NtUserGetDpiForWindow( parent ));
++            if (!get_screen_rects( parent, NtUserGetWinMonitorDpi( parent, MDT_RAW_DPI ), NULL, NULL, &rect ))
++                NtUserGetWindowRect( parent, &rect, NtUserGetWinMonitorDpi( parent, MDT_RAW_DPI ));
+             *origin = virtual_screen_to_root( rect.left, rect.top );
+             return window;
+         }
+@@ -2563,7 +2563,7 @@
+     POINT origin, pos;
+ 
+     get_x11_parent_window( hwnd, &origin );
+-    NtUserGetWindowRect( hwnd, &rect, NtUserGetDpiForWindow( hwnd ));
++    NtUserGetWindowRect( hwnd, &rect, NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ));
+     pos = virtual_screen_to_root( rect.left, rect.top );
+     pos.x -= origin.x;
+     pos.y -= origin.y;
+@@ -2607,7 +2607,7 @@
+ static void sync_x11_child_clip( struct x11drv_win_data *data )
+ {
+ #ifdef HAVE_LIBXSHAPE
+-    UINT dpi = NtUserGetDpiForWindow( data->hwnd );
++    UINT dpi = NtUserGetWinMonitorDpi( data->hwnd, MDT_RAW_DPI );
+     HWND parent, desktop = NtUserGetDesktopWindow();
+     RECT window, clip, client;
+     XRectangle rect;
+@@ -2616,9 +2616,19 @@
      if (!get_screen_rects( data->hwnd, dpi, &window, NULL, NULL )) return;
  
      clip = window;
@@ -69,7 +101,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
          if (!get_screen_rects( parent, dpi, NULL, &client, NULL )) return;
          if (!intersect_rect( &clip, &clip, &client )) break;
      }
-@@ -2606,6 +2616,7 @@
+@@ -2626,6 +2636,7 @@
      if (EqualRect( &clip, &window ))
      {
          XShapeCombineMask( data->display, data->whole_window, ShapeClip, 0, 0, None, ShapeSet );
@@ -77,7 +109,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
          return;
      }
      if (IsRectEmpty( &clip )) memset( &rect, 0, sizeof(rect) );
-@@ -2619,6 +2630,9 @@
+@@ -2639,6 +2650,9 @@
      TRACE( "win %p/%lx clip %s in window %s\n", data->hwnd, data->whole_window,
             wine_dbgstr_rect( &clip ), wine_dbgstr_rect( &window ));
      XShapeCombineRectangles( data->display, data->whole_window, ShapeClip, 0, 0, &rect, 1, ShapeSet, YXBanded );
@@ -87,7 +119,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
  #endif
  }
  
-@@ -2864,6 +2878,15 @@
+@@ -2961,6 +2975,15 @@
      BOOL flush = FALSE;
  
      if (hwnd == NtUserGetDesktopWindow()) return;
@@ -103,7 +135,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
      if (!(data = get_win_data( hwnd ))) return;
      if (!data->whole_window) goto done;
  
-@@ -3566,7 +3589,13 @@
+@@ -3669,7 +3692,13 @@
  
      if ((is_managed = is_window_managed( hwnd, swp_flags, fullscreen ))) make_owner_managed( hwnd );
  
@@ -118,7 +150,7 @@ diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
      if (is_managed) window_set_managed( data, TRUE );
  
      old_rects = data->rects;
-@@ -3585,6 +3614,8 @@
+@@ -3688,6 +3717,8 @@
      /* or when it is minimized or restored: data->rects keeps the place it had before, so the
       * rects above are the same once it is restored, but the windows below were clipped away */
      if (swp_flags & SWP_STATECHANGED) sync_children = TRUE;

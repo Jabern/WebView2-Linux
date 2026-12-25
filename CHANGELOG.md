@@ -6,6 +6,9 @@
 - The labels in the context menu have no "&" before their access keys any more, and "…" and the letters
   of all languages are drawn, as far as a font has them. That needs Pango (`libpangocairo-1.0.so.0`);
   without it, one font has to have them.
+- Wine patches: at a scale other than 100 %, a WebView in a program that is not DPI aware was too far to
+  the upper left, unless it was at its window's corner, and too much of it was cut off when it reached
+  out of its parent window. This needs Wine built again.
 
 ## v0.2.3
 
