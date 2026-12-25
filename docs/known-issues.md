@@ -113,7 +113,13 @@ documentation. Fixes are welcome; each item says what an application would notic
 - Some completion handlers run before the call returns, and events can be raised
   re-entrantly.
 - DevTools Protocol calls from the application share the host's own session.
-- `RasterizationScale` is not the monitor's scale, and setting it has no effect.
+- Setting `RasterizationScale` does not change how a page is drawn, and a change of Wine's scale counts from
+  the next start of the application on. Edge applies both at once.
+- In an application that is not DPI aware, a page is drawn at Wine's scale and has a `devicePixelRatio` of
+  1.5 at 150 %. In Edge it has 1 and is enlarged, which is blurred.
+- At a scale that is not a whole number, such as 125 %, a page can be up to two of its units wider and
+  higher than its WebView, and that much of its right and lower edge is cut off.
+- Not tried at other scales than 100 %: input methods, and a real touchscreen.
 - Some setting defaults differ from the documented ones.
 
 ## Not supported

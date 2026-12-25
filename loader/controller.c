@@ -627,12 +627,28 @@ static HRESULT STDMETHODCALLTYPE controller_get_Bounds( ICoreWebView2Controller4
     return S_OK;
 }
 
+/* The bounds in the application's pixels; it may give them in units of the page */
+static RECT pixel_bounds( struct controller *controller )
+{
+    RECT rect = controller->bounds;
+    if (controller->bounds_mode == COREWEBVIEW2_BOUNDS_MODE_USE_RASTERIZATION_SCALE)
+    {
+        double scale = controller->rasterization_scale;
+        rect.left = lround( rect.left * scale );
+        rect.top = lround( rect.top * scale );
+        rect.right = lround( rect.right * scale );
+        rect.bottom = lround( rect.bottom * scale );
+    }
+    return rect;
+}
+
 static HRESULT STDMETHODCALLTYPE controller_put_Bounds( ICoreWebView2Controller4 *iface, RECT value )
 {
     struct controller *controller = impl_from_ICoreWebView2Controller4( iface );
 
     TRACE( "iface %p, bounds %s\n", iface, wine_dbgstr_rect( &value ) );
     controller->bounds = value;
+    value = pixel_bounds( controller );
     if (controller->window)
         SetWindowPos( controller->window, NULL, value.left, value.top, max( 0, value.right - value.left ),
                       max( 0, value.bottom - value.top ), SWP_NOZORDER | SWP_NOACTIVATE );
@@ -986,10 +1002,11 @@ static HRESULT STDMETHODCALLTYPE composition_put_RootVisualTarget( ICoreWebView2
     return S_OK;
 }
 
-/* The application's pixels to those of the screen, which differ if it is not DPI aware */
+/* The application's pixels to those of the screen, which differ if it is not DPI aware. The first
+ * one of them: the browser rounds down to its units, and gets back what the application gave. */
 static LONG to_screen_pixels( struct controller *controller, LONG value )
 {
-    return MulDiv( value, page_dpi(), controller_dpi( controller ) );
+    return (LONG)ceil( (double)value * page_dpi() / controller_dpi( controller ) );
 }
 
 static HRESULT STDMETHODCALLTYPE composition_SendMouseInput( ICoreWebView2CompositionController5 *iface,
@@ -1117,9 +1134,10 @@ static HRESULT STDMETHODCALLTYPE composition_GetNonClientRegionAtPoint( ICoreWeb
         POINT point, COREWEBVIEW2_NON_CLIENT_REGION_KIND *value )
 {
     struct controller *controller = impl_from_ICoreWebView2CompositionController4( iface );
+    RECT bounds = pixel_bounds( controller );
     if (!value) return E_POINTER;
-    if (point.x < controller->bounds.left || point.x >= controller->bounds.right ||
-        point.y < controller->bounds.top || point.y >= controller->bounds.bottom)
+    if (point.x < bounds.left || point.x >= bounds.right ||
+        point.y < bounds.top || point.y >= bounds.bottom)
         *value = COREWEBVIEW2_NON_CLIENT_REGION_KIND_NOWHERE;
     else
         *value = COREWEBVIEW2_NON_CLIENT_REGION_KIND_CLIENT;

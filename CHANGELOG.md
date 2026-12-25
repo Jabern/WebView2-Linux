@@ -2,7 +2,16 @@
 
 ## Unreleased
 
-- Items an application adds to the context menu can be chosen. They were always shown as disabled.
+- Display scaling: pages are drawn at the scale set in Wine (`LogPixels`), sharp instead of small or
+  enlarged. In an application that is DPI aware `devicePixelRatio` and `RasterizationScale` are that scale.
+  In one that is not, only the page knows it: sizes, positions, input and `CapturePreview` stay in the
+  application's own pixels. The context menu, the extension bar and extension popups grow with it. At
+  100 % pages are as before. A program reads the scale when it starts, and an application's own
+  `--force-device-scale-factor` counts instead.
+- `BoundsMode` is applied: with `USE_RASTERIZATION_SCALE`, `Bounds` are in units of the page.
+- The loader and the browser host have to be of the same version, as always; the protocol is a new one.
+- Items an application adds to the context menu can be chosen. They were always shown as disabled, and never
+  as checked.
 - The labels in the context menu have no "&" before their access keys any more, and "…" and the letters
   of all languages are drawn, as far as a font has them. That needs Pango (`libpangocairo-1.0.so.0`);
   without it, one font has to have them.

@@ -126,6 +126,38 @@ WV2HOST_TEST_CANCEL_MS=200
 export WV2HOST_TEST_CANCEL_MS
 run_test "$HERE/build/test_behavior.exe" "$ART/behavior-cancel.log" 'BEHAVIOR TEST SUMMARY' 100 frame_navigation_pairs
 unset WV2HOST_TEST_CANCEL_MS
+echo "== display scaling =="
+# Wine's scale is a setting of the prefix, which a program reads when it starts
+desktop='HKCU\Control Panel\Desktop'
+old_dpi=$("$WINE" reg query "$desktop" /v LogPixels 2>/dev/null | tr -d '\r' | sed -n 's/.*REG_DWORD *//p')
+restore_dpi() {
+    if [ -n "$old_dpi" ]; then "$WINE" reg add "$desktop" /v LogPixels /t REG_DWORD /d "$old_dpi" /f
+    else "$WINE" reg delete "$desktop" /v LogPixels /f; fi >/dev/null 2>&1 || true
+}
+trap restore_dpi EXIT
+for percent in 100 125 150 200; do
+    "$WINE" reg add "$desktop" /v LogPixels /t REG_DWORD /d $((96 * percent / 100)) /f >/dev/null 2>&1
+    # its monitors are asked for their scale once, when the prefix starts
+    timeout 60 "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
+    for aware in "" 1; do
+        echo "$percent %, ${aware:+DPI aware}${aware:-not DPI aware}" | sed 's/aware1/aware/'
+        clear_profiles wv2_behavior_test_
+        name="$ART/scale-$percent${aware:+-aware}"
+        WV2_TEST_SCALE=$percent; export WV2_TEST_SCALE
+        if [ -n "$aware" ]; then WV2_TEST_AWARE=1; export WV2_TEST_AWARE; fi
+        WV2HOST_LOG="$name-host.log"; export WV2HOST_LOG
+        run_test "$HERE/build/test_behavior.exe" "$name.log" 'BEHAVIOR TEST SUMMARY' 100 scale
+        if [ -z "$aware" ] && [ "$percent" != 100 ]; then
+            for t in mouse_position context_menu_items click_opens_list; do
+                run_test "$HERE/build/test_behavior.exe" "$name-$t.log" 'BEHAVIOR TEST SUMMARY' 100 $t
+            done
+        fi
+        unset WV2_TEST_SCALE WV2_TEST_AWARE WV2HOST_LOG
+    done
+done
+restore_dpi
+trap - EXIT
+timeout 60 "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
 echo "== several applications on one user data folder =="
 clear_profiles wv2_shared_folder_
 # browsers that take 3 s to end, so that an application started again at once has to wait

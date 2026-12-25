@@ -9,6 +9,7 @@
 #include <shlobj.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <math.h>
 #include <set>
 #include <algorithm>
 #include <memory>
@@ -3425,6 +3426,22 @@ static int foreign_child(HWND parent)
     return 0;
 }
 
+// This program is not DPI aware: at 150 % Wine enlarges it, and one of its pixels is 1.5 on the screen,
+// where xdotool is. A page's devicePixelRatio is this one too.
+static double screen_scale()
+{
+    static const double scale = [] {
+        DWORD dpi = 0, size = sizeof(dpi);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"LogPixels", RRF_RT_REG_DWORD, nullptr, &dpi, &size) || !dpi) dpi = 96;
+        return dpi / 96.0;
+    }();
+    return scale;
+}
+
+static std::wstring on_screen(int n) { return std::to_wstring((int)(n * screen_scale() + 0.5)); }
+
+static std::wstring move_to(POINT p) { return L"xdotool mousemove " + on_screen(p.x) + L" " + on_screen(p.y); }
+
 static void test_reparent(View& v)
 {
     wprintf(L"== reparent ==\n");
@@ -3466,10 +3483,11 @@ static void test_reparent(View& v)
         if (!f) return;
         RECT nr = {};
         if (neighbour) GetWindowRect(neighbour, &nr);
-        fprintf(f, "%s A=%llx B=%llx child=%llx top=%llx foreign=%llx foreigntop=%llx neighbour=%llx nw=%lx nh=%lx shaped=%llx\n",
+        fprintf(f, "%s A=%llx B=%llx child=%llx top=%llx foreign=%llx foreigntop=%llx neighbour=%llx nw=%lx nh=%lx shaped=%llx percent=%x\n",
                 name, xid(a), xid(b), xid(child), xid(GetAncestor(child, GA_ROOT)), foreign ? xid(foreign) : 0ull,
                 xid(GetAncestor(a, GA_ROOT)), neighbour ? xid(neighbour) : 0ull,
-                (long)(nr.right - nr.left), (long)(nr.bottom - nr.top), shaped ? xid(shaped) : 0ull);
+                (long)(nr.right - nr.left), (long)(nr.bottom - nr.top), shaped ? xid(shaped) : 0ull,
+                (int)(screen_scale() * 100 + 0.5));
         fclose(f);
         pump_ms(2500);   // verify_reparent.py looks now
     };
@@ -3585,22 +3603,6 @@ static void wheel(View& v, int delta, int modifiers)
     swprintf(b, 200, L"{\"type\":\"mouseWheel\",\"x\":100,\"y\":100,\"deltaX\":0,\"deltaY\":%d,\"modifiers\":%d}", -delta, modifiers);
     cdp(v, L"Input.dispatchMouseEvent", b);
 }
-
-// This program is not DPI aware: at 150 % Wine enlarges it, and one of its pixels is 1.5 on the screen,
-// where xdotool is. A page's devicePixelRatio is this one too.
-static double screen_scale()
-{
-    static const double scale = [] {
-        DWORD dpi = 0, size = sizeof(dpi);
-        if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"LogPixels", RRF_RT_REG_DWORD, nullptr, &dpi, &size) || !dpi) dpi = 96;
-        return dpi / 96.0;
-    }();
-    return scale;
-}
-
-static std::wstring on_screen(int n) { return std::to_wstring((int)(n * screen_scale() + 0.5)); }
-
-static std::wstring move_to(POINT p) { return L"xdotool mousemove " + on_screen(p.x) + L" " + on_screen(p.y); }
 
 // Runs a program of the desktop's, such as xdotool, and waits for it
 static bool run_sh(const std::wstring& command)
@@ -3758,11 +3760,14 @@ static void test_context_menu_items(View& v)
         make(L"Disabled", COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, L"[disabled]"),
         make(L"More", COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU, L"[submenu]"),
     };
+    ICoreWebView2ContextMenuItem* checked = make(L"Checked", COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_CHECK_BOX, L"[checked]");
+    checked->put_IsChecked(TRUE);
     ICoreWebView2ContextMenuItem* inner = make(L"Inner", COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, L"[inner]");
     items[1]->put_IsEnabled(FALSE);
     ICoreWebView2ContextMenuItemCollection* children = nullptr;
     items[2]->get_Children(&children);
     children->InsertValueAtIndex(0, inner);
+    children->InsertValueAtIndex(1, checked);
     children->Release();
     EventRegistrationToken token = {};
     v11->add_ContextMenuRequested(Handler<ICoreWebView2ContextMenuRequestedEventHandler>(
@@ -3819,13 +3824,24 @@ static void test_context_menu_items(View& v)
     open_menu();
     if (place(logged("context_menu_overlay_open"), &x, &y)) {
         click_item(x, y, 64);
-        if (place(logged("context_menu_overlay_submenu_open"), &x, &y)) click_item(x, y, 16);
+        if (place(logged("context_menu_overlay_submenu_open"), &x, &y)) {
+            click_item(x, y, 40);
+            check(selected == L"[checked]" && logged("context_menu_overlay_submenu_open").find("checked=1") != std::string::npos,
+                  L"context menu: a checked item of the application", selected);
+        }
+        selected.clear();
+        open_menu();
+        if (place(logged("context_menu_overlay_open"), &x, &y)) {
+            click_item(x, y, 64);
+            if (place(logged("context_menu_overlay_submenu_open"), &x, &y)) click_item(x, y, 16);
+        }
     }
     check(selected == L"[inner]", L"context menu: an item in the application's submenu is selected", selected);
     run_sh(L"xdotool mousemove 0 0");
     v11->remove_ContextMenuRequested(token);
     for (auto item : items) item->Release();
     inner->Release();
+    checked->Release();
     env9->Release();
     env->Release();
     v2->Release();
@@ -3868,6 +3884,98 @@ static void test_mouse_position(View& v)
     v.controller->put_ParentWindow(v.hwnd);
     v.controller->put_Bounds(client_area(v.hwnd));
     DestroyWindow(panel);
+}
+
+// Everything that depends on the scale, for run_all.sh, which sets one: WV2_TEST_SCALE is what it
+// set in percent, WV2_TEST_AWARE that this program is DPI aware
+static void test_scale(View& v)
+{
+    const WCHAR* percent = _wgetenv(L"WV2_TEST_SCALE");
+    if (!percent) return;
+    const bool aware = _wgetenv(L"WV2_TEST_AWARE") != nullptr;
+    const double page = _wtof(percent) / 100, app = aware ? page : 1;   // screen and application pixels in a unit
+    const UINT dpi = GetDpiForWindow(v.hwnd);
+    check(dpi == (UINT)(96 * app + 0.5), L"scale: the DPI of this program's window", std::to_wstring(dpi));
+    double raster = 0;
+    ICoreWebView2Controller3* c3 = nullptr;
+    v.controller->QueryInterface(IID_ICoreWebView2Controller3, (void**)&c3);
+    // (Edge has 1 until a moment after the start)
+    wait_until([&] { c3->get_RasterizationScale(&raster); return raster == app; }, 3000);
+    check(raster == app, L"scale: RasterizationScale", std::to_wstring(raster));
+
+    // the size of a page before the application gives one: here its window's, in Edge one of its own
+    // at 125 or 150 % Chromium rounds the place and the size of a page up to units: two more at most
+    const double more = page == floor(page) ? 1 : 2.99;
+    auto size_is = [&](View& w, double width, double height, const wchar_t* name) {
+        int x = 0, y = 0;
+        std::wstring got;
+        wait_until([&] {
+            got = exec(w, L"innerWidth+' '+innerHeight");
+            return got.size() > 2 && swscanf(got.c_str() + 1, L"%d %d", &x, &y) == 2 && x >= width - 0.01 && x < width + more &&
+                   y >= height - 0.01 && y < height + more; }, 3000);
+        check(x >= width - 0.01 && x < width + more && y >= height - 0.01 && y < height + more, name,
+              got + L" of " + std::to_wstring(width) + L" " + std::to_wstring(height));
+    };
+    View first;
+    first.hwnd = make_window(L"first size");
+    HRESULT result = E_PENDING;
+    g_env->CreateCoreWebView2Controller(first.hwnd, Handler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+        [&](HRESULT hr, ICoreWebView2Controller* c) {
+            if (SUCCEEDED(hr) && c) { first.controller = c; c->AddRef(); c->get_CoreWebView2(&first.webview); }
+            result = hr;
+            return S_OK;
+        }));
+    wait_until([&] { return result != E_PENDING; }, 30000);
+    if (first.webview) {
+        RECT rc;
+        GetClientRect(first.hwnd, &rc);
+        pump_ms(1500);
+        size_is(first, rc.right / app, rc.bottom / app, L"scale: the first size of a page");
+    } else check(false, L"scale: a second WebView");
+    close_view(first);
+
+    navigate_to_string(v, L"<body style='margin:0;background:#0c0'><script>window.at='';"
+                          L"addEventListener('mousedown',e=>at=e.clientX+' '+e.clientY)</script></body>");
+    const double ratio = _wtof(exec(v, L"devicePixelRatio").c_str());
+    check(fabs(ratio - page) < 0.001, L"scale: devicePixelRatio", std::to_wstring(ratio));
+    v.controller->put_Bounds(RECT{30, 60, 630, 460});
+    size_is(v, 600 / app, 400 / app, L"scale: Bounds are the application's pixels");
+
+    if (_wgetenv(L"WV2_HEADLESS")) {
+        SetForegroundWindow(v.hwnd);
+        POINT p = {30 + 450, 60 + 330};
+        ClientToScreen(v.hwnd, &p);
+        const double pixel = page / app;
+        run_sh(L"xdotool mousemove " + std::to_wstring((int)(p.x * pixel + 0.5)) + L" " + std::to_wstring((int)(p.y * pixel + 0.5)) + L" click 1");
+        int x = 0, y = 0;
+        const std::wstring got = exec(v, L"at");
+        if (got.size() > 2) swscanf(got.c_str() + 1, L"%d %d", &x, &y);
+        check(abs(x - (int)(450 / app)) <= 1 && abs(y - (int)(330 / app)) <= 1, L"scale: a click", got);
+    }
+
+    IStream* image = nullptr;
+    CreateStreamOnHGlobal(nullptr, TRUE, &image);
+    HRESULT captured = E_PENDING;
+    v.webview->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, image,
+        Handler<ICoreWebView2CapturePreviewCompletedHandler>([&](HRESULT hr) { captured = hr; return S_OK; }));
+    wait_until([&] { return captured != E_PENDING; }, 10000);
+    BYTE head[24] = {};
+    ULONG read = 0;
+    image->Seek({}, STREAM_SEEK_SET, nullptr);
+    image->Read(head, sizeof(head), &read);
+    image->Release();
+    const int width = head[18] << 8 | head[19], height = head[22] << 8 | head[23];
+    check(captured == S_OK && read == 24 && abs(width - 600) <= 2 && abs(height - 400) <= 2,
+          L"scale: CapturePreview has the application's pixels", std::to_wstring(width) + L"x" + std::to_wstring(height));
+
+    c3->put_BoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RASTERIZATION_SCALE);
+    v.controller->put_Bounds(RECT{20, 40, 420, 340});
+    size_is(v, 400, 300, L"scale: Bounds in units with USE_RASTERIZATION_SCALE");
+    RECT rc = {};
+    v.controller->get_Bounds(&rc);
+    check(rc.left == 20 && rc.top == 40 && rc.right == 420 && rc.bottom == 340, L"scale: get_Bounds gives them back");
+    c3->put_BoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS);
+    c3->Release();
 }
 
 // The click that gives a page the focus opens a drop-down list, which stays: the page does not lose the
@@ -4968,9 +5076,14 @@ static DWORD WINAPI broken_server_thread(void* param)
         send(c, head.data(), (int)head.size(), 0);
         if (first) {
             send(c, all.data(), 300000, 0);
-            Sleep(4000);
-            linger reset = {1, 0};
-            setsockopt(c, SOL_SOCKET, SO_LINGER, (char*)&reset, sizeof(reset));
+            if (line.find("?end") != std::string::npos) {   // it ends in order, only too early
+                shutdown(c, SD_SEND);
+                while (recv(c, buf, sizeof(buf), 0) > 0) {}
+            } else {
+                Sleep(4000);
+                linger reset = {1, 0};
+                setsockopt(c, SOL_SOCKET, SO_LINGER, (char*)&reset, sizeof(reset));
+            }
         } else {
             for (int at = start; at < total;) {
                 int sent = send(c, all.data() + at, total - at, 0);
@@ -5081,6 +5194,16 @@ static void test_broken_downloads(View& v)
         check(request.find(L"bytes=300000-") != std::wstring::npos, L"broken download: only the rest is asked for", request);
         DeleteFileW(path_of(ops.back()).c_str());
     }
+    if (start(L"/range?end")) {
+        // the browser asks for the rest by itself, with a new operation
+        wait_until([&] { return state_of(ops.back()) != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS; }, 15000);
+        pump_ms(300);
+        const std::wstring all = files(), request = widen(server.find("GET /range?end"));
+        check(whole(path_of(ops.back())) && all.find(L'[') == all.rfind(L'['), L"broken download: ended too early, continued by itself",
+              all + path_of(ops.back()) + L" " + shown(ops.back()));
+        check(request.find(L"bytes=300000-") != std::wstring::npos, L"broken download: with a request for the rest", request);
+        DeleteFileW(path_of(ops.back()).c_str());
+    }
     if (ICoreWebView2DownloadOperation* op = start(L"/norange?2")) {
         broken(op);
         check(shown(op) == L"1 12 1" && files().empty(), L"broken download: nothing is left if the rest cannot be asked for", shown(op) + files());
@@ -5141,6 +5264,7 @@ static void test_broken_downloads(View& v)
 
 int wmain(int argc, wchar_t** argv)
 {
+    if (_wgetenv(L"WV2_TEST_AWARE")) SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     WCHAR temp_path[MAX_PATH] = L"";
     GetTempPathW(MAX_PATH, temp_path);
@@ -5190,6 +5314,7 @@ int wmain(int argc, wchar_t** argv)
         {L"settings_defaults", test_settings_defaults},
         {L"keyboard_focus", test_keyboard_focus},
         {L"mouse_position", test_mouse_position},
+        {L"scale", test_scale},
         {L"click_opens_list", test_click_opens_list},
         {L"context_menu_items", test_context_menu_items},
         {L"focus_two_windows", test_focus_two_windows},

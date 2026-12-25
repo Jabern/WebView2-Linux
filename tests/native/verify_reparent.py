@@ -242,6 +242,8 @@ def main() -> int:
             name = line.split()[0]
             ids = {k: int(v, 16) for k, v in re.findall(r"(\w+)=([0-9a-f]+)", line)}
             child, top = ids.get("child", 0), ids.get("top", 0)
+            # the pixels of the program, which is not DPI aware, are larger than the screen's at 150 %
+            scale = ids.get("percent", 100) / 100
             up = x.ancestors(child) if child else None
             check(up is not None and top in up, f"{name}: the WebView's X window is in its top-level window",
                   line)
@@ -254,7 +256,7 @@ def main() -> int:
             nb = ids.get("neighbour", 0)
             if nb:
                 g = x.geometry(nb)
-                check(g is not None and (g[2], g[3]) == (ids.get("nw"), ids.get("nh")),
+                check(g is not None and (g[2], g[3]) == (int(ids.get("nw") * scale + 0.5), int(ids.get("nh") * scale + 0.5)),
                       f"{name}: a neighbour's X window has its window's size",
                       f"X {g} window {ids.get('nw')}x{ids.get('nh')}")
             # a layered child moved inside its parents is not cut by the shape of its surface
@@ -301,8 +303,9 @@ def main() -> int:
             # restored: as much of it shows, and takes clicks, as its 600x400 pane leaves
             for kind, what in ((1, "clip"), (2, "input")) if name == "restore_pane" else ():
                 area = x.shape_area(child, kind) if child else 0
-                check(area is None or area == 600 * 400, f"{name}: the WebView's {what} shape is back",
-                      f"area {area} of {600 * 400}")
+                want = int(600 * scale + 0.5) * int(400 * scale + 0.5)
+                check(area is None or area == want, f"{name}: the WebView's {what} shape is back",
+                      f"area {area} of {want}")
             # Wine selects key and button events on its top-level windows; watching it as a host
             # window instead would cut them to StructureNotify, and the window would stop answering
             wanted = 0x1 | 0x4  # KeyPressMask | ButtonPressMask

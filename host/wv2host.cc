@@ -4331,9 +4331,9 @@ static bool menu_blob_read_string(const std::string& blob, size_t& pos, std::str
   return true;
 }
 
-// The items of an application's that it has not disabled: CEF says that of all commands it does not
-// know (UI thread, those of the menu that is made)
-static std::set<int> app_menu_enabled;
+// The items of an application's that it has not disabled, and the checked ones: CEF says of all
+// commands it does not know that they are disabled and not checked (UI thread, those of the menu that is made)
+static std::set<int> app_menu_enabled, app_menu_checked;
 
 static bool populate_menu_model(CefRefPtr<CefMenuModel> model, const std::string& blob, size_t& pos) {
   uint32_t count = 0;
@@ -4347,6 +4347,7 @@ static bool populate_menu_model(CefRefPtr<CefMenuModel> model, const std::string
         !menu_blob_read_string(blob, pos, label)) return false;
     int command_id = static_cast<int>(static_cast<int32_t>(command_u));
     if (command_id > APP_MENU_COMMAND_FIRST && (flags & 1)) app_menu_enabled.insert(command_id);
+    if (command_id > APP_MENU_COMMAND_FIRST && (flags & 2)) app_menu_checked.insert(command_id);
     CefRefPtr<CefMenuModel> sub;
     if (model) {
       switch (kind) {
@@ -4383,6 +4384,7 @@ static void rebuild_menu_model(CefRefPtr<CefMenuModel> model, const std::string&
   if (!model) return;
   model->Clear();
   app_menu_enabled.clear();
+  app_menu_checked.clear();
   size_t pos = 0;
   populate_menu_model(model, blob, pos);
 }
@@ -5613,8 +5615,9 @@ static std::vector<ContextMenuOverlayNode> context_menu_nodes_from_model(
     ContextMenuOverlayNode node;
     node.command_id = model->GetCommandIdAt(i);
     node.label = model->GetLabelAt(i).ToString();
-    node.enabled = node.command_id > APP_MENU_COMMAND_FIRST ? app_menu_enabled.count(node.command_id) != 0 : model->IsEnabledAt(i);
-    node.checked = model->IsCheckedAt(i);
+    const bool of_app = node.command_id > APP_MENU_COMMAND_FIRST;
+    node.enabled = of_app ? app_menu_enabled.count(node.command_id) != 0 : model->IsEnabledAt(i);
+    node.checked = of_app ? app_menu_checked.count(node.command_id) != 0 : model->IsCheckedAt(i);
     CefMenuModel::MenuItemType type = model->GetTypeAt(i);
     switch (type) {
       case MENUITEMTYPE_CHECK: node.kind = 1; break;
@@ -15692,7 +15695,7 @@ static bool action_ui_open_popup_ui(ExtensionRuntime* rt, const std::string& url
   views[id] = v;
   set_hidden_extension_view_id(id, true);
   CefWindowInfo info;
-  info.SetAsChild(xid, CefRect(0, 0, popup_w, popup_h));
+  info.SetAsChild(xid, CefRect(0, 0, 360, 260));   // in units
   CefBrowserSettings settings;
   settings.background_color = 0xffffffff;
   v->client = new Client(id);
@@ -16748,6 +16751,13 @@ static void handle_msg(Msg m) {
     }
     XSelectInput(watch_display, v->parent_xid, StructureNotifyMask);
     XFlush(watch_display);
+    if (page_scale != 1) {
+      // The application's pixels may be larger than the screen's, and CEF wants units
+      XWindowAttributes window;
+      if (XGetWindowAttributes(watch_display, v->parent_xid, &window)) w = window.width, h = window.height;
+      w = static_cast<int>(std::ceil(w / page_scale));
+      h = static_cast<int>(std::ceil(h / page_scale));
+    }
     CefWindowInfo info;
     info.SetAsChild(v->parent_xid, CefRect(0, 0, w > 0 ? w : 1, h > 0 ? h : 1));
     CefBrowserSettings settings;

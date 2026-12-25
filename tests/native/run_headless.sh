@@ -46,7 +46,7 @@ chmod +x "$INNER"
 set +e
 env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY WV2_HERE="$HERE" WV2_HEADLESS=1 \
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--password-store=basic --use-fake-device-for-media-stream" \
-    dbus-run-session --config-file="$BUS" -- mutter --wayland --headless --virtual-monitor 1920x1080 \
+    dbus-run-session --config-file="$BUS" -- mutter --wayland --headless --virtual-monitor "${WV2_SCREEN:-1920x1080}" \
     --wayland-display "wv2-test-$$" -- "$INNER" "$@"
 rc=$?
 rm -f "$INNER" "$BUS"
