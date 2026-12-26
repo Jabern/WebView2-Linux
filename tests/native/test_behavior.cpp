@@ -4062,7 +4062,10 @@ static void test_scale_change(View&)
         image->Read(head, sizeof(head), &read);
         image->Release();
         const int wide = head[18] << 8 | head[19], high = head[22] << 8 | head[23];
-        check(captured == S_OK && abs(wide - 600) <= 2 && abs(high - 400) <= 2, (L"scale change: CapturePreview " + when).c_str(),
+        // Wine, the page's units and the picture each round; for a window that is made smaller a screen pixel
+        // is more than one of the application's
+        const int off = dpi < 144 ? 4 : 2;
+        check(captured == S_OK && abs(wide - 600) <= off && abs(high - 400) <= off, (L"scale change: CapturePreview " + when).c_str(),
               std::to_wstring(wide) + L"x" + std::to_wstring(high));
     };
     auto refresh = [&](const WCHAR* how) {
