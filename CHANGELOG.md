@@ -10,6 +10,8 @@
   monitor's scale soon counts again, with an event.
 - After such a change, the mouse and pointer positions an application gives a composition controller, the
   size of `CapturePreview`, the first size of a new WebView and the location of a context menu are right.
+- A control of the application gets its keys also while the mouse pointer is over a page in the same window.
+  They were lost.
 
 ## v0.3
 

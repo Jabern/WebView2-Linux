@@ -3686,6 +3686,62 @@ static void test_keyboard_focus(View& v)
     GetWindowTextW(edit, text, 16);
     check(!wcscmp(text, L"ce") && exec(v, L"keys") == L"\"abd\"", L"keyboard focus: the control gets keys after the page",
           std::wstring(text) + L" page " + exec(v, L"keys"));
+
+    // and with the pointer over the page, where X would give them to the page's window
+    POINT over = {200, 200};
+    ClientToScreen(v.hwnd, &over);
+    run_sh(move_to(over));
+    SetWindowTextW(edit, L"");
+    run_sh(L"xdotool key h key shift+i key --repeat 3 --delay 30 j");
+    GetWindowTextW(edit, text, 16);
+    check(!wcscmp(text, L"hIjjj") && exec(v, L"keys") == L"\"abd\"", L"keyboard focus: the control gets keys with the pointer over the page",
+          std::wstring(text) + L" page " + exec(v, L"keys"));
+    // each key once, and its release at the same window, also when the pointer leaves the page meanwhile
+    static std::wstring seen;
+    static WNDPROC edit_proc;
+    edit_proc = (WNDPROC)SetWindowLongPtrW(edit, GWLP_WNDPROC, (LONG_PTR)(WNDPROC)[](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (msg == WM_KEYDOWN) { seen += L'+'; seen += wp == VK_CONTROL ? L'^' : (wchar_t)wp; }
+        if (msg == WM_KEYUP) { seen += L'-'; seen += wp == VK_CONTROL ? L'^' : (wchar_t)wp; }
+        return CallWindowProcW(edit_proc, hwnd, msg, wp, lp);
+    });
+    seen.clear();
+    run_sh(L"xdotool key m key n");
+    check(seen == L"+M-M+N-N", L"keyboard focus: each key once with the pointer over the page", seen);
+    seen.clear();
+    run_sh(L"xdotool key ctrl+q");
+    std::wstring over_page = seen;
+    run_sh(L"xdotool mousemove 0 0");
+    seen.clear();
+    run_sh(L"xdotool key ctrl+q");
+    check(seen.size() == 8 && over_page == seen, L"keyboard focus: a shortcut with the pointer over the page as elsewhere", over_page + L" " + seen);
+    run_sh(move_to(over));
+    seen.clear();
+    run_sh(L"xdotool keydown o; xdotool mousemove 0 0; sleep 0.1; xdotool keyup o");
+    check(seen.size() >= 4 && seen.substr(seen.size() - 2) == L"-O" && seen.find(L"-O") == seen.size() - 2 && !(GetAsyncKeyState('O') & 0x8000),
+          L"keyboard focus: a key held while the pointer leaves the page", seen);
+    seen.clear();
+    run_sh(L"xdotool keydown p; " + move_to(over) + L"; sleep 0.1; xdotool keyup p");
+    check(seen.size() >= 4 && seen.substr(seen.size() - 2) == L"-P" && seen.find(L"-P") == seen.size() - 2 && !(GetAsyncKeyState('P') & 0x8000),
+          L"keyboard focus: a key held while the pointer enters the page", seen);
+    seen.clear();
+    run_sh(L"xdotool keydown r; sleep 1; xdotool keyup r");
+    check(seen.size() > 6 && seen.find(L"-R") == seen.size() - 2 && !(GetAsyncKeyState('R') & 0x8000),
+          L"keyboard focus: a held key repeats, and is released once", seen);
+    SetWindowLongPtrW(edit, GWLP_WNDPROC, (LONG_PTR)edit_proc);
+    SetWindowTextW(edit, L"hIjjj");
+    v.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    pump_ms(500);
+    run_sh(L"xdotool key k");
+    GetWindowTextW(edit, text, 16);
+    check(!wcscmp(text, L"hIjjj") && exec(v, L"keys") == L"\"abdk\"", L"keyboard focus: and the page when it has the focus",
+          std::wstring(text) + L" page " + exec(v, L"keys"));
+    SetFocus(edit);
+    pump_ms(500);
+    run_sh(L"xdotool key l");
+    GetWindowTextW(edit, text, 16);
+    check(wcslen(text) == 6 && wcschr(text, L'l') && exec(v, L"keys") == L"\"abdk\"", L"keyboard focus: and the control again",
+          std::wstring(text) + L" page " + exec(v, L"keys"));
+    run_sh(L"xdotool mousemove 0 0");
     DestroyWindow(edit);
 
     // the WebView gets the focus while its window is not on the screen yet; when the window is

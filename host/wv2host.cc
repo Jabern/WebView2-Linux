@@ -15920,6 +15920,8 @@ static void clicks_init() {
     fprintf(stderr, "wv2host: no XInput 2: pages can take the focus without a click\n");
 }
 
+static bool window_inside(Display* d, ::Window win, ::Window outer);
+
 // While the application's window around it has the keyboard, Chromium believes to have the focus as
 // soon as the mouse pointer is in its window. The X server takes that back when the window gets the
 // keyboard with a click: the page lost the focus for a moment, and a drop-down list that the click
@@ -15934,6 +15936,43 @@ static void page_no_pointer_focus(::Window win) {
   XFlush(watch_display);
 }
 
+// Which input of a page's window comes here as well as to Chromium: clicks, and the keys while the page
+// does not have the keyboard. X gives the keys of the application's window to the page's when the pointer
+// is in that, and Chromium drops them.
+static void page_input_select(::Window win, bool keys) {
+  if (!xi_opcode) return;
+  unsigned char bits[XIMaskLen(XI_LASTEVENT)] = {};
+  XIEventMask mask = {XIAllMasterDevices, sizeof(bits), bits};
+  XISetMask(bits, XI_ButtonPress);
+  if (keys) {
+    XISetMask(bits, XI_KeyPress);
+    XISetMask(bits, XI_KeyRelease);
+  }
+  xi_select(watch_display, win, &mask, 1);
+}
+
+// Gives such a key to the window that has the keyboard, if the page's is in that
+static void page_key_pass_on(const XIDeviceEvent& key) {
+  ::Window focus = 0, child;
+  int revert;
+  XGetInputFocus(watch_display, &focus, &revert);
+  // (not to the page's own, should it have the keyboard meanwhile: Chromium has had the key)
+  if (focus <= PointerRoot || focus == key.event || !window_inside(watch_display, key.event, focus)) return;
+  XEvent ev = {};
+  ev.xkey.type = key.evtype == XI_KeyPress ? KeyPress : KeyRelease;
+  ev.xkey.window = focus;
+  ev.xkey.root = key.root;
+  ev.xkey.time = key.time;
+  ev.xkey.x_root = static_cast<int>(key.root_x);
+  ev.xkey.y_root = static_cast<int>(key.root_y);
+  XTranslateCoordinates(watch_display, key.root, focus, ev.xkey.x_root, ev.xkey.y_root, &ev.xkey.x, &ev.xkey.y, &child);
+  ev.xkey.state = (key.mods.effective & 0xff) | (key.group.effective & 3) << 13;
+  ev.xkey.keycode = key.detail;
+  ev.xkey.same_screen = True;
+  XSendEvent(watch_display, focus, False, ev.xkey.type == KeyPress ? KeyPressMask : KeyReleaseMask, &ev);
+  XFlush(watch_display);
+}
+
 static void page_window_watch(uint32_t view, ::Window win) {
   if (!watch_display || !damage_event || !win) return;
   std::lock_guard<std::mutex> lock(page_windows_lock);
@@ -15941,12 +15980,10 @@ static void page_window_watch(uint32_t view, ::Window win) {
   p.view = view;
   XSelectInput(watch_display, win, SubstructureNotifyMask | StructureNotifyMask | FocusChangeMask | EnterWindowMask | VisibilityChangeMask);
   page_no_pointer_focus(win);   // the pointer may be in it already
-  if (xi_opcode) {
-    unsigned char bits[XIMaskLen(XI_ButtonPress)] = {};
-    XIEventMask mask = {XIAllMasterDevices, sizeof(bits), bits};
-    XISetMask(bits, XI_ButtonPress);
-    xi_select(watch_display, win, &mask, 1);
-  }
+  ::Window focus = 0;
+  int revert;
+  XGetInputFocus(watch_display, &focus, &revert);
+  page_input_select(win, focus != win);
   XDamageCreate(watch_display, win, XDamageReportRawRectangles);
   ::Window root, parent, *children = nullptr;
   unsigned int count = 0;
@@ -15967,6 +16004,8 @@ static bool page_clicked(XEvent& ev) {
     std::lock_guard<std::mutex> lock(page_windows_lock);
     auto it = page_windows.find(click.event);
     if (it != page_windows.end() && (click.detail < 4 || click.detail > 7)) view = it->second.view;  // 4 to 7: the wheel
+  } else if (ev.xcookie.evtype == XI_KeyPress || ev.xcookie.evtype == XI_KeyRelease) {
+    page_key_pass_on(*static_cast<XIDeviceEvent*>(ev.xcookie.data));
   }
   XFreeEventData(watch_display, &ev.xcookie);
   if (view) {
@@ -15992,6 +16031,12 @@ static bool page_window_event(const XEvent& ev) {
       ev.xfocus.mode != NotifyGrab && ev.xfocus.mode != NotifyUngrab && page_windows.count(ev.xfocus.window))
     page_no_pointer_focus(ev.xfocus.window);
   if (ev.type == FocusIn || ev.type == FocusOut) {
+    if ((ev.xfocus.detail == NotifyAncestor || ev.xfocus.detail == NotifyInferior || ev.xfocus.detail == NotifyNonlinear) &&
+        ev.xfocus.mode != NotifyGrab &&
+        ev.xfocus.mode != NotifyUngrab && page_windows.count(ev.xfocus.window)) {
+      page_input_select(ev.xfocus.window, ev.type == FocusOut);
+      XFlush(watch_display);
+    }
     // Wine gives the keyboard to the application's window when the window manager activates that,
     // also after a WebView in it had got it. The loader knows whether the WebView should have it.
     auto it = page_windows.find(ev.xfocus.window);

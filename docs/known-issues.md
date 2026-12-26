@@ -58,8 +58,6 @@ documentation. Fixes are welcome; each item says what an application would notic
   `PRINTER_UNAVAILABLE`. Of the print settings it applies the printer, copies, orientation,
   page size and ranges, margins, scale, backgrounds and headers and footers.
 - `MoveFocusRequested` has no default action, and `MoveFocus` ignores the reason.
-- A control of the application that gets the focus while the mouse pointer is over a page in the
-  same window does not get the keys: X gives them to the window under the pointer.
 - A new WebView takes the keyboard for a tenth of a second or longer. If its window is not the active
   one, that can activate it.
 - Downloads in windows a page opens by itself go to the Linux user's Downloads folder, not to
@@ -72,7 +70,8 @@ documentation. Fixes are welcome; each item says what an application would notic
   cannot be written to means the Downloads folder.
 - "Save image as" and "Save link as" ask the server again, without a referrer: a site can refuse that,
   and what a form was sent for is not saved.
-- Without XInput 2 and XDamage in the X server, a page takes the focus when it loads.
+- Without XInput 2 and XDamage in the X server, a page takes the focus when it loads, and a control of the
+  application does not get the keys while the mouse pointer is over a page in the same window.
 - A touch gives a page the focus only where scripts run: not with `IsScriptEnabled` off, not in a
   sandboxed iframe without scripts, and not in a page that has replaced itself with `document.open`.
 - When the window manager does not let an application come to the front, a WebView that the
