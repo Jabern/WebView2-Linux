@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3
 
 - Display scaling: pages are drawn at the scale set in Wine (`LogPixels`), sharp instead of small or
   enlarged. In an application that is DPI aware `devicePixelRatio` and `RasterizationScale` are that scale.
