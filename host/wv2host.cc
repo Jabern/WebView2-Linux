@@ -14877,8 +14877,8 @@ class Client : public CefClient,
       std::string menu_blob;
       serialize_menu_model(model, menu_blob);
       if (request_sync(make_msg(WV2_CONTEXT_MENU_REQUEST, view_, 0,
-              {std::to_string(static_cast<int>(params->GetXCoord() / v->scale())),   // in units, as WebView2
-               std::to_string(static_cast<int>(params->GetYCoord() / v->scale())),
+              {std::to_string(std::lround(params->GetXCoord() / v->scale())),   // in units, as WebView2
+               std::to_string(std::lround(params->GetYCoord() / v->scale())),
                params->GetPageUrl().ToString(), params->GetFrameUrl().ToString(),
                params->IsEditable() ? "1" : "0", (frame && frame->IsMain()) ? "1" : "0",
                params->GetLinkUrl().ToString(), std::string(),

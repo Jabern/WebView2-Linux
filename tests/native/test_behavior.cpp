@@ -4064,7 +4064,9 @@ static void test_scale_change(View&)
         mouse->SendMouseInput(COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_DOWN, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_RIGHT_BUTTON, 0, p);
         mouse->SendMouseInput(COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_UP, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE, 0, p);
         wait_until([&] { return menu.x >= 0; }, 3000);
-        check(width && abs(menu.x - width / 3) <= 1 && abs(menu.y - height / 4) <= 1,
+        // the browser gives it in units of its own scale, which here are larger than the page's
+        const int step = dpi < 144 ? 2 : 1;
+        check(width && abs(menu.x - width / 3) <= step && abs(menu.y - height / 4) <= step,
               (L"scale change: the place of a context menu " + when).c_str(),
               std::to_wstring(menu.x) + L" " + std::to_wstring(menu.y) + L" of " + size);
         IStream* image = nullptr;
