@@ -2,10 +2,14 @@
 
 ## Unreleased
 
-- After Wine's scale was changed while an application runs, for example for another one, the mouse and
-  pointer positions it gives a composition controller, the size of `CapturePreview` and the first size of
-  a new WebView are right. Pages keep the scale the application started with; on Windows, those of an
-  application that is aware of its monitor's DPI follow it.
+- Pages follow Wine's scale when it changes while an application runs, as in Edge: a page keeps its size in
+  an application that Wine enlarges, and is laid out again, sharp, in one that is aware of its monitor's
+  DPI. That one gets `RasterizationScaleChanged`.
+- `RasterizationScale` works: with `ShouldDetectMonitorScaleChanges` off, the page is drawn at the scale the
+  application sets, and `Bounds` count in its units with `USE_RASTERIZATION_SCALE`. Without that the
+  monitor's scale soon counts again, with an event.
+- After such a change, the mouse and pointer positions an application gives a composition controller, the
+  size of `CapturePreview`, the first size of a new WebView and the location of a context menu are right.
 
 ## v0.3
 

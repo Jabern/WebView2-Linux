@@ -752,6 +752,10 @@ struct View {
   // Chromium keeps the zoom level by site. WebView2 has one for the WebView, set with ZoomFactor;
   // what the user chooses instead lasts until the next page. Levels are powers of 1.2.
   double zoom_level = 0, zoom_reported = 0;
+  // How much larger than at page_scale the page is drawn, as a level that is added to those. Chromium has
+  // one scale for all of a process
+  double scale_level = 0;
+  double scale() const { return pow(1.2, scale_level); }
   int menu_x = 0, menu_y = 0;     // where the context menu was opened, for Inspect
   std::string menu_link_url, menu_source_url;   // and on what, for "Save link as" and "Save image as"
   // IsScriptEnabled (applied from the next navigation on), IsWebMessageEnabled (new documents),
@@ -14791,14 +14795,16 @@ class Client : public CefClient,
     if (command != zoom_plus && command != zoom_minus && command != zoom_normal) return false;
     if (!v->zoom_control) return true;
     CefPostTask(TID_UI, base::BindOnce(&Client::zoom_report, this));   // once it is done
-    if (command != zoom_normal) return false;
-    browser->GetHost()->SetZoomLevel(v->zoom_level);   // the application's zoom, not Chromium's default
+    if (command != zoom_normal && !v->scale_level) return false;
+    double level = v->zoom_level;   // the application's zoom, not Chromium's default
+    if (command != zoom_normal) level = zoom_step(browser->GetHost()->GetZoomLevel() - v->scale_level, command == zoom_plus);
+    browser->GetHost()->SetZoomLevel(level + v->scale_level);
     return true;
   }
   void zoom_report() {
     View* v = view();
     if (!v || !v->browser) return;
-    double level = v->browser->GetHost()->GetZoomLevel();
+    double level = v->browser->GetHost()->GetZoomLevel() - v->scale_level;
     if (fabs(level - v->zoom_reported) < 1e-4) return;
     v->zoom_reported = level;
     char factor[32];
@@ -14809,8 +14815,20 @@ class Client : public CefClient,
   // A new page has the application's zoom, whatever Chromium remembers for its site
   void zoom_new_page(View* v) {
     CefRefPtr<CefBrowserHost> host = v->browser->GetHost();
-    if (fabs(host->GetZoomLevel() - v->zoom_level) >= 1e-4) host->SetZoomLevel(v->zoom_level);
+    const double level = v->zoom_level + v->scale_level;
+    if (fabs(host->GetZoomLevel() - level) >= 1e-4) host->SetZoomLevel(level);
     zoom_report();
+  }
+  // Chromium's next factor for Ctrl+Plus and Ctrl+Minus, counted without the scale
+  static double zoom_step(double level, bool in) {
+    static const double factors[] = {0.25, 1 / 3.0, 0.5, 2 / 3.0, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5};
+    const double now = pow(1.2, level);
+    double next = now;
+    for (double f : factors) {
+      if (in && f > now + 1e-3) return log(f) / log(1.2);
+      if (!in && f < now - 1e-3) next = f;
+    }
+    return log(next) / log(1.2);
   }
 
   // CefFocusHandler
@@ -14859,7 +14877,8 @@ class Client : public CefClient,
       std::string menu_blob;
       serialize_menu_model(model, menu_blob);
       if (request_sync(make_msg(WV2_CONTEXT_MENU_REQUEST, view_, 0,
-              {std::to_string(params->GetXCoord()), std::to_string(params->GetYCoord()),   // in units, as WebView2
+              {std::to_string(static_cast<int>(params->GetXCoord() / v->scale())),   // in units, as WebView2
+               std::to_string(static_cast<int>(params->GetYCoord() / v->scale())),
                params->GetPageUrl().ToString(), params->GetFrameUrl().ToString(),
                params->IsEditable() ? "1" : "0", (frame && frame->IsMain()) ? "1" : "0",
                params->GetLinkUrl().ToString(), std::string(),
@@ -17056,10 +17075,18 @@ static void handle_msg(Msg m) {
       static const double low = log(0.25) / log(1.2), high = log(5.0) / log(1.2);
       double wanted = strtod(m.str(0).c_str(), nullptr);
       v->zoom_level = std::min(std::max(wanted, low), high);
-      host->SetZoomLevel(v->zoom_level);
+      host->SetZoomLevel(v->zoom_level + v->scale_level);
       v->zoom_reported = v->zoom_level;
       if (fabs(wanted - v->zoom_level) >= 1e-4)
         send_msg(make_msg(WV2_ZOOM_CHANGED, v->id, 0, {wanted < low ? "0.25" : "5"}));
+      break;
+    }
+    case WV2_SET_SCALE: {
+      const double factor = strtod(m.str(0).c_str(), nullptr);
+      if (!(factor > 0)) break;
+      v->scale_level = factor == 1 ? 0 : log(factor) / log(1.2);
+      hlog("set_scale view=%u factor=%g", m.view, factor);
+      host->SetZoomLevel(v->zoom_reported + v->scale_level);   // also what the user chose stays
       break;
     }
     case WV2_SET_BACKGROUND: {

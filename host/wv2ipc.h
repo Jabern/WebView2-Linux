@@ -23,7 +23,7 @@
 /* The commands of context menu items an application makes are above this one, and above Chromium's */
 #define APP_MENU_COMMAND_FIRST 60000
 
-#define WV2_PROTOCOL_VERSION 6
+#define WV2_PROTOCOL_VERSION 7
 
 enum wv2_msg
 {
@@ -48,6 +48,7 @@ enum wv2_msg
                                DevTools, zoom control, error page, pinch zoom, status bar */
     WV2_SET_BACKGROUND,     /* ARGB */
     WV2_SET_ZOOM,           /* factor */
+    WV2_SET_SCALE,          /* factor: how much larger the page is drawn than at the browser's own scale */
     WV2_FOCUS,              /* [1: take the X keyboard focus, should a window around the page have it] */
     WV2_UNFOCUS,            /* X window, 0 for the active one: gets the X keyboard focus if the page has it */
     WV2_OPEN_DEVTOOLS,

@@ -116,6 +116,7 @@ void host_reply_default( struct host *host, const struct msg *msg );
 #define WM_WV2_MESSAGE (WM_APP + 0x7a2)
 #define WM_WV2_FOCUS_CHANGED (WM_APP + 0x7a3)
 #define WM_WV2_MOVE_FOCUS (WM_APP + 0x7a4)
+#define WM_WV2_CHECK_SCALE (WM_APP + 0x7a5)
 
 /* Events */
 

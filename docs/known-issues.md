@@ -115,8 +115,12 @@ documentation. Fixes are welcome; each item says what an application would notic
 - Some completion handlers run before the call returns, and events can be raised
   re-entrantly.
 - DevTools Protocol calls from the application share the host's own session.
-- Setting `RasterizationScale` does not change how a page is drawn, and a change of Wine's scale counts from
-  the next start of the application on. Edge applies both at once.
+- When Wine's scale changes while an application runs, `screen.width` and `outerWidth` in its pages, and the
+  size of the browser's own menus, scroll bars and dialogs, count with the scale it started with. A page
+  follows within half a second, and once Wine has given its window the new scale: that can take until the
+  window is moved. The new scale and `ZoomFactor` together enlarge a page to 5 times its first scale at most.
+- With a `RasterizationScale` of the application's own, `devicePixelRatio` is that scale; in Edge it stays
+  the monitor's.
 - In an application that is not DPI aware, a page is drawn at Wine's scale and has a `devicePixelRatio` of
   1.5 at 150 %. In Edge it has 1 and is enlarged, which is blurred.
 - At other scales than 100 % a page can be a unit wider and higher than its WebView, or two at a scale such

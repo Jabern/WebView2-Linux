@@ -4034,6 +4034,16 @@ static void test_scale_change(View&)
     c.controller->put_Bounds(RECT{0, 0, 600, 400});
     navigate_to_string(c, L"<body style='margin:0;background:#0c0'><script>window.at='';"
                           L"addEventListener('mousedown',e=>at=e.clientX+' '+e.clientY)</script></body>");
+    POINT menu = {-1, -1};
+    ICoreWebView2_11* webview11 = nullptr;
+    c.webview->QueryInterface(IID_ICoreWebView2_11, (void**)&webview11);
+    EventRegistrationToken menu_token;
+    webview11->add_ContextMenuRequested(Handler<ICoreWebView2ContextMenuRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ContextMenuRequestedEventArgs* args) {
+            args->get_Location(&menu);
+            return args->put_Handled(TRUE);
+        }), &menu_token);
+    webview11->Release();
     auto pixels = [&](const std::wstring& when) {
         pump_ms(700);
         exec(c, L"at=''");
@@ -4050,6 +4060,13 @@ static void test_scale_change(View&)
         // a third of the page's width and a quarter of its height, whatever its units are
         check(width && abs(x - width / 3) <= 1 && abs(y - height / 4) <= 1, (L"scale change: SendMouseInput " + when).c_str(),
               got + L" of " + size);
+        menu = {-1, -1};
+        mouse->SendMouseInput(COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_DOWN, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_RIGHT_BUTTON, 0, p);
+        mouse->SendMouseInput(COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_UP, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE, 0, p);
+        wait_until([&] { return menu.x >= 0; }, 3000);
+        check(width && abs(menu.x - width / 3) <= 1 && abs(menu.y - height / 4) <= 1,
+              (L"scale change: the place of a context menu " + when).c_str(),
+              std::to_wstring(menu.x) + L" " + std::to_wstring(menu.y) + L" of " + size);
         IStream* image = nullptr;
         CreateStreamOnHGlobal(nullptr, TRUE, &image);
         HRESULT captured = E_PENDING;
@@ -4086,15 +4103,106 @@ static void test_scale_change(View&)
         SetThreadDpiAwarenessContext(context);
         return now;
     };
+    // A WebView the application does nothing with: the page follows the scale of its window
+    View still;
+    int changes = 0;
+    ICoreWebView2Controller3* still3 = nullptr;
+    const bool monitor_aware = _wgetenv(L"WV2_TEST_AWARE") && !wcscmp(_wgetenv(L"WV2_TEST_AWARE"), L"monitor");
+    if (!create_view(still, L"scale follows")) { check(false, L"scale follows: a WebView"); return; }
+    still.controller->QueryInterface(IID_ICoreWebView2Controller3, (void**)&still3);
+    EventRegistrationToken token;
+    still3->add_RasterizationScaleChanged(Handler<ICoreWebView2RasterizationScaleChangedEventHandler>(
+        [&](ICoreWebView2Controller*, IUnknown*) { changes++; return S_OK; }), &token);
+    still.controller->put_Bounds(RECT{0, 0, 600, 400});
+    navigate_to_string(still, L"<body style='margin:0'>still</body>");
+    // the page is 600x400 of the application's pixels, and those are screen pixels only if it is aware of them
+    auto follows = [&](double scale, double zoom, int events, const std::wstring& when) {
+        double dpr = 0, reported = 0, width = 0, height = 0;
+        const double app = GetDpiForWindow(still.hwnd) / 96.0;
+        std::wstring got;
+        wait_until([&] {
+            got = exec(still, L"devicePixelRatio+' '+innerWidth+' '+innerHeight");
+            swscanf(got.c_str() + 1, L"%lf %lf %lf", &dpr, &width, &height);
+            still3->get_RasterizationScale(&reported);
+            return fabs(dpr - scale * zoom) < 0.001 && fabs(width - 600 / app / zoom) <= 2;
+        }, 4000);
+        pump_ms(300);
+        check(fabs(dpr - scale * zoom) < 0.001 && fabs(width - 600 / app / zoom) <= 2 && fabs(height - 400 / app / zoom) <= 2,
+              (L"scale follows: the page " + when).c_str(), got);
+        check(reported == app && changes == events, (L"scale follows: RasterizationScale " + when).c_str(),
+              std::to_wstring(reported) + L" events " + std::to_wstring(changes));
+        changes = 0;
+    };
     // Wine places all windows again the first time a display mode is set. If the same one is set later, a
     // window has the old scale until it is placed the next time
     UINT now = refresh(L"refresh_monitors_same");
     check(now && now != dpi, L"scale change: the monitor has another scale first", std::to_wstring(now));
+    const UINT before = now;
     pixels(L"before");
+    follows(now / 96.0, 1, 0, L"before");
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"LogPixels", REG_DWORD, &dpi, sizeof(dpi));
     now = refresh(L"refresh_monitors_same");
     check(now == dpi, L"scale change: the monitor has the new scale", std::to_wstring(now));
     pixels(L"before the window is placed again");
+    follows((monitor_aware ? GetDpiForWindow(still.hwnd) : before) / 96.0, 1, 0, L"in a window that has the old scale");
+    SetWindowPos(still.hwnd, nullptr, 9, 9, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    follows(dpi / 96.0, 1, monitor_aware, L"when its window has the new scale");
+    navigate_to_string(still, L"<body style='margin:0'>another</body>");
+    follows(dpi / 96.0, 1, 0, L"after a navigation");
+    int zooms = 0;
+    double factor = 0;
+    still.controller->add_ZoomFactorChanged(Handler<ICoreWebView2ZoomFactorChangedEventHandler>(
+        [&](ICoreWebView2Controller* sender, IUnknown*) { zooms++; sender->get_ZoomFactor(&factor); return S_OK; }), &token);
+    still.controller->put_ZoomFactor(2);
+    follows(dpi / 96.0, 2, 0, L"with a ZoomFactor");
+    check(!zooms, L"scale follows: no ZoomFactorChanged");
+    still.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    pump_ms(300);
+    press(still, L"=", L"Equal", VK_OEM_PLUS, 2);
+    follows(dpi / 96.0, 2.5, 0, L"with the user's zoom");
+    check(zooms == 1 && fabs(factor - 2.5) < 0.001, L"scale follows: ZoomFactorChanged has the user's zoom",
+          std::to_wstring(zooms) + L" " + std::to_wstring(factor));
+    press(still, L"0", L"Digit0", '0', 2);
+    follows(dpi / 96.0, 2, 0, L"with the zoom set back");
+    zooms = 0;
+    still.controller->put_ZoomFactor(5);
+    // Chromium draws at 5 times its own scale at most
+    const double most = (std::min)(5.0, 5.0 * before / dpi);
+    follows(dpi / 96.0, most, 0, L"with the largest ZoomFactor");
+    navigate_to_string(still, L"<body style='margin:0'>a third</body>");
+    follows(dpi / 96.0, most, 0, L"with it on a new page");
+    check(!zooms, L"scale follows: no ZoomFactorChanged for the largest", std::to_wstring(factor));
+    still.controller->put_ZoomFactor(1);
+    follows(dpi / 96.0, 1, 0, L"without a ZoomFactor");
+
+    // the application's own scale, as Edge 116 has it
+    double reads = 0;
+    still3->put_RasterizationScale(3);
+    still3->get_RasterizationScale(&reads);
+    check(reads == 3 && !changes, L"scale follows: RasterizationScale reads back at once");
+    follows(dpi / 96.0, 1, 1, L"goes back to the monitor's");
+    still3->put_ShouldDetectMonitorScaleChanges(FALSE);
+    still3->put_RasterizationScale(2);
+    pump_ms(1200);
+    still3->get_RasterizationScale(&reads);
+    // (at another scale of the browser a page can be a pixel larger)
+    const wchar_t* size_near = L"(Math.abs(innerWidth-%d)<2&&Math.abs(innerHeight-%d)<2)+' '+innerWidth+' '+innerHeight";
+    WCHAR near_own[200], near_units[200];
+    swprintf(near_own, 200, size_near, 300, 200);
+    swprintf(near_units, 200, size_near, 600, 400);
+    const std::wstring own = exec(still, near_own);
+    check(own.find(L"true") == 1 && reads == 2 && !changes, L"scale follows: the application's own scale", own);
+    still3->put_BoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RASTERIZATION_SCALE);
+    still3->put_RasterizationScale(1.5);
+    pump_ms(1200);
+    const std::wstring units = exec(still, near_units);
+    check(units.find(L"true") == 1, L"scale follows: Bounds in units of that scale", units);
+    still3->put_BoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS);
+    still.controller->put_Bounds(RECT{0, 0, 600, 400});
+    still3->put_ShouldDetectMonitorScaleChanges(TRUE);
+    follows(dpi / 96.0, 1, GetDpiForWindow(still.hwnd) != 144, L"when it is detected again");
+    still3->Release();
+    close_view(still);
     now = refresh(L"refresh_monitors");
     check(now == dpi, L"scale change: the monitor still has the new scale", std::to_wstring(now));
     SetWindowPos(c.hwnd, nullptr, 0, 0, 800, 600, SWP_NOZORDER);

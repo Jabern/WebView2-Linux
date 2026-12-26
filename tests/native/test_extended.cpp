@@ -1885,12 +1885,17 @@ int wmain(int argc, wchar_t** argv)
             c3->get_RasterizationScale(&rs0);
             c3->put_RasterizationScale(1.5);
             c3->get_RasterizationScale(&rs1);
+            // the monitor's counts again after that
+            const int in_call = re.count;
+            double rs2 = 0;
+            wait_until([&]{ return re.count >= 1; }, 3000);
+            c3->get_RasterizationScale(&rs2);
             c3->put_ShouldDetectMonitorScaleChanges(FALSE);
             BOOL detect = TRUE; c3->get_ShouldDetectMonitorScaleChanges(&detect);
             c3->put_BoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS);
             COREWEBVIEW2_BOUNDS_MODE bm = COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS;
             c3->get_BoundsMode(&bm);
-            check(rreg == S_OK && re.count >= 1 && rs0 == 1.0 && rs1 == 1.5 &&
+            check(rreg == S_OK && !in_call && re.count == 1 && rs0 == 1.0 && rs1 == 1.5 && rs2 == 1.0 &&
                   detect == FALSE && bm == COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS,
                   L"Controller3 RasterizationScale/BoundsMode/ScaleChanges");
             if (rreg == S_OK) c3->remove_RasterizationScaleChanged(rtok);

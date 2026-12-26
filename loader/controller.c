@@ -42,6 +42,8 @@ struct controller
     double zoom;
     double rasterization_scale;
     BOOL detect_scale_changes;
+    BOOL own_scale;         /* the application set the rasterization scale, and it counts */
+    double drawn_scale;     /* the last factor sent with WV2_SET_SCALE */
     WCHAR *profile_name;
     WCHAR *script_locale;
     BOOL in_private;
@@ -112,6 +114,9 @@ static void send_simple( struct controller *controller, UINT type )
 
 #define FOCUS_TIMER 1
 #define LEAVE_TIMER 2
+#define SCALE_TIMER 3
+
+static void controller_check_scale( struct controller *controller );
 
 static BOOL in_menu(void)
 {
@@ -192,6 +197,11 @@ static LRESULT host_window_message( struct controller *controller, HWND hwnd, UI
             if (GetFocus() != hwnd) controller_leave_keyboard( controller, GetFocus() );
             return 0;
         }
+        if (controller && wparam == SCALE_TIMER)
+        {
+            controller_check_scale( controller );
+            return 0;
+        }
         if (!controller || wparam != FOCUS_TIMER) break;
         if (GetFocus() != hwnd) KillTimer( hwnd, FOCUS_TIMER );
         else if (controller->focus_checks && !--controller->focus_checks) SetTimer( hwnd, FOCUS_TIMER, 500, NULL );
@@ -219,6 +229,9 @@ static LRESULT host_window_message( struct controller *controller, HWND hwnd, UI
         else if (focus == (HWND)lparam || focus == GetParent( hwnd )) SetFocus( hwnd );
         return 0;
     }
+    case WM_WV2_CHECK_SCALE:
+        if (controller) controller_check_scale( controller );
+        return 0;
     case WM_WV2_FOCUS_CHANGED:
         if (controller && controller->focus_pending) controller_take_keyboard( controller );
         if (!controller || controller->closed || controller->has_focus == controller->focus_reported) return 0;
@@ -382,6 +395,9 @@ static void controller_message_dispatch( struct controller *controller, struct m
     switch (msg->type)
     {
     case WV2_CREATED:
+        /* Wine does not tell a window that its DPI changed */
+        if (controller->window) SetTimer( controller->window, SCALE_TIMER, 500, NULL );
+        controller_check_scale( controller );
         if (controller->is_composition)
         {
             ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler *comp_handler =
@@ -642,16 +658,21 @@ static RECT pixel_bounds( struct controller *controller )
     return rect;
 }
 
+static void controller_place_window( struct controller *controller )
+{
+    RECT rect = pixel_bounds( controller );
+    if (controller->window)
+        SetWindowPos( controller->window, NULL, rect.left, rect.top, max( 0, rect.right - rect.left ),
+                      max( 0, rect.bottom - rect.top ), SWP_NOZORDER | SWP_NOACTIVATE );
+}
+
 static HRESULT STDMETHODCALLTYPE controller_put_Bounds( ICoreWebView2Controller4 *iface, RECT value )
 {
     struct controller *controller = impl_from_ICoreWebView2Controller4( iface );
 
     TRACE( "iface %p, bounds %s\n", iface, wine_dbgstr_rect( &value ) );
     controller->bounds = value;
-    value = pixel_bounds( controller );
-    if (controller->window)
-        SetWindowPos( controller->window, NULL, value.left, value.top, max( 0, value.right - value.left ),
-                      max( 0, value.bottom - value.top ), SWP_NOZORDER | SWP_NOACTIVATE );
+    controller_place_window( controller );
     return S_OK;
 }
 
@@ -857,10 +878,17 @@ static HRESULT STDMETHODCALLTYPE controller_put_RasterizationScale( ICoreWebView
     struct controller *controller = impl_from_ICoreWebView2Controller4( iface );
 
     TRACE( "iface %p, value %f\n", iface, value );
-    if (value <= 0) return E_INVALIDARG;
-    if (value == controller->rasterization_scale) return S_OK;
+    if (!(value > 0)) return E_INVALIDARG;
     controller->rasterization_scale = value;
-    event_invoke( &controller->rasterization_scale_changed, controller_sender( controller ), NULL );
+    if (controller->detect_scale_changes)
+    {
+        /* it reads back until the monitor's one counts again, which raises the event */
+        if (controller->window) PostMessageW( controller->window, WM_WV2_CHECK_SCALE, 0, 0 );
+        return S_OK;
+    }
+    controller->own_scale = TRUE;
+    if (controller->bounds_mode == COREWEBVIEW2_BOUNDS_MODE_USE_RASTERIZATION_SCALE) controller_place_window( controller );
+    controller_check_scale( controller );
     return S_OK;
 }
 
@@ -878,6 +906,7 @@ static HRESULT STDMETHODCALLTYPE controller_put_ShouldDetectMonitorScaleChanges(
 {
     struct controller *controller = impl_from_ICoreWebView2Controller4( iface );
     controller->detect_scale_changes = !!value;
+    if (controller->window) PostMessageW( controller->window, WM_WV2_CHECK_SCALE, 0, 0 );
     return S_OK;
 }
 
@@ -1037,10 +1066,45 @@ void controller_pixel_dpi( struct controller *controller, UINT *app, UINT *scree
     wide = own.right > own.bottom;
     if (dpi && (wide ? real.right : real.bottom))
     {
-        UINT has = wide ? MulDiv( *app, real.right, own.right ) : MulDiv( *app, real.bottom, own.bottom );
-        /* a small window's size does not tell it exactly */
-        if (abs( (int)(has - dpi) ) > 1) *screen = MulDiv( *screen, has, dpi );
+        int size = wide ? own.right : own.bottom, start = page_dpi();
+        int has = MulDiv( *app, wide ? real.right : real.bottom, size ), off = 1 + *app / size;
+        /* a small window's size does not tell it exactly, but mostly it is one of these */
+        if (abs( has - (int)dpi ) <= off) has = dpi;
+        else if (abs( has - start ) <= off) has = start;
+        *screen = MulDiv( *screen, has, dpi );
     }
+}
+
+/* Draws the page at the scale of the window it is in: that of the monitor if the application is aware of
+ * it, otherwise by how much Wine enlarges the window, so that the page keeps its size. A scale that the
+ * application set counts instead of its own DPI. The browser has the scale Wine had when it started. */
+static void controller_check_scale( struct controller *controller )
+{
+    double monitor = (double)controller_dpi( controller ) / USER_DEFAULT_SCREEN_DPI, scale;
+    struct msg_writer w;
+    UINT app, screen;
+    BOOL changed;
+    char text[32];
+
+    if (controller->closed) return;
+    if (controller->detect_scale_changes) controller->own_scale = FALSE;
+    controller_pixel_dpi( controller, &app, &screen );
+    scale = (controller->own_scale ? controller->rasterization_scale : monitor) * screen / app;
+    scale = scale * USER_DEFAULT_SCREEN_DPI / page_dpi();
+    if (fabs( scale - controller->drawn_scale ) > 1e-4)
+    {
+        controller->drawn_scale = scale;
+        TRACE( "controller %p is drawn at %f of the browser's scale\n", controller, scale );
+        sprintf( text, "%.12g", scale );
+        msg_start( &w, WV2_SET_SCALE, controller->view, 0 );
+        msg_add_str( &w, text );
+        host_send( controller->host, &w );
+    }
+    changed = controller->detect_scale_changes && controller->rasterization_scale != monitor;
+    if (!changed) return;
+    controller->rasterization_scale = monitor;
+    if (controller->bounds_mode == COREWEBVIEW2_BOUNDS_MODE_USE_RASTERIZATION_SCALE) controller_place_window( controller );
+    event_invoke( &controller->rasterization_scale_changed, controller_sender( controller ), NULL );
 }
 
 /* The application's pixels to those of the screen. The first one of them: the browser rounds down
@@ -1330,6 +1394,7 @@ static HRESULT controller_create_internal( struct environment *env, HWND parent,
     controller->zoom = 1.0;
     controller->rasterization_scale = (double)controller_dpi( controller ) / USER_DEFAULT_SCREEN_DPI;
     controller->detect_scale_changes = TRUE;
+    controller->drawn_scale = 1.0;
     controller->allow_external_drop = TRUE;
     controller->cursor = LoadCursorW( NULL, (const WCHAR *)IDC_ARROW );
     controller->system_cursor_id = 32512;   /* IDC_ARROW */
