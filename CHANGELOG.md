@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.1
+
+- `window.close()` in a page raises `WindowCloseRequested`, if the page is the only one in its history or was
+  opened by another page. Before, it ended the page and left a WebView that did nothing more.
+- `GoBack` and `GoForward` also go to the entries a page made without a click, with `history.pushState` for
+  example. Before, they left the page. The first page an application shows has nothing to go back to.
+- `NewWindowRequested` is raised for windows a script opens without a click. Without a handler they open.
+- `Navigate` refuses what is no address, such as `example.com` without `https://`, with `E_INVALIDARG`, and
+  takes the path of a file, such as `C:\page.html`.
+
 ## v0.4
 
 - Keys typed beside a page while the mouse pointer rested on it were lost: a text box or a command line in

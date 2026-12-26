@@ -23,7 +23,7 @@
 /* The commands of context menu items an application makes are above this one, and above Chromium's */
 #define APP_MENU_COMMAND_FIRST 60000
 
-#define WV2_PROTOCOL_VERSION 7
+#define WV2_PROTOCOL_VERSION 8
 
 enum wv2_msg
 {
@@ -166,6 +166,7 @@ enum wv2_msg
                                    lost its page: name, url */
     WV2_ZOOM_CHANGED,       /* factor: the user zoomed, a navigation ended that, or a factor out of range was adapted */
     WV2_KEYBOARD_GONE,      /* the window the WebView is in took the X keyboard focus from the page */
+    WV2_WINDOW_CLOSE,       /* the page called window.close(); it is the only one in the history */
 };
 
 /* modifiers of WV2_ACCELERATOR_KEY */

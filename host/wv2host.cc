@@ -917,6 +917,9 @@ struct View {
   std::string action_popup_ext_key;
   unsigned long action_popup_xid = 0;
   bool hidden_close_requested = false;
+  int history_steps = 0;            // asked for with GoBack and GoForward, see history_go
+  bool history_asked = false;
+  bool history_begun = false;       // the browser's own first page is out of the history
   bool hidden_navigate_pending = false;
   int hidden_pending_scripts = 0;
   int extension_window_id = 1;
@@ -3052,6 +3055,80 @@ static void devtools_then(View* v, const std::string& method, CefRefPtr<CefDicti
     if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) { done(false, nullptr); return; }
     done(true, parsed->GetDictionary());
   };
+}
+
+// The entries of a WebView's history, and which one is shown. CEF's CanGoBack passes over those a page made
+// without a click in it.
+static std::pair<int, int> history_place(View* v) {
+  struct Count : CefNavigationEntryVisitor {
+    int current = 0, total = 0;
+    bool Visit(CefRefPtr<CefNavigationEntry>, bool is_current, int index, int count) override {
+      if (is_current) current = index;
+      total = count;
+      return true;
+    }
+    IMPLEMENT_REFCOUNTING(Count);
+  };
+  CefRefPtr<Count> n = new Count;
+  if (v->browser) v->browser->GetHost()->GetNavigationEntries(n, false);
+  return {n->current, n->total};
+}
+
+// CanGoBack and CanGoForward, when they may have changed
+static void history_report(View* v) {
+  if (!v->created_sent || v->hidden_extension_tab) return;
+  auto [current, total] = history_place(v);
+  send_msg(make_msg(WV2_HISTORY_CHANGED, v->id, 0, {current > 0 ? "1" : "0", current + 1 < total ? "1" : "0"}));
+}
+
+// The first page of the application, or its error page, is there: the about:blank the browser started with
+// is not one to go back to
+static void history_begin(View* v) {
+  if (v->history_begun || !v->browser || !v->created_sent) return;
+  v->history_begun = true;
+  uint32_t id = v->id;
+  devtools_then(v, "Page.resetNavigationHistory", nullptr, [id](bool ok, CefRefPtr<CefDictionaryValue>) {
+    hlog("history_begun view=%u ok=%d", id, ok);
+    auto it = views.find(id);
+    if (it != views.end() && it->second) history_report(it->second);
+  });
+}
+
+// A page called window.close(). As in Chromium that counts for a page without a history, or in a window
+// that a page opened, which the loader knows
+static void window_close_asked(uint32_t id) {
+  auto it = views.find(id);
+  if (it == views.end() || !it->second) return;
+  send_msg(make_msg(WV2_WINDOW_CLOSE, id, 0, {history_place(it->second).second <= 1 ? "1" : "0"}));
+}
+
+// GoBack and GoForward. Chromium's own pass over the entries a page made without a click in it, which
+// would leave an application's page instead of going back in it.
+static void history_go(View* v, int step) {
+  v->history_steps += step;
+  if (v->history_asked) return;
+  v->history_asked = true;
+  uint32_t id = v->id;
+  devtools_then(v, "Page.getNavigationHistory", nullptr, [id](bool ok, CefRefPtr<CefDictionaryValue> r) {
+    auto it = views.find(id);
+    if (it == views.end() || !it->second || !it->second->browser) return;
+    View* v = it->second;
+    int steps = v->history_steps;
+    v->history_steps = 0;
+    v->history_asked = false;
+    if (!steps) return;    // another navigation came after it
+    CefRefPtr<CefListValue> entries = ok && r ? r->GetList("entries") : nullptr;
+    if (!entries) {
+      if (steps < 0) v->browser->GoBack(); else v->browser->GoForward();
+      return;
+    }
+    int current = r->GetInt("currentIndex"), last = static_cast<int>(entries->GetSize()) - 1;
+    int to = std::max(0, std::min(current + steps, last));
+    if (to == current || last < 0) return;
+    CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+    p->SetInt("entryId", entries->GetDictionary(to)->GetInt("id"));
+    v->browser->GetHost()->ExecuteDevToolsMethod(0, "Page.navigateToHistoryEntry", p);
+  });
 }
 
 using SessionReply = std::function<void(bool, CefRefPtr<CefDictionaryValue>)>;
@@ -13461,11 +13538,19 @@ class Client : public CefClient,
   CefRefPtr<CefFrameHandler> GetFrameHandler() override { return this; }
   CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
 
-  bool OnProcessMessageReceived(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
+  bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                                 CefProcessId, CefRefPtr<CefProcessMessage> message) override {
     if (!message) return false;
     std::string name = message->GetName().ToString();
     View* v = view();
+    if (name == "wv2_window_close") {
+      hlog("window_close view=%u", view_);
+      // (a moment later: what the script did to the history before comes on another way)
+      if (v && !v->hidden_extension_tab && !v->action_popup_view)
+        CefPostDelayedTask(TID_UI, base::BindOnce(&window_close_asked, view_), 50);
+      else if (browser) browser->GetHost()->CloseBrowser(false);   // a window of its own
+      return true;
+    }
     if (!v) return true;
     if (name == "wv2_user_gesture") {
       uint32_t fid = permission_frame_id_for_cef_frame(v, frame);
@@ -14182,7 +14267,12 @@ class Client : public CefClient,
     send_msg(make_msg(WV2_TITLE_CHANGED, view_, 0, {title.ToString()}));
   }
   void OnAddressChange(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, const CefString& url) override {
-    if (frame->IsMain()) { hlog("address view=%u url=%s", view_, url.ToString().c_str()); send_msg(make_msg(WV2_SOURCE_CHANGED, view_, 0, {unmap_file_url(url.ToString())})); }
+    if (!frame->IsMain()) return;
+    hlog("address view=%u url=%s", view_, url.ToString().c_str());
+    send_msg(make_msg(WV2_SOURCE_CHANGED, view_, 0, {unmap_file_url(url.ToString())}));
+    View* v = view();
+    if (!v) return;
+    history_report(v);   // for pushState and fragments nothing else comes
   }
   // ICoreWebView2Find: results of CefBrowserHost::Find
   void OnFindResult(CefRefPtr<CefBrowser>, int, int count, const CefRect&, int active_match_ordinal,
@@ -14207,8 +14297,11 @@ class Client : public CefClient,
   }
 
   // CefLoadHandler
-  void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool, bool back, bool forward) override {
-    send_msg(make_msg(WV2_HISTORY_CHANGED, view_, 0, {back ? "1" : "0", forward ? "1" : "0"}));
+  void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool loading, bool, bool) override {
+    View* v = view();
+    if (!v) return;
+    if (!loading && history_place(v).second > 1) history_begin(v);   // an error page: nothing else tells of it
+    history_report(v);
   }
   void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
     View* v = view();
@@ -14264,6 +14357,7 @@ class Client : public CefClient,
         v->nav_pending = 0;
       }
       hlog("load_start view=%u id=%llu", view_, (unsigned long long)v->nav_current);
+      history_begin(v);
       send_msg(make_msg(WV2_CONTENT_LOADING, view_, 0, {"0", std::to_string(v->nav_current)}));
       if (v->browser) zoom_new_page(v);
     }
@@ -16864,17 +16958,19 @@ static void handle_msg(Msg m) {
     case WV2_NAVIGATE:
       hlog("navigate view=%u url=%s", m.view, m.str(0).c_str());
       v->app_navigation = m.num(1) == 0;
+      v->history_steps = 0;
       v->browser->GetMainFrame()->LoadURL(map_file_url(m.str(0)));
       break;
     case WV2_NAVIGATE_STRING:
       hlog("navigate_string view=%u len=%zu", m.view, m.str(0).size());
+      v->history_steps = 0;
       v->browser->GetMainFrame()->LoadURL("data:text/html;charset=utf-8;base64," +
                                           CefBase64Encode(m.str(0).data(), m.str(0).size()).ToString());
       break;
-    case WV2_GO_BACK: v->browser->GoBack(); break;
-    case WV2_GO_FORWARD: v->browser->GoForward(); break;
-    case WV2_RELOAD: v->browser->Reload(); break;
-    case WV2_STOP: v->browser->StopLoad(); break;
+    case WV2_GO_BACK: history_go(v, -1); break;
+    case WV2_GO_FORWARD: history_go(v, 1); break;
+    case WV2_RELOAD: v->history_steps = 0; v->browser->Reload(); break;
+    case WV2_STOP: v->history_steps = 0; v->browser->StopLoad(); break;
     case WV2_FIND:
       if (!m.str(0).empty())
         v->browser->GetHost()->Find(m.str(0), m.num(1) != 0, m.num(2) != 0, m.num(3) != 0);
@@ -17331,6 +17427,7 @@ static void handle_msg(Msg m) {
     }
     case WV2_NAVIGATE_REQUEST: {
       hlog("navigate_request view=%u url=%s method=%s", m.view, m.str(0).c_str(), m.str(1).c_str());
+      v->history_steps = 0;
       CefRefPtr<CefRequest> req = CefRequest::Create();
       req->SetURL(map_file_url(m.str(0)));
       std::string method = m.str(1).empty() ? "GET" : m.str(1);
@@ -17833,6 +17930,30 @@ class NameChangedV8Handler : public CefV8Handler {
   IMPLEMENT_REFCOUNTING(NameChangedV8Handler);
 };
 
+// window.close(). Chromium would end the page and leave a WebView that does nothing more, without asking
+// anybody; for WebView2 it is a question to the application.
+class WindowCloseV8Handler : public CefV8Handler {
+ public:
+  explicit WindowCloseV8Handler(CefRefPtr<CefV8Value> chromium) : chromium_(chromium) {}
+  bool Execute(const CefString&, CefRefPtr<CefV8Value> self, const CefV8ValueList&,
+               CefRefPtr<CefV8Value>& retval, CefString&) override {
+    CefRefPtr<CefV8Context> ctx = CefV8Context::GetCurrentContext();
+    CefRefPtr<CefFrame> frame = ctx ? ctx->GetFrame() : nullptr;
+    retval = CefV8Value::CreateUndefined();
+    if (!frame) return true;
+    std::string url = frame->GetURL().ToString();
+    if (url.rfind("chrome-extension:", 0) == 0 || url.rfind("devtools:", 0) == 0) {
+      if (chromium_ && chromium_->IsFunction()) chromium_->ExecuteFunction(self, {});
+      return true;
+    }
+    frame->SendProcessMessage(PID_BROWSER, CefProcessMessage::Create("wv2_window_close"));
+    return true;
+  }
+ private:
+  CefRefPtr<CefV8Value> chromium_;
+  IMPLEMENT_REFCOUNTING(WindowCloseV8Handler);
+};
+
 class PermNotifyV8Handler : public CefV8Handler {
  public:
   bool Execute(const CefString&, CefRefPtr<CefV8Value>, const CefV8ValueList& args,
@@ -18213,6 +18334,8 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
     cl->AppendSwitch("disable-breakpad");
     cl->AppendSwitch("no-default-browser-check");
     cl->AppendSwitch("no-pings");
+    // windows opened without a click are the application's to refuse, in NewWindowRequested
+    cl->AppendSwitch("disable-popup-blocking");
     append_list_switch(cl, "disable-features",
         "PersistentHistograms,MediaRouter,DialMediaRouteProvider,Translate,"
         "OptimizationHints,OptimizationHintsFetching,OptimizationGuideModelDownloading,"
@@ -18273,7 +18396,7 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
     send_msg(make_msg(WV2_READY, 0, 0, {std::to_string(WV2_PROTOCOL_VERSION), CEF_VERSION, g_profile_folder}));
     std::thread(read_ipc).detach();
   }
-  void OnContextCreated(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefV8Context> context) override {
+  void OnContextCreated(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) override {
     if (!context) return;
     CefRefPtr<CefV8Value> global = context->GetGlobal();
     if (!global) return;
@@ -18297,6 +18420,9 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
     CefRefPtr<UserGestureV8Handler> gesture_handler = new UserGestureV8Handler();
     CefRefPtr<CefV8Value> gesture_fn = CefV8Value::CreateFunction("__wv2_nativeUserGesture", gesture_handler);
     global->SetValue("__wv2_nativeUserGesture", gesture_fn, V8_PROPERTY_ATTRIBUTE_NONE);
+    if (frame && frame->IsMain())
+      global->SetValue("close", CefV8Value::CreateFunction("close", new WindowCloseV8Handler(global->GetValue("close"))),
+                       V8_PROPERTY_ATTRIBUTE_NONE);
     shared_handlers[context.get()] = handler;
     CefRefPtr<CefV8Value> eval_ret;
     CefRefPtr<CefV8Exception> eval_exception;

@@ -81,8 +81,9 @@ documentation. Fixes are welcome; each item says what an application would notic
   application gives the focus then can still take the keyboard from another application.
 - HTTP 4xx and 5xx responses are reported as successful navigations, and some network
   errors map to other `WebErrorStatus` values.
-- `HistoryChanged` is raised only when `CanGoBack` or `CanGoForward` change, and late.
+- `HistoryChanged` is raised only when `CanGoBack` or `CanGoForward` change.
 - `SourceChanged.IsNewDocument` is always true.
+- `window.closed` stays false after a page called `window.close()`.
 - `ExecuteScript` called during a navigation runs in the old document.
 - `chrome.webview` message events are not `MessageEvent` objects, and a listener that
   throws stops the listeners after it.

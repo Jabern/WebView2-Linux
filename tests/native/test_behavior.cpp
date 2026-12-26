@@ -626,6 +626,130 @@ static void test_new_window(View& v)
 }
 
 // ---------------------------------------------------------------------------
+// What a page and an application do to the history and the window; each value as Edge has it
+
+static void test_history_and_close(View&)
+{
+    wprintf(L"== history, close, popups by script, addresses ==\n");
+    View w;
+    if (!create_view(w, L"history")) { check(false, L"history: a WebView"); return; }
+    serve_pages(w);
+    auto back = [&] { BOOL b = FALSE; w.webview->get_CanGoBack(&b); return b != FALSE; };
+    auto forward = [&] { BOOL b = FALSE; w.webview->get_CanGoForward(&b); return b != FALSE; };
+    auto source = [&] { LPWSTR u = nullptr; w.webview->get_Source(&u); return take_str(u); };
+    int close_asked = 0, windows = 0;
+    EventRegistrationToken close_token, window_token;
+    w.webview->add_WindowCloseRequested(Handler<ICoreWebView2WindowCloseRequestedEventHandler>(
+        [&](ICoreWebView2*, IUnknown*) { close_asked++; return S_OK; }), &close_token);
+    w.webview->add_NewWindowRequested(Handler<ICoreWebView2NewWindowRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) {
+            windows++; args->put_Handled(TRUE); return S_OK;
+        }), &window_token);
+
+    check(navigate(w, L"https://nav.test/one"), L"history: the first page loads");
+    wait_until([&]{ return !back(); }, 1000);
+    check(!back() && !forward(), L"history: nothing before the first page");
+
+    exec(w, L"close(); 1", 4000);
+    check(wait_until([&]{ return close_asked == 1; }, 3000), L"close: WindowCloseRequested for the only page");
+    check(exec(w, L"6 * 7", 4000) == L"42", L"close: the page is still there");
+    check(navigate(w, L"https://nav.test/two"), L"close: the WebView still navigates");
+    check(wait_until([&]{ return back(); }, 2000), L"history: back to the first page is possible");
+    close_asked = 0;
+    exec(w, L"close(); 1", 4000);
+    wait_until([&]{ return close_asked != 0; }, 700);
+    check(close_asked == 0, L"close: not asked for by a page with a history");
+    check(navigate(w, L"https://nav.test/three"), L"close: and the WebView still navigates");
+
+    exec(w, L"history.pushState({}, '', '/pushed'); 1", 4000);
+    check(wait_until([&]{ return source() == L"https://nav.test/pushed"; }, 3000), L"history: pushState", source());
+    w.webview->GoBack();
+    check(wait_until([&]{ return source() == L"https://nav.test/three"; }, 3000),
+          L"history: GoBack goes back in the page, without a click in it", source());
+    check(wait_until([&]{ return forward(); }, 2000), L"history: and forward is possible");
+    w.webview->GoForward();
+    check(wait_until([&]{ return source() == L"https://nav.test/pushed"; }, 3000), L"history: GoForward", source());
+    w.webview->GoBack();
+    w.webview->GoBack();
+    check(wait_until([&]{ return source() == L"https://nav.test/two"; }, 3000), L"history: GoBack twice at once", source());
+    w.webview->GoBack();
+    w.webview->Navigate(L"https://nav.test/after-back");
+    check(wait_until([&]{ return source() == L"https://nav.test/after-back"; }, 3000), L"history: Navigate right after GoBack", source());
+    pump_ms(700);
+    check(source() == L"https://nav.test/after-back", L"history: and it stays there", source());
+
+    exec(w, L"window.open('https://nav.test/popup'); 1", 4000);
+    check(wait_until([&]{ return windows == 1; }, 3000), L"popup: NewWindowRequested without a click");
+
+    struct { const wchar_t* uri; HRESULT hr; } uris[] = {
+        {L"", E_INVALIDARG}, {L"not a uri", E_INVALIDARG}, {L"example.com", E_INVALIDARG}, {L"/x.html", E_INVALIDARG},
+        {L"?q", E_INVALIDARG}, {L"#x", E_INVALIDARG}, {L":x", E_INVALIDARG}, {L"1a:b", E_INVALIDARG},
+        {L"127.0.0.1:80/x", E_INVALIDARG}, {L"http:", E_INVALIDARG}, {L"http://", E_INVALIDARG},
+        {L"http:///", E_INVALIDARG}, {L"http://[bad/", E_INVALIDARG}, {L"http://nav.test:99999/", E_INVALIDARG},
+        {L" https://nav.test/spaces ", S_OK}, {L"HTTPS://nav.test/upper", S_OK}, {L"https:nav.test/short", S_OK},
+        {L"https:\\\\nav.test\\slashes", S_OK}, {L"about:blank", S_OK}, {L"data:,x", S_OK},
+        {L"https://user:pw@nav.test:443/", S_OK}, {L"http://[::1]:9/", S_OK},
+    };
+    for (auto& u : uris)
+    {
+        HRESULT hr = w.webview->Navigate(u.uri);
+        wchar_t got[32]; swprintf(got, 32, L"%08lx", hr);
+        check(hr == u.hr, (std::wstring(L"address: \"") + u.uri + L"\"").c_str(), got);
+    }
+    w.webview->Stop();
+    pump_ms(1500);   // until these have ended
+    navigate(w, L"https://nav.test/before-file");
+    wchar_t temp[MAX_PATH], path[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    swprintf(path, MAX_PATH, L"%lswv2 a#b%%20c.html", temp);
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD n; WriteFile(f, "<title>by path</title>", 22, &n, nullptr); CloseHandle(f);
+    check(navigate(w, path), L"address: the path of a file", path);
+    check(exec(w, L"document.title", 4000) == L"\"by path\"", L"address: the file is shown");
+    std::wstring s = source();
+    check(s.rfind(L"file:///C:/", 0) == 0 && s.find(L"wv2%20a%23b%2520c.html") != std::wstring::npos,
+          L"address: Source of the file", s);
+    DeleteFileW(path);
+    close_view(w);
+
+    // a page that is the first one and makes entries itself, as an application of one page does
+    View app;
+    if (!create_view(app, L"history of the first page")) return;
+    serve_pages(app);
+    auto can = [&](bool forward) {
+        BOOL b = FALSE;
+        if (forward) app.webview->get_CanGoForward(&b); else app.webview->get_CanGoBack(&b);
+        return b != FALSE;
+    };
+    auto at = [&] { LPWSTR u = nullptr; app.webview->get_Source(&u); return take_str(u); };
+    int asked = 0;
+    EventRegistrationToken token;
+    app.webview->add_WindowCloseRequested(Handler<ICoreWebView2WindowCloseRequestedEventHandler>(
+        [&](ICoreWebView2*, IUnknown*) { asked++; return S_OK; }), &token);
+    check(navigate(app, L"https://nav.test/app"), L"history: a first page of its own");
+    exec(app, L"history.pushState({}, '', '/app/2'); close(); 1", 4000);
+    check(wait_until([&]{ return can(false); }, 2000), L"history: back is possible after pushState in the first page");
+    pump_ms(500);
+    check(asked == 0, L"close: not asked for right after pushState");
+    app.webview->GoBack();
+    app.webview->GoBack();
+    check(wait_until([&]{ return at() == L"https://nav.test/app"; }, 3000), L"history: back as far as there is", at());
+    check(wait_until([&]{ return !can(false) && can(true); }, 2000), L"history: only forward from there");
+    exec(app, L"location.hash = '#x'; 1", 4000);
+    check(wait_until([&]{ return can(false) && !can(true); }, 2000), L"history: back is possible after a fragment");
+    close_view(app);
+
+    View e;
+    if (!create_view(e, L"history of an error page")) return;
+    navigate(e, L"http://127.0.0.1:9/", 8000);
+    pump_ms(700);
+    BOOL b = TRUE;
+    e.webview->get_CanGoBack(&b);
+    check(!b, L"history: nothing before a first page that failed");
+    close_view(e);
+}
+
+// ---------------------------------------------------------------------------
 // B5: WebResourceRequested filters: the resource context, '?', escapes, fragments
 
 static void test_resource_filters(View& v)
@@ -5622,6 +5746,7 @@ int wmain(int argc, wchar_t** argv)
         {L"settings", test_settings},
         {L"navigation", test_navigation},
         {L"new_window", test_new_window},
+        {L"history", test_history_and_close},
         {L"resource_filters", test_resource_filters},
         {L"resource_network", test_resource_network},
         {L"message_source", test_message_source},

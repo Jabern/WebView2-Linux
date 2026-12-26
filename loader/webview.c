@@ -116,6 +116,7 @@ struct webview
     WCHAR *source;
     WCHAR *title;
     BOOL can_go_back, can_go_forward;
+    BOOL opened_by_page;   /* given with put_NewWindow */
     UINT64 navigation_id;
     struct list script_requests;
     struct list frames;
@@ -222,7 +223,107 @@ HRESULT webview_navigate_opened( ICoreWebView2 *iface, const WCHAR *uri )
     msg_start( &w, WV2_NAVIGATE, webview->view, 0 );
     msg_add_wstr( &w, uri );
     msg_add_int( &w, 1 );
+    webview->opened_by_page = TRUE;
     return host_send( webview->host, &w );
+}
+
+/* The path of a file as an address; prefix is what comes before it */
+static WCHAR *file_uri( const WCHAR *prefix, const WCHAR *path, size_t len )
+{
+    WCHAR *ret, *p;
+    size_t i;
+
+    if (!(ret = malloc( (wcslen( prefix ) + len * 3 + 2) * sizeof(WCHAR) ))) return NULL;
+    wcscpy( ret, prefix );
+    p = ret + wcslen( ret );
+    for (i = 0; i < len; i++)
+    {
+        if (path[i] == '\\') *p++ = '/';
+        else if (path[i] == '#' || path[i] == '?' || path[i] == '%')
+        {
+            swprintf( p, 4, L"%%%02X", path[i] );
+            p += 3;
+        }
+        else *p++ = path[i];
+    }
+    *p = 0;
+    return ret;
+}
+
+static BOOL is_slash( WCHAR c )
+{
+    return c == '/' || c == '\\';
+}
+
+static BOOL is_letter( WCHAR c )
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+/* A host and a port there can be: what else is wrong with them the browser says */
+static BOOL valid_authority( const WCHAR *str, const WCHAR *end )
+{
+    const WCHAR *p, *host, *port = NULL;
+    unsigned int number = 0;
+
+    while (str < end && is_slash( *str )) str++;
+    for (p = str; p < end && !is_slash( *p ) && *p != '?' && *p != '#'; p++) ;
+    end = p;
+    for (host = str, p = str; p < end; p++) if (*p == '@') host = p + 1;
+    if (host < end && *host == '[')
+    {
+        for (p = host + 1; p < end && *p != ']'; p++)
+            if (!(*p >= '0' && *p <= '9') && !(*p >= 'a' && *p <= 'f') && !(*p >= 'A' && *p <= 'F')
+                    && *p != ':' && *p != '.') return FALSE;
+        if (p == end || p == host + 1) return FALSE;
+        if (++p < end && *p != ':') return FALSE;
+        if (p < end) port = p + 1;
+    }
+    else
+    {
+        for (p = host; p < end && *p != ':'; p++) ;
+        if (p == host) return FALSE;
+        if (p < end) port = p + 1;
+    }
+    for (p = port; p && p < end; p++)
+    {
+        if (*p < '0' || *p > '9') return FALSE;
+        if ((number = number * 10 + *p - '0') > 65535) return FALSE;
+    }
+    return TRUE;
+}
+
+/* What Navigate goes to: an absolute address or the path of a file; NULL if it is neither */
+static WCHAR *navigate_uri( const WCHAR *str )
+{
+    static const WCHAR * const with_host[] = { L"http", L"https", L"ws", L"wss", L"ftp" };
+    const WCHAR *end, *colon;
+    WCHAR drive[12] = L"file:///C:", *ret;
+    size_t i;
+
+    while (*str && *str <= ' ') str++;
+    for (end = str + wcslen( str ); end > str && end[-1] <= ' '; end--) ;
+    if (is_letter( *str ) && str[1] == ':')
+    {
+        drive[8] = *str >= 'a' ? *str - 'a' + 'A' : *str;
+        if (end - str > 2 && !is_slash( str[2] )) wcscat( drive, L"/" );
+        return file_uri( drive, str + 2, end - str - 2 );
+    }
+    if (is_slash( *str ) && is_slash( str[1] )) return file_uri( L"file:", str, end - str );
+    if (!is_letter( *str )) return NULL;
+    for (colon = str; colon < end && *colon != ':'; colon++)
+        if (!is_letter( *colon ) && !(*colon >= '0' && *colon <= '9') && *colon != '+' && *colon != '-'
+                && *colon != '.') return NULL;
+    if (colon == end) return NULL;
+    for (i = 0; i < ARRAY_SIZE(with_host); i++)
+        if (wcslen( with_host[i] ) == colon - str && !_wcsnicmp( with_host[i], str, colon - str )
+                && !valid_authority( colon + 1, end )) return NULL;
+    if ((ret = malloc( (end - str + 1) * sizeof(WCHAR) )))
+    {
+        memcpy( ret, str, (end - str) * sizeof(WCHAR) );
+        ret[end - str] = 0;
+    }
+    return ret;
 }
 
 static void send_host_objects( struct webview *webview )
@@ -1801,6 +1902,11 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         webview->can_go_forward = !!msg_int( msg, 1 );
         event_invoke( &webview->history_changed, webview_sender( webview ), NULL );
         break;
+    case WV2_WINDOW_CLOSE:
+        /* a script can only close a window it opened, or one that has shown nothing else */
+        if (webview->opened_by_page || msg_int( msg, 0 ))
+            event_invoke( &webview->window_close_requested, webview_sender( webview ), NULL );
+        break;
     case WV2_TITLE_CHANGED:
         replace_string( &webview->title, msg_wstr( msg, 0 ) );
         event_invoke( &webview->document_title_changed, webview_sender( webview ), NULL );
@@ -2337,9 +2443,14 @@ static HRESULT STDMETHODCALLTYPE webview_get_Source( ICoreWebView2_29 *iface, LP
 static HRESULT STDMETHODCALLTYPE webview_Navigate( ICoreWebView2_29 *iface, LPCWSTR uri )
 {
     struct webview *webview = impl_from_ICoreWebView2_19( iface );
+    WCHAR *address;
+    HRESULT hr;
+
     TRACE( "iface %p, uri %s\n", iface, debugstr_w( uri ) );
-    if (!uri) return E_INVALIDARG;
-    return send_string( webview, WV2_NAVIGATE, 0, uri );
+    if (!uri || !(address = navigate_uri( uri ))) return E_INVALIDARG;
+    hr = send_string( webview, WV2_NAVIGATE, 0, address );
+    free( address );
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE webview_NavigateToString( ICoreWebView2_29 *iface, LPCWSTR html )
