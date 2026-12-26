@@ -3978,9 +3978,9 @@ static void test_scale(View& v)
     c3->Release();
 }
 
-// Wine asks its monitors for their scale again when the display mode changes, in a program that started
-// after the scale was set
-static int refresh_monitors()
+// Wine asks its monitors for their scale again when the display mode is set, in a program that started
+// after the scale was. Windows are told only if it is another mode
+static int refresh_monitors(bool same_mode)
 {
     HWND window = make_window(L"monitors");
     DEVMODEW mode = {};
@@ -3988,10 +3988,12 @@ static int refresh_monitors()
     EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode);
     const DWORD width = mode.dmPelsWidth, height = mode.dmPelsHeight;
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-    mode.dmPelsWidth = 1280;
-    mode.dmPelsHeight = 720;
-    ChangeDisplaySettingsExW(nullptr, &mode, nullptr, 0, nullptr);
-    pump_ms(1500);
+    if (!same_mode) {
+        mode.dmPelsWidth = 1280;
+        mode.dmPelsHeight = 720;
+        ChangeDisplaySettingsExW(nullptr, &mode, nullptr, 0, nullptr);
+        pump_ms(1500);
+    }
     mode.dmPelsWidth = width;
     mode.dmPelsHeight = height;
     ChangeDisplaySettingsExW(nullptr, &mode, nullptr, 0, nullptr);
@@ -4063,24 +4065,35 @@ static void test_scale_change(View&)
         check(captured == S_OK && abs(wide - 600) <= 2 && abs(high - 400) <= 2, (L"scale change: CapturePreview " + when).c_str(),
               std::to_wstring(wide) + L"x" + std::to_wstring(high));
     };
+    auto refresh = [&](const WCHAR* how) {
+        WCHAR self[MAX_PATH];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        std::wstring command = std::wstring(L"\"") + self + L"\" " + how;
+        STARTUPINFOW si = {sizeof(si)};
+        PROCESS_INFORMATION pi = {};
+        if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            wait_until([&] { return WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0; }, 20000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        DPI_AWARENESS_CONTEXT context = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        HWND probe = make_window(L"dpi");
+        const UINT now = GetDpiForWindow(probe);
+        DestroyWindow(probe);
+        SetThreadDpiAwarenessContext(context);
+        return now;
+    };
+    // Wine places all windows again the first time a display mode is set. If the same one is set later, a
+    // window has the old scale until it is placed the next time
+    UINT now = refresh(L"refresh_monitors_same");
+    check(now && now != dpi, L"scale change: the monitor has another scale first", std::to_wstring(now));
     pixels(L"before");
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"LogPixels", REG_DWORD, &dpi, sizeof(dpi));
-    WCHAR self[MAX_PATH];
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
-    std::wstring command = std::wstring(L"\"") + self + L"\" refresh_monitors";
-    STARTUPINFOW si = {sizeof(si)};
-    PROCESS_INFORMATION pi = {};
-    if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        wait_until([&] { return WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0; }, 20000);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
-    DPI_AWARENESS_CONTEXT context = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    HWND probe = make_window(L"dpi");
-    const UINT now = GetDpiForWindow(probe);
-    DestroyWindow(probe);
-    SetThreadDpiAwarenessContext(context);
+    now = refresh(L"refresh_monitors_same");
     check(now == dpi, L"scale change: the monitor has the new scale", std::to_wstring(now));
+    pixels(L"before the window is placed again");
+    now = refresh(L"refresh_monitors");
+    check(now == dpi, L"scale change: the monitor still has the new scale", std::to_wstring(now));
     SetWindowPos(c.hwnd, nullptr, 0, 0, 800, 600, SWP_NOZORDER);
     c.controller->put_Bounds(RECT{0, 0, 601, 401});
     c.controller->put_Bounds(RECT{0, 0, 600, 400});
@@ -5407,7 +5420,8 @@ int wmain(int argc, wchar_t** argv)
     GetTempPathW(MAX_PATH, temp_path);
     std::wstring user_data = std::wstring(temp_path) + L"wv2_behavior_test_" + std::to_wstring(GetCurrentProcessId());
     std::wstring only = argc > 1 ? argv[1] : L"";
-    if (only == L"refresh_monitors") return refresh_monitors();
+    if (only == L"refresh_monitors") return refresh_monitors(false);
+    if (only == L"refresh_monitors_same") return refresh_monitors(true);
     if (only == L"foreign_child" && argc > 2) return foreign_child((HWND)(ULONG_PTR)wcstoull(argv[2], nullptr, 10));
 
     HRESULT env_hr = E_PENDING;

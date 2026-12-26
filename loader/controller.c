@@ -1006,29 +1006,47 @@ static HRESULT STDMETHODCALLTYPE composition_put_RootVisualTarget( ICoreWebView2
 WINUSERAPI BOOL WINAPI GetDpiForMonitorInternal( HMONITOR monitor, UINT type, UINT *x, UINT *y );
 
 /* The DPI of the application's pixels, and the one Wine enlarges its windows to. They are the same if it
- * is aware of the monitor's DPI. That one can change while it runs. */
+ * is aware of the monitor's DPI. That one can change while it runs, but a window has the old one until it
+ * is placed again: two of its corners in both pixels tell which it has. */
 void controller_pixel_dpi( struct controller *controller, UINT *app, UINT *screen )
 {
-    DPI_AWARENESS_CONTEXT window = GetWindowDpiAwarenessContext( controller->parent );
-    DPI_AWARENESS_CONTEXT context;
+    DPI_AWARENESS_CONTEXT context, window = GetWindowDpiAwarenessContext( controller->parent );
+    HWND root = GetAncestor( controller->parent, GA_ROOT );
+    RECT own = {0}, real;
     HMONITOR monitor;
-    UINT x = 0, y = 0;
+    UINT dpi = 0, x = 0, y = 0;
+    BOOL wide;
 
     *app = *screen = controller_dpi( controller );
     if (GetAwarenessFromDpiAwarenessContext( window ) == DPI_AWARENESS_PER_MONITOR_AWARE) return;
     monitor = MonitorFromWindow( controller->parent, MONITOR_DEFAULTTONEAREST );
     context = SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
+    if (monitor) GetDpiForMonitorInternal( monitor, 0 /* MDT_EFFECTIVE_DPI */, &dpi, &y );
     /* the smaller one, as Wine does, if the display mode has another shape than the screen */
-    if (monitor && GetDpiForMonitorInternal( monitor, 2 /* MDT_RAW_DPI */, &x, &y ) && x && y) *screen = min( x, y );
+    if (!dpi || !GetDpiForMonitorInternal( monitor, 2 /* MDT_RAW_DPI */, &x, &y ) || !x || !y) x = y = dpi;
+    if (window) SetThreadDpiAwarenessContext( window );
+    GetWindowRect( root, &own );
+    real = own;
+    if (!LogicalToPhysicalPointForPerMonitorDPI( root, (POINT *)&real.left ) ||
+        !LogicalToPhysicalPointForPerMonitorDPI( root, (POINT *)&real.right )) SetRectEmpty( &real );
     if (context) SetThreadDpiAwarenessContext( context );
+
+    OffsetRect( &own, -own.left, -own.top );
+    OffsetRect( &real, -real.left, -real.top );
+    if (dpi) *screen = min( x, y );
+    wide = own.right > own.bottom;
+    if (dpi && (wide ? real.right : real.bottom))
+    {
+        UINT has = wide ? MulDiv( *app, real.right, own.right ) : MulDiv( *app, real.bottom, own.bottom );
+        /* a small window's size does not tell it exactly */
+        if (abs( (int)(has - dpi) ) > 1) *screen = MulDiv( *screen, has, dpi );
+    }
 }
 
 /* The application's pixels to those of the screen. The first one of them: the browser rounds down
  * to its units, and gets back what the application gave. */
-static LONG to_screen_pixels( struct controller *controller, LONG value )
+static LONG to_screen_pixels( LONG value, UINT app, UINT screen )
 {
-    UINT app, screen;
-    controller_pixel_dpi( controller, &app, &screen );
     return (LONG)ceil( (double)value * screen / app );
 }
 
@@ -1037,14 +1055,16 @@ static HRESULT STDMETHODCALLTYPE composition_SendMouseInput( ICoreWebView2Compos
         UINT32 mouse_data, POINT point )
 {
     struct controller *controller = impl_from_ICoreWebView2CompositionController4( iface );
+    UINT app_dpi, screen_dpi;
     struct msg_writer w;
     if (controller->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+    controller_pixel_dpi( controller, &app_dpi, &screen_dpi );
     msg_start( &w, WV2_MOUSE_INPUT, controller->view, 0 );
     msg_add_int( &w, event_kind );
     msg_add_int( &w, virtual_keys );
     msg_add_int( &w, mouse_data );
-    msg_add_int( &w, to_screen_pixels( controller, point.x ) );
-    msg_add_int( &w, to_screen_pixels( controller, point.y ) );
+    msg_add_int( &w, to_screen_pixels( point.x, app_dpi, screen_dpi ) );
+    msg_add_int( &w, to_screen_pixels( point.y, app_dpi, screen_dpi ) );
     return host_send( controller->host, &w );
 }
 
@@ -1055,6 +1075,7 @@ static HRESULT STDMETHODCALLTYPE composition_SendPointerInput( ICoreWebView2Comp
     struct msg_writer w;
     DWORD kind = 0;
     UINT32 flags = 0, frame_id = 0;
+    UINT app_dpi, screen_dpi;
     POINT location = {0};
 
     if (!pointer_info) return E_INVALIDARG;
@@ -1063,13 +1084,14 @@ static HRESULT STDMETHODCALLTYPE composition_SendPointerInput( ICoreWebView2Comp
     ICoreWebView2PointerInfo_get_FrameId( pointer_info, &frame_id );
     ICoreWebView2PointerInfo_get_PixelLocation( pointer_info, &location );
     if (controller->closed) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+    controller_pixel_dpi( controller, &app_dpi, &screen_dpi );
     msg_start( &w, WV2_POINTER_INPUT, controller->view, 0 );
     msg_add_int( &w, event_kind );
     msg_add_int( &w, kind );
     msg_add_int( &w, flags );
     msg_add_int( &w, frame_id );
-    msg_add_int( &w, to_screen_pixels( controller, location.x ) );
-    msg_add_int( &w, to_screen_pixels( controller, location.y ) );
+    msg_add_int( &w, to_screen_pixels( location.x, app_dpi, screen_dpi ) );
+    msg_add_int( &w, to_screen_pixels( location.y, app_dpi, screen_dpi ) );
     return host_send( controller->host, &w );
 }
 
@@ -1354,8 +1376,8 @@ static HRESULT controller_create_internal( struct environment *env, HWND parent,
         sprintf( buf, "%#Ix", xid );
         msg_add_str( &w, buf );
     }
-    msg_add_int( &w, to_screen_pixels( controller, rect.right - rect.left ) );
-    msg_add_int( &w, to_screen_pixels( controller, rect.bottom - rect.top ) );
+    msg_add_int( &w, rect.right - rect.left );
+    msg_add_int( &w, rect.bottom - rect.top );
     msg_add_int( &w, ((UINT)controller->background.A << 24) | ((UINT)controller->background.R << 16) |
                      ((UINT)controller->background.G << 8) | controller->background.B );
     msg_add_int( &w, 1 );   /* context menus */

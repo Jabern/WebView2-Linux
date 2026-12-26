@@ -16767,13 +16767,11 @@ static void handle_msg(Msg m) {
     }
     XSelectInput(watch_display, v->parent_xid, StructureNotifyMask);
     XFlush(watch_display);
-    if (page_scale != 1) {
-      // The application's pixels may be larger than the screen's, and CEF wants units
-      XWindowAttributes window;
-      if (XGetWindowAttributes(watch_display, v->parent_xid, &window)) w = window.width, h = window.height;
-      w = static_cast<int>(std::ceil(w / page_scale));
-      h = static_cast<int>(std::ceil(h / page_scale));
-    }
+    // The application's pixels may be larger than the screen's, and CEF wants units
+    XWindowAttributes window;
+    if (XGetWindowAttributes(watch_display, v->parent_xid, &window)) w = window.width, h = window.height;
+    w = static_cast<int>(std::ceil(w / page_scale));
+    h = static_cast<int>(std::ceil(h / page_scale));
     CefWindowInfo info;
     info.SetAsChild(v->parent_xid, CefRect(0, 0, w > 0 ? w : 1, h > 0 ? h : 1));
     CefBrowserSettings settings;
