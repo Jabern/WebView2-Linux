@@ -153,6 +153,9 @@ for percent in 100 125 150 200; do
             done
         fi
         unset WV2_TEST_SCALE WV2_TEST_AWARE WV2HOST_LOG
+        if grep -q set_scale "$name-host.log"; then
+            echo "FAIL a page was drawn at another scale although Wine's did not change"; exit 1
+        fi
     done
 done
 if [ -n "${WV2_HEADLESS:-}" ]; then for change in "96 144 -" "96 144 monitor" "144 96 system"; do

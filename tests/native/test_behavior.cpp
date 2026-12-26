@@ -4127,7 +4127,7 @@ static void test_scale_change(View&)
             return fabs(dpr - scale * zoom) < 0.001 && fabs(width - 600 / app / zoom) <= 2;
         }, 4000);
         pump_ms(300);
-        check(fabs(dpr - scale * zoom) < 0.001 && fabs(width - 600 / app / zoom) <= 2 && fabs(height - 400 / app / zoom) <= 2,
+        check((zoom == 1 ? dpr == scale : fabs(dpr - scale * zoom) < 0.001) && fabs(width - 600 / app / zoom) <= 2 && fabs(height - 400 / app / zoom) <= 2,
               (L"scale follows: the page " + when).c_str(), got);
         check(reported == app && changes == events, (L"scale follows: RasterizationScale " + when).c_str(),
               std::to_wstring(reported) + L" events " + std::to_wstring(changes));
@@ -4149,6 +4149,19 @@ static void test_scale_change(View&)
     follows(dpi / 96.0, 1, monitor_aware, L"when its window has the new scale");
     navigate_to_string(still, L"<body style='margin:0'>another</body>");
     follows(dpi / 96.0, 1, 0, L"after a navigation");
+    // sites the profile has not seen: what a script at the start of the page finds, and what it has in the end
+    still.webview->AddWebResourceRequestedFilter(L"https://*.test/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    still.webview->add_WebResourceRequested(Handler<ICoreWebView2WebResourceRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) {
+            ICoreWebView2WebResourceResponse* r = make_response(200, L"OK", L"Content-Type: text/html",
+                "<html><head><script>window.first=devicePixelRatio+' '+innerWidth;window.sizes=0;"
+                "addEventListener('resize',()=>sizes++)</script></head><body style='margin:0'>site</body></html>");
+            args->put_Response(r); r->Release(); return S_OK; }), &token);
+    for (const wchar_t* site : {L"https://one.test/", L"https://two.test/", L"https://one.test/again"}) {
+        navigate(still, site);
+        follows(dpi / 96.0, 1, 0, std::wstring(L"on ") + site);
+        wprintf(L"  a script at the start of %ls found %ls\n", site, exec(still, L"first+', resized '+sizes").c_str());
+    }
     int zooms = 0;
     double factor = 0;
     still.controller->add_ZoomFactorChanged(Handler<ICoreWebView2ZoomFactorChangedEventHandler>(
@@ -4181,8 +4194,8 @@ static void test_scale_change(View&)
     still3->get_RasterizationScale(&reads);
     check(reads == 3 && !changes, L"scale follows: RasterizationScale reads back at once");
     follows(dpi / 96.0, 1, 1, L"goes back to the monitor's");
-    still3->put_ShouldDetectMonitorScaleChanges(FALSE);
     still3->put_RasterizationScale(2);
+    still3->put_ShouldDetectMonitorScaleChanges(FALSE);   // before the monitor's counts again
     pump_ms(1200);
     still3->get_RasterizationScale(&reads);
     // (at another scale of the browser a page can be a pixel larger)

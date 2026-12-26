@@ -649,7 +649,7 @@ static RECT pixel_bounds( struct controller *controller )
     RECT rect = controller->bounds;
     if (controller->bounds_mode == COREWEBVIEW2_BOUNDS_MODE_USE_RASTERIZATION_SCALE)
     {
-        double scale = controller->rasterization_scale;
+        double scale = min( controller->rasterization_scale, 100.0 );
         rect.left = lround( rect.left * scale );
         rect.top = lround( rect.top * scale );
         rect.right = lround( rect.right * scale );
@@ -878,15 +878,15 @@ static HRESULT STDMETHODCALLTYPE controller_put_RasterizationScale( ICoreWebView
     struct controller *controller = impl_from_ICoreWebView2Controller4( iface );
 
     TRACE( "iface %p, value %f\n", iface, value );
-    if (!(value > 0)) return E_INVALIDARG;
+    if (!(value > 0) || !isfinite( value )) return E_INVALIDARG;
     controller->rasterization_scale = value;
+    controller->own_scale = TRUE;   /* should detection be turned off before the check below */
     if (controller->detect_scale_changes)
     {
         /* it reads back until the monitor's one counts again, which raises the event */
         if (controller->window) PostMessageW( controller->window, WM_WV2_CHECK_SCALE, 0, 0 );
         return S_OK;
     }
-    controller->own_scale = TRUE;
     if (controller->bounds_mode == COREWEBVIEW2_BOUNDS_MODE_USE_RASTERIZATION_SCALE) controller_place_window( controller );
     controller_check_scale( controller );
     return S_OK;
@@ -1036,8 +1036,8 @@ WINUSERAPI BOOL WINAPI GetDpiForMonitorInternal( HMONITOR monitor, UINT type, UI
 
 /* The DPI of the application's pixels, and the one Wine enlarges its windows to. They are the same if it
  * is aware of the monitor's DPI. That one can change while it runs, but a window has the old one until it
- * is placed again: two of its corners in both pixels tell which it has. */
-void controller_pixel_dpi( struct controller *controller, UINT *app, UINT *screen )
+ * is placed again: two of its corners in both pixels tell which it has. FALSE if the monitor's is not known. */
+BOOL controller_pixel_dpi( struct controller *controller, UINT *app, UINT *screen )
 {
     DPI_AWARENESS_CONTEXT context, window = GetWindowDpiAwarenessContext( controller->parent );
     HWND root = GetAncestor( controller->parent, GA_ROOT );
@@ -1047,7 +1047,7 @@ void controller_pixel_dpi( struct controller *controller, UINT *app, UINT *scree
     BOOL wide;
 
     *app = *screen = controller_dpi( controller );
-    if (GetAwarenessFromDpiAwarenessContext( window ) == DPI_AWARENESS_PER_MONITOR_AWARE) return;
+    if (GetAwarenessFromDpiAwarenessContext( window ) == DPI_AWARENESS_PER_MONITOR_AWARE) return TRUE;
     monitor = MonitorFromWindow( controller->parent, MONITOR_DEFAULTTONEAREST );
     context = SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
     if (monitor) GetDpiForMonitorInternal( monitor, 0 /* MDT_EFFECTIVE_DPI */, &dpi, &y );
@@ -1073,6 +1073,7 @@ void controller_pixel_dpi( struct controller *controller, UINT *app, UINT *scree
         else if (abs( has - start ) <= off) has = start;
         *screen = MulDiv( *screen, has, dpi );
     }
+    return dpi != 0;
 }
 
 /* Draws the page at the scale of the window it is in: that of the monitor if the application is aware of
@@ -1088,7 +1089,7 @@ static void controller_check_scale( struct controller *controller )
 
     if (controller->closed) return;
     if (controller->detect_scale_changes) controller->own_scale = FALSE;
-    controller_pixel_dpi( controller, &app, &screen );
+    if (!controller_pixel_dpi( controller, &app, &screen )) return;
     scale = (controller->own_scale ? controller->rasterization_scale : monitor) * screen / app;
     scale = scale * USER_DEFAULT_SCREEN_DPI / page_dpi();
     if (fabs( scale - controller->drawn_scale ) > 1e-4)

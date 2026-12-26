@@ -31,7 +31,7 @@ documentation. Fixes are welcome; each item says what an application would notic
   forward, for a site that has or had a service worker, for a custom scheme, in an iframe of
   another site, or when the page before it hangs.
 - Two WebViews of one profile that show the same site share its zoom on screen: Chromium keeps
-  it by site. Each still reports its own `ZoomFactor`.
+  it by site. Each still reports its own `ZoomFactor`. A `RasterizationScale` of their own is shared too.
 - While a `NavigationStarting` or `FrameNavigationStarting` handler runs, calls to the WebViews
   of its thread complete only once it has returned, as with Microsoft's WebView2. For some
   navigations the application's other WebViews stand still meanwhile too: going back or forward,
@@ -119,12 +119,16 @@ documentation. Fixes are welcome; each item says what an application would notic
   size of the browser's own menus, scroll bars and dialogs, count with the scale it started with. A page
   follows within half a second, and once Wine has given its window the new scale: that can take until the
   window is moved. The new scale and `ZoomFactor` together enlarge a page to 5 times its first scale at most.
-- With a `RasterizationScale` of the application's own, `devicePixelRatio` is that scale; in Edge it stays
-  the monitor's.
-- In an application that is not DPI aware, a page is drawn at Wine's scale and has a `devicePixelRatio` of
+- After such a change, and with a `ZoomFactor`, a page of a site that the profile has not shown at that size
+  starts at another one and is laid out again when it begins to load. A script at its start can read the
+  wrong `devicePixelRatio` and `innerWidth`; a `resize` event follows.
+- With a `RasterizationScale` of the application's own, `devicePixelRatio` is that scale and `CapturePreview`
+  has the size of the WebView. In Edge the first stays the monitor's, and the picture has the size of the
+  page in units, times the monitor's scale. A scale is applied from 0.25 to 5 only.
+- In an application that Wine enlarges, a page is drawn at Wine's scale and has a `devicePixelRatio` of
   1.5 at 150 %. In Edge it has 1 and is enlarged, which is blurred.
-- At other scales than 100 % a page can be a unit wider and higher than its WebView, or two at a scale such
-  as 125 %, and that much of its right and lower edge is cut off.
+- At other scales than 100 %, and after a change from one, a page can be a unit wider and higher than its
+  WebView, or two at a scale such as 125 %, and that much of its right and lower edge is cut off.
 - Not tried at other scales than 100 %: input methods, and a real touchscreen.
 - Some setting defaults differ from the documented ones.
 
