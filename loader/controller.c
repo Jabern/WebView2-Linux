@@ -1002,11 +1002,34 @@ static HRESULT STDMETHODCALLTYPE composition_put_RootVisualTarget( ICoreWebView2
     return S_OK;
 }
 
-/* The application's pixels to those of the screen, which differ if it is not DPI aware. The first
- * one of them: the browser rounds down to its units, and gets back what the application gave. */
+/* user32's own, which shcore's GetDpiForMonitor calls */
+WINUSERAPI BOOL WINAPI GetDpiForMonitorInternal( HMONITOR monitor, UINT type, UINT *x, UINT *y );
+
+/* The DPI of the application's pixels, and the one Wine enlarges its windows to. They are the same if it
+ * is aware of the monitor's DPI. That one can change while it runs. */
+void controller_pixel_dpi( struct controller *controller, UINT *app, UINT *screen )
+{
+    DPI_AWARENESS_CONTEXT window = GetWindowDpiAwarenessContext( controller->parent );
+    DPI_AWARENESS_CONTEXT context;
+    HMONITOR monitor;
+    UINT x = 0, y = 0;
+
+    *app = *screen = controller_dpi( controller );
+    if (GetAwarenessFromDpiAwarenessContext( window ) == DPI_AWARENESS_PER_MONITOR_AWARE) return;
+    monitor = MonitorFromWindow( controller->parent, MONITOR_DEFAULTTONEAREST );
+    context = SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
+    /* the smaller one, as Wine does, if the display mode has another shape than the screen */
+    if (monitor && GetDpiForMonitorInternal( monitor, 2 /* MDT_RAW_DPI */, &x, &y ) && x && y) *screen = min( x, y );
+    if (context) SetThreadDpiAwarenessContext( context );
+}
+
+/* The application's pixels to those of the screen. The first one of them: the browser rounds down
+ * to its units, and gets back what the application gave. */
 static LONG to_screen_pixels( struct controller *controller, LONG value )
 {
-    return (LONG)ceil( (double)value * page_dpi() / controller_dpi( controller ) );
+    UINT app, screen;
+    controller_pixel_dpi( controller, &app, &screen );
+    return (LONG)ceil( (double)value * screen / app );
 }
 
 static HRESULT STDMETHODCALLTYPE composition_SendMouseInput( ICoreWebView2CompositionController5 *iface,
@@ -1331,8 +1354,8 @@ static HRESULT controller_create_internal( struct environment *env, HWND parent,
         sprintf( buf, "%#Ix", xid );
         msg_add_str( &w, buf );
     }
-    msg_add_int( &w, rect.right - rect.left );
-    msg_add_int( &w, rect.bottom - rect.top );
+    msg_add_int( &w, to_screen_pixels( controller, rect.right - rect.left ) );
+    msg_add_int( &w, to_screen_pixels( controller, rect.bottom - rect.top ) );
     msg_add_int( &w, ((UINT)controller->background.A << 24) | ((UINT)controller->background.R << 16) |
                      ((UINT)controller->background.G << 8) | controller->background.B );
     msg_add_int( &w, 1 );   /* context menus */

@@ -155,6 +155,19 @@ for percent in 100 125 150 200; do
         unset WV2_TEST_SCALE WV2_TEST_AWARE WV2HOST_LOG
     done
 done
+if [ -n "${WV2_HEADLESS:-}" ]; then for change in "96 144 -" "96 144 monitor" "144 96 system"; do
+    # shellcheck disable=SC2086
+    set -- $change
+    echo "from $1 to $2 DPI, aware of: $3"
+    "$WINE" reg add "$desktop" /v LogPixels /t REG_DWORD /d "$1" /f >/dev/null 2>&1
+    timeout 60 "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
+    clear_profiles wv2_behavior_test_
+    name="$ART/scale-change-$1-$2-$3"
+    WV2_TEST_SCALE_CHANGE=$2; WV2HOST_LOG="$name-host.log"; export WV2_TEST_SCALE_CHANGE WV2HOST_LOG
+    if [ "$3" != - ]; then WV2_TEST_AWARE=$3; export WV2_TEST_AWARE; fi
+    run_test "$HERE/build/test_behavior.exe" "$name.log" 'BEHAVIOR TEST SUMMARY' 100 scale_change
+    unset WV2_TEST_SCALE_CHANGE WV2_TEST_AWARE WV2HOST_LOG
+done; else echo "SKIP a scale that changes: not on a hidden screen"; fi
 restore_dpi
 trap - EXIT
 timeout 60 "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true

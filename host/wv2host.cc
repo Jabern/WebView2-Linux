@@ -769,7 +769,7 @@ struct View {
   struct Capture {
     uint32_t req = 0;
     bool jpeg = false;
-    double shrink = 1;   // to the pixels of an application that is not DPI aware
+    double scale = 1;   // to the pixels of an application that is not DPI aware
   };
   std::map<int, Capture> capture_requests;
   std::map<std::string, std::pair<std::string, int>> virtual_hosts;  // host -> (folder, access kind)
@@ -4785,8 +4785,8 @@ static std::string extension_asset_path(ExtensionRuntime* rt, const std::string&
   return rt->path + "/" + path;
 }
 
-// A picture made smaller, each pixel the mean of those it covers; empty if that fails
-static std::string shrink_png(const std::string& png, double factor, bool jpeg) {
+// A picture in another size, each pixel the mean of those it covers; empty if that fails
+static std::string scale_png(const std::string& png, double factor, bool jpeg) {
   CefRefPtr<CefImage> image = CefImage::CreateImage();
   int w = 0, h = 0;
   if (!image || !image->AddPNG(1.0f, png.data(), png.size())) return "";
@@ -15065,7 +15065,7 @@ class Client : public CefClient,
         bytes.resize(binary->GetSize());
         if (!bytes.empty()) binary->GetData(bytes.data(), bytes.size(), 0);
       }
-      if (capture.shrink < 1) bytes = shrink_png(bytes, capture.shrink, capture.jpeg);
+      if (capture.scale != 1) bytes = scale_png(bytes, capture.scale, capture.jpeg);
       send_msg(make_msg(WV2_CAPTURE_RESULT, view_, req, {bytes.empty() ? "0" : "1", bytes}));
       return;
     }
@@ -17358,8 +17358,8 @@ static void handle_msg(Msg m) {
       View::Capture capture;
       capture.req = m.req;
       capture.jpeg = format == 1;
-      if (m.num(1) > 0 && m.num(2) > m.num(1)) capture.shrink = static_cast<double>(m.num(1)) / m.num(2);
-      const bool jpeg = capture.jpeg && capture.shrink == 1;
+      if (m.num(1) > 0 && m.num(2) > 0) capture.scale = static_cast<double>(m.num(1)) / m.num(2);
+      const bool jpeg = capture.jpeg && capture.scale == 1;
       p->SetString("format", jpeg ? "jpeg" : "png");
       if (jpeg) p->SetInt("quality", 90);
       p->SetBool("fromSurface", true);

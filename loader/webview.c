@@ -3203,6 +3203,7 @@ static HRESULT STDMETHODCALLTYPE webview_CapturePreview( ICoreWebView2_29 *iface
 {
     struct webview *webview = impl_from_ICoreWebView2_19( iface );
     struct capture_request *request;
+    UINT app_dpi, screen_dpi;
     struct msg_writer w;
     HRESULT hr;
 
@@ -3217,10 +3218,12 @@ static HRESULT STDMETHODCALLTYPE webview_CapturePreview( ICoreWebView2_29 *iface
     request->handler = (IUnknown *)handler;
     IUnknown_AddRef( request->handler );
     list_add_tail( &webview->capture_requests, &request->entry );
+    app_dpi = screen_dpi = page_dpi();
+    if (webview->controller) controller_pixel_dpi( webview->controller, &app_dpi, &screen_dpi );
     msg_start( &w, WV2_CAPTURE_PREVIEW, webview->view, request->req );
     msg_add_int( &w, image_format );
-    msg_add_int( &w, webview->controller ? controller_dpi( webview->controller ) : page_dpi() );
-    msg_add_int( &w, page_dpi() );
+    msg_add_int( &w, app_dpi );
+    msg_add_int( &w, screen_dpi );
     if (FAILED(hr = host_send( webview->host, &w )))
     {
         list_remove( &request->entry );

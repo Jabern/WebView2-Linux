@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- After Wine's scale was changed while an application runs, for example for another one, the mouse and
+  pointer positions it gives a composition controller, the size of `CapturePreview` and the first size of
+  a new WebView are right. Pages keep the scale the application started with; on Windows, those of an
+  application that is aware of its monitor's DPI follow it.
+
 ## v0.3
 
 - Display scaling: pages are drawn at the scale set in Wine (`LogPixels`), sharp instead of small or

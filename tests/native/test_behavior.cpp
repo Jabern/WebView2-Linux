@@ -3978,6 +3978,141 @@ static void test_scale(View& v)
     c3->Release();
 }
 
+// Wine asks its monitors for their scale again when the display mode changes, in a program that started
+// after the scale was set
+static int refresh_monitors()
+{
+    HWND window = make_window(L"monitors");
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode);
+    const DWORD width = mode.dmPelsWidth, height = mode.dmPelsHeight;
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    mode.dmPelsWidth = 1280;
+    mode.dmPelsHeight = 720;
+    ChangeDisplaySettingsExW(nullptr, &mode, nullptr, 0, nullptr);
+    pump_ms(1500);
+    mode.dmPelsWidth = width;
+    mode.dmPelsHeight = height;
+    ChangeDisplaySettingsExW(nullptr, &mode, nullptr, 0, nullptr);
+    pump_ms(1500);
+    DestroyWindow(window);
+    return 0;
+}
+
+// Wine's scale is changed while this program runs, as another one's start can do. WV2_TEST_SCALE_CHANGE is
+// the new DPI. run_all.sh sets it back
+static void test_scale_change(View&)
+{
+    const WCHAR* wanted = _wgetenv(L"WV2_TEST_SCALE_CHANGE");
+    if (!wanted || !_wgetenv(L"WV2_HEADLESS")) return;   // not on somebody's desktop
+    const DWORD dpi = _wtoi(wanted);
+    View c;
+    c.hwnd = make_window(L"scale change");
+    ICoreWebView2CompositionController* mouse = nullptr;
+    ICoreWebView2Environment3* env3 = nullptr;
+    HRESULT result = E_PENDING;
+    g_env->QueryInterface(IID_ICoreWebView2Environment3, (void**)&env3);
+    env3->CreateCoreWebView2CompositionController(c.hwnd,
+        Handler<ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler>(
+            [&](HRESULT hr, ICoreWebView2CompositionController* created) {
+                if (SUCCEEDED(hr) && created) {
+                    mouse = created;
+                    created->AddRef();
+                    created->QueryInterface(IID_ICoreWebView2Controller, (void**)&c.controller);
+                    c.controller->get_CoreWebView2(&c.webview);
+                }
+                result = hr;
+                return S_OK;
+            }));
+    wait_until([&] { return result != E_PENDING; }, 30000);
+    env3->Release();
+    check(mouse && c.webview, L"scale change: a composition controller");
+    if (!mouse || !c.webview) return;
+    c.controller->put_Bounds(RECT{0, 0, 600, 400});
+    navigate_to_string(c, L"<body style='margin:0;background:#0c0'><script>window.at='';"
+                          L"addEventListener('mousedown',e=>at=e.clientX+' '+e.clientY)</script></body>");
+    auto pixels = [&](const std::wstring& when) {
+        pump_ms(700);
+        exec(c, L"at=''");
+        const POINT p = {200, 100};
+        mouse->SendMouseInput(COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE, 0, p);
+        mouse->SendMouseInput(COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_LEFT_BUTTON, 0, p);
+        mouse->SendMouseInput(COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE, 0, p);
+        std::wstring got;
+        wait_until([&] { got = exec(c, L"at"); return got.size() > 2; }, 3000);
+        int x = 0, y = 0, width = 0, height = 0;
+        if (got.size() > 2) swscanf(got.c_str() + 1, L"%d %d", &x, &y);
+        const std::wstring size = exec(c, L"innerWidth+' '+innerHeight");
+        swscanf(size.c_str() + 1, L"%d %d", &width, &height);
+        // a third of the page's width and a quarter of its height, whatever its units are
+        check(width && abs(x - width / 3) <= 1 && abs(y - height / 4) <= 1, (L"scale change: SendMouseInput " + when).c_str(),
+              got + L" of " + size);
+        IStream* image = nullptr;
+        CreateStreamOnHGlobal(nullptr, TRUE, &image);
+        HRESULT captured = E_PENDING;
+        c.webview->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, image,
+            Handler<ICoreWebView2CapturePreviewCompletedHandler>([&](HRESULT hr) { captured = hr; return S_OK; }));
+        wait_until([&] { return captured != E_PENDING; }, 10000);
+        BYTE head[24] = {};
+        ULONG read = 0;
+        image->Seek({}, STREAM_SEEK_SET, nullptr);
+        image->Read(head, sizeof(head), &read);
+        image->Release();
+        const int wide = head[18] << 8 | head[19], high = head[22] << 8 | head[23];
+        check(captured == S_OK && abs(wide - 600) <= 2 && abs(high - 400) <= 2, (L"scale change: CapturePreview " + when).c_str(),
+              std::to_wstring(wide) + L"x" + std::to_wstring(high));
+    };
+    pixels(L"before");
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"LogPixels", REG_DWORD, &dpi, sizeof(dpi));
+    WCHAR self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring command = std::wstring(L"\"") + self + L"\" refresh_monitors";
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        wait_until([&] { return WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0; }, 20000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    DPI_AWARENESS_CONTEXT context = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HWND probe = make_window(L"dpi");
+    const UINT now = GetDpiForWindow(probe);
+    DestroyWindow(probe);
+    SetThreadDpiAwarenessContext(context);
+    check(now == dpi, L"scale change: the monitor has the new scale", std::to_wstring(now));
+    SetWindowPos(c.hwnd, nullptr, 0, 0, 800, 600, SWP_NOZORDER);
+    c.controller->put_Bounds(RECT{0, 0, 601, 401});
+    c.controller->put_Bounds(RECT{0, 0, 600, 400});
+    pixels(L"after");
+
+    // a new WebView has the size of its window, which Wine enlarges
+    View late;
+    late.hwnd = make_window(L"after the change");
+    result = E_PENDING;
+    g_env->CreateCoreWebView2Controller(late.hwnd, Handler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+        [&](HRESULT hr, ICoreWebView2Controller* created) {
+            if (SUCCEEDED(hr) && created) { late.controller = created; created->AddRef(); created->get_CoreWebView2(&late.webview); }
+            result = hr;
+            return S_OK;
+        }));
+    wait_until([&] { return result != E_PENDING; }, 30000);
+    if (late.webview) {
+        pump_ms(1500);
+        const RECT rc = client_area(late.hwnd);
+        const WCHAR* aware = _wgetenv(L"WV2_TEST_AWARE");
+        const double ratio = aware && !wcscmp(aware, L"monitor") ? 1 : (double)now / GetDpiForWindow(late.hwnd);
+        const std::wstring size = exec(late, L"Math.round(innerWidth*devicePixelRatio)+' '+Math.round(innerHeight*devicePixelRatio)");
+        int width = 0, height = 0;
+        if (size.size() > 2) swscanf(size.c_str() + 1, L"%d %d", &width, &height);
+        check(fabs(width - rc.right * ratio) <= 3 && fabs(height - rc.bottom * ratio) <= 3, L"scale change: the size of a new WebView",
+              size + L" of " + std::to_wstring(rc.right * ratio) + L" " + std::to_wstring(rc.bottom * ratio));
+    } else check(false, L"scale change: a new WebView");
+    close_view(late);
+    mouse->Release();
+    close_view(c);
+}
+
 // The click that gives a page the focus opens a drop-down list, which stays: the page does not lose the
 // focus again, which closes it, like all that a page closes then
 static void test_click_opens_list(View& v)
@@ -5264,12 +5399,15 @@ static void test_broken_downloads(View& v)
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (_wgetenv(L"WV2_TEST_AWARE")) SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+    if (const WCHAR* aware = _wgetenv(L"WV2_TEST_AWARE"))
+        SetProcessDpiAwarenessContext(wcscmp(aware, L"monitor") ? DPI_AWARENESS_CONTEXT_SYSTEM_AWARE
+                                                                : DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     WCHAR temp_path[MAX_PATH] = L"";
     GetTempPathW(MAX_PATH, temp_path);
     std::wstring user_data = std::wstring(temp_path) + L"wv2_behavior_test_" + std::to_wstring(GetCurrentProcessId());
     std::wstring only = argc > 1 ? argv[1] : L"";
+    if (only == L"refresh_monitors") return refresh_monitors();
     if (only == L"foreign_child" && argc > 2) return foreign_child((HWND)(ULONG_PTR)wcstoull(argv[2], nullptr, 10));
 
     HRESULT env_hr = E_PENDING;
@@ -5315,6 +5453,7 @@ int wmain(int argc, wchar_t** argv)
         {L"keyboard_focus", test_keyboard_focus},
         {L"mouse_position", test_mouse_position},
         {L"scale", test_scale},
+        {L"scale_change", test_scale_change},
         {L"click_opens_list", test_click_opens_list},
         {L"context_menu_items", test_context_menu_items},
         {L"focus_two_windows", test_focus_two_windows},
