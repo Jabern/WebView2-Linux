@@ -311,15 +311,11 @@ still differs from Microsoft's WebView2.
   returning `IDispatch`/`IUnknown` COM objects resolve to nested JS proxies
   that can call further members; shared-buffer `IStream` implements clone,
   revert and lock methods.
-- SDK surface audit: `tests/native/audit_sdk.py` parses the public
-  1.0.2478.35 `WebView2.h` interface method set and the loader `*_vtbl.h`
-  implementations. Current audit reports 229 SDK interfaces, 72 loader vtable
-  interfaces, 0 loader coverage failures (the only excluded interfaces are the
-  8 caller-owned `EnvironmentOptions*/CustomSchemeRegistration` interfaces),
-  and reports the 47 SDK interfaces with methods not yet referenced by the
-  native test sources for follow-up coverage work (down from 77 after
-  controller, navigation-kind/error-page, settings, print-settings,
-  cookie/header and pointer-info coverage was added).
+- SDK surface audit: `tests/native/audit_sdk.py` compares the methods in the `WebView2.h` of SDK
+  1.0.4402.50 with the loader's `*_vtbl.h`. Every method has an implementation, except those of
+  `CrashReport` and `DragStartingEventArgs`, which are not supported. That says that a method is there,
+  not that it does all it does in Edge: see [known-issues.md](known-issues.md). It also lists the
+  methods that no native test names.
 - Process info collections (`GetProcessInfos`, `GetProcessExtendedInfos`),
   profile objects through `Profile8` with permission settings, cookies and
   clear-data callbacks, and a minimal `IRawElementProviderSimple` automation

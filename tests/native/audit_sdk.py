@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Audit public WebView2 SDK 1.0.2478.35 interfaces against the native loader.
+"""Audit the interfaces of a public WebView2 SDK against the native loader.
+
+    audit_sdk.py [VERSION]    1.0.4402.50 if none is given; fetch-sdk.sh gets it
 
 Checks that every SDK interface implemented by the runtime has a matching
 loader vtable (directly or via a derived interface) with all declared methods,
@@ -10,7 +12,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-SDK_HEADER = ROOT / "sdk/1.0.2478.35/build/native/include/WebView2.h"
+SDK_HEADER = ROOT / "sdk" / (sys.argv[1] if len(sys.argv) > 1 else "1.0.4402.50") / "build/native/include/WebView2.h"
 LOADER_DIR = ROOT / "loader"
 TESTS_DIR = ROOT / "tests/native"
 CALLER_OWNED = {
@@ -21,7 +23,14 @@ CALLER_OWNED = {
     "ICoreWebView2EnvironmentOptions5",
     "ICoreWebView2EnvironmentOptions6",
     "ICoreWebView2EnvironmentOptions7",
+    "ICoreWebView2EnvironmentOptions8",
     "ICoreWebView2CustomSchemeRegistration",
+}
+
+# docs/api.md says why
+NOT_SUPPORTED = {
+    "ICoreWebView2CrashReport",
+    "ICoreWebView2DragStartingEventArgs",
 }
 
 def parse_sdk():
@@ -56,9 +65,15 @@ def parse_loader():
         loader[name] = entries
     return loader
 
+def parse_holders():
+    """Interfaces that one object with a single value or a list stands for, without a table of their own"""
+    text = "\n".join(p.read_text(errors="ignore") for p in LOADER_DIR.glob("*.c"))
+    return set(re.findall(r"(?:holder_create|raise_with)\([^;]*?&IID_(ICoreWebView2\w+)", text, re.S))
+
 def main():
     interfaces, children = parse_sdk()
     loader = parse_loader()
+    holders = parse_holders()
 
     def descendants(name):
         out = []
@@ -86,7 +101,7 @@ def main():
             failures.append(f"{name}: missing loader vtable methods {missing}")
 
     for name, info in interfaces.items():
-        if name in loader or name in CALLER_OWNED:
+        if name in loader or name in CALLER_OWNED or name in NOT_SUPPORTED or name in holders:
             continue
         if name.endswith("EventHandler") or name.endswith("CompletedHandler"):
             continue
@@ -103,7 +118,7 @@ def main():
     tests = "\n".join(p.read_text(errors="ignore") for p in TESTS_DIR.glob("*.cpp"))
     untested = []
     for name, info in interfaces.items():
-        if name.endswith("EventHandler") or name.endswith("CompletedHandler") or name in CALLER_OWNED:
+        if name.endswith("EventHandler") or name.endswith("CompletedHandler") or name in CALLER_OWNED | NOT_SUPPORTED:
             continue
         missing = []
         for method in info["methods"]:
@@ -117,6 +132,8 @@ def main():
     print(f"SDK interfaces: {len(interfaces)}")
     print(f"Loader vtable interfaces: {len(loader)}")
     print(f"Caller-owned option interfaces excluded: {len(CALLER_OWNED)}")
+    print(f"Implemented by a shared object: {len([n for n in holders if n in interfaces])}")
+    print(f"Not supported: {', '.join(sorted(n for n in NOT_SUPPORTED if n in interfaces))}")
     print(f"Loader coverage failures: {len(failures)}")
     for line in failures:
         print("  FAIL", line)
