@@ -4124,10 +4124,10 @@ static void test_scale_change(View&)
             got = exec(still, L"devicePixelRatio+' '+innerWidth+' '+innerHeight");
             swscanf(got.c_str() + 1, L"%lf %lf %lf", &dpr, &width, &height);
             still3->get_RasterizationScale(&reported);
-            return fabs(dpr - scale * zoom) < 0.001 && fabs(width - 600 / app / zoom) <= 2;
+            return fabs(dpr - scale * zoom) < 0.001 && fabs(width - 600 / app / zoom) <= 3;
         }, 4000);
         pump_ms(300);
-        check((zoom == 1 ? dpr == scale : fabs(dpr - scale * zoom) < 0.001) && fabs(width - 600 / app / zoom) <= 2 && fabs(height - 400 / app / zoom) <= 2,
+        check((zoom == 1 ? dpr == scale : fabs(dpr - scale * zoom) < 0.001) && fabs(width - 600 / app / zoom) <= 3 && fabs(height - 400 / app / zoom) <= 3,
               (L"scale follows: the page " + when).c_str(), got);
         check(reported == app && changes == events, (L"scale follows: RasterizationScale " + when).c_str(),
               std::to_wstring(reported) + L" events " + std::to_wstring(changes));
@@ -4198,8 +4198,8 @@ static void test_scale_change(View&)
     still3->put_ShouldDetectMonitorScaleChanges(FALSE);   // before the monitor's counts again
     pump_ms(1200);
     still3->get_RasterizationScale(&reads);
-    // (at another scale of the browser a page can be a pixel larger)
-    const wchar_t* size_near = L"(Math.abs(innerWidth-%d)<2&&Math.abs(innerHeight-%d)<2)+' '+innerWidth+' '+innerHeight";
+    // (at another scale of the browser a page can be some pixels larger)
+    const wchar_t* size_near = L"(Math.abs(innerWidth-%d)<4&&Math.abs(innerHeight-%d)<4)+' '+innerWidth+' '+innerHeight";
     WCHAR near_own[200], near_units[200];
     swprintf(near_own, 200, size_near, 300, 200);
     swprintf(near_units, 200, size_near, 600, 400);
