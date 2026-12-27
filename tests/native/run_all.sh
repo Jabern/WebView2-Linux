@@ -24,7 +24,10 @@ for name in ${WV2_PARTS:-}; do case "$name" in
     *) echo "unknown part $name in WV2_PARTS"; exit 2;;
 esac; done
 # stopped, by run_headless.sh for example: no program of the tests stays
-trap 'timeout 20 "$(dirname "$WINE")/wineserver" -k 2>/dev/null; exit 143' TERM INT HUP
+running=
+trap '[ -z "$running" ] || kill "$running" 2>/dev/null; timeout 20 "$(dirname "$WINE")/wineserver" -k 2>/dev/null; exit 143' TERM INT HUP
+# limit SECONDS COMMAND...: with a time limit, and so that the trap above need not wait for it to end
+limit() { timeout "$@" & running=$!; wait "$running"; limit_rc=$?; running=; return $limit_rc; }
 part() { case " ${WV2_PARTS:-screen api extended behavior scaling folders} " in *" $1 "*) return 0;; *) return 1;; esac; }
 
 if [ ! -f "$WINEPREFIX/system.reg" ]; then
@@ -67,7 +70,7 @@ clear_profiles() {
 run_test() {  # run_test EXE LOG PATTERN [SECONDS [ARGUMENT]]: a test that prints a summary line
     clear_profiles wv2_perm_  # a new profile
     set +e
-    timeout "${4:-150}" "$WINE" "$1" ${5:+"$5"} > "$2" 2>&1
+    limit "${4:-150}" "$WINE" "$1" ${5:+"$5"} > "$2" 2>&1
     rc=$?
     set -e
     grep -E '^FAIL|SUMMARY' "$2" || true
@@ -78,7 +81,7 @@ run_test() {  # run_test EXE LOG PATTERN [SECONDS [ARGUMENT]]: a test that print
 if part api; then
 echo "== API test =="
 set +e
-timeout 60 "$WINE" "$HERE/build/test_api.exe" > "$ART/api.log" 2>&1
+limit 60 "$WINE" "$HERE/build/test_api.exe" > "$ART/api.log" 2>&1
 api_rc=$?
 set -e
 cat "$ART/api.log"
@@ -114,7 +117,7 @@ python3 "$HERE/context_menu_click_helper.py" "$ART/extended-host.log" $T/context
 context_menu_helper=$!
 python3 "$HERE/http_proxy_server.py" > "$ART/proxy-server.log" 2>&1 &
 proxy_server=$!
-WV2_TEST_ACTION_TRIGGER=$T/action-click-trigger WV2_TEST_ACTION_LOG="$ART/action-click.log" WV2_TEST_CONTEXT_MENU_TRIGGER=$T/context-menu-click-trigger WV2HOST_LOG="$ART/extended-host.log" timeout 200 "$WINE" "$HERE/build/test_extended.exe" > "$ART/extended.log" 2>&1
+limit 200 env WV2_TEST_ACTION_TRIGGER=$T/action-click-trigger WV2_TEST_ACTION_LOG="$ART/action-click.log" WV2_TEST_CONTEXT_MENU_TRIGGER=$T/context-menu-click-trigger WV2HOST_LOG="$ART/extended-host.log" "$WINE" "$HERE/build/test_extended.exe" > "$ART/extended.log" 2>&1
 ext_rc=$?
 kill "$notify_helper" "$action_helper" "$context_menu_helper" "$proxy_server" 2>/dev/null || true
 wait "$notify_helper" 2>/dev/null || true

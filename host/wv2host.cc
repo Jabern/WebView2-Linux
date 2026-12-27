@@ -816,7 +816,7 @@ struct View {
   struct FrameNav {
     uint64_t pending = 0, current = 0;
     uint64_t coming = 0;            // as View::nav_coming
-    std::string pending_url, current_url, coming_url;
+    std::string pending_url, current_url, coming_url, last_url;   // last: of the page before
   };
   std::map<uint32_t, FrameNav> frame_navs;
   struct ExtensionState {
@@ -947,7 +947,6 @@ struct View {
   uint64_t aborts = 0, aborts_ended = 0;   // ERR_ABORTED, and the last one that was of the page
   uint64_t stop_asked = 0;          // the navigation of the page Stop was for
   bool page_blank = false;          // navigation_blank asked for the next about:blank
-  bool page_unasked = false;        // the page is that one
   bool error_shown = false;         // an error page whose place in the history is still to be told
   bool completion_held = false, completion_ok = false;
   int completion_status = 0;
@@ -2920,7 +2919,7 @@ static std::string bootstrap_script(const View* view) {
     names: (list) => { names.clear(); list.forEach((n) => names.add(n)); },
     settings: (messages) => { webMessagesEnabled = messages; },
     dispatch: (data) => listeners.forEach((f) => f({data, source: webview})),
-    domReady: (fid) => binding(JSON.stringify({t: 'frameDom', fid})),
+    domReady: (fid) => binding(JSON.stringify({t: 'frameDom', fid, url: location.href})),
     evalFrame: (token, code) => {
       let ok = true, value = null, error = '';
       try {
@@ -14393,21 +14392,30 @@ class Client : public CefClient,
     error_page_shown(v);
     history_report(v);
     // Nothing is on its way any more. A navigation that is still open got no end from Chromium.
-    std::map<uint32_t, uint64_t> frames;
-    for (const auto& f : v->frame_navs) if (f.second.coming) frames[f.first] = f.second.coming;
+    std::map<uint32_t, std::pair<uint64_t, uint64_t>> frames;
+    for (const auto& f : v->frame_navs)
+      if (f.second.coming || f.second.pending) frames[f.first] = {f.second.coming, f.second.pending};
     if (!v->nav_coming && !v->nav_pending && frames.empty()) return;
     CefRefPtr<Client> self(this);
     CefPostDelayedTask(TID_UI, base::BindOnce([](CefRefPtr<Client> self, uint64_t coming, uint64_t pending,
-                                                    std::map<uint32_t, uint64_t> frames) {
+                                                    std::map<uint32_t, std::pair<uint64_t, uint64_t>> frames) {
       View* v = self->view();
       if (!v || !v->browser || v->browser->IsLoading()) return;
       if (coming && v->nav_coming == coming) { hlog("nav_lost id=%llu", (unsigned long long)coming); self->coming_gone(v); }
       if (pending && v->nav_pending == pending) { hlog("nav_lost id=%llu", (unsigned long long)pending); self->navigation_aborted(v); }
       for (const auto& f : frames) {
         auto it = v->frame_navs.find(f.first);
-        if (it == v->frame_navs.end() || it->second.coming != f.second) continue;
-        hlog("frame_nav_lost frame=%u id=%llu", f.first, (unsigned long long)f.second);
-        self->frame_coming_gone(f.first, it->second);
+        if (it == v->frame_navs.end()) continue;
+        const auto [coming, pending] = f.second;
+        if (coming && it->second.coming == coming) {
+          hlog("frame_nav_lost frame=%u id=%llu", f.first, (unsigned long long)coming);
+          self->frame_coming_gone(f.first, it->second);
+        }
+        if (pending && it->second.pending == pending) {
+          hlog("frame_nav_lost frame=%u id=%llu", f.first, (unsigned long long)pending);
+          it->second.pending = 0;
+          self->frame_nav_complete(f.first, pending, false, ERR_CONNECTION_ABORTED);
+        }
       }
     }, self, v->nav_coming, v->nav_pending, frames), 1000);
   }
@@ -14459,6 +14467,7 @@ class Client : public CefClient,
             nav.current = nav.pending;
             nav.pending = 0;
           }
+          nav.last_url = nav.current_url;
           nav.current_url = url;
           send_msg(make_msg(WV2_FRAME_CONTENT_LOADING, view_, 0,
                             {std::to_string(it->second), std::to_string(nav.current)}));
@@ -14468,7 +14477,7 @@ class Client : public CefClient,
     }
     if (v && v->created_sent) {
       completion_release(v);
-      v->load_failed = v->page_dom = v->error_shown = v->page_unasked = v->page_titled = v->title_asked = false;
+      v->load_failed = v->page_dom = v->error_shown = v->page_titled = v->title_asked = false;
       v->page_number++;
       std::string url = frame->GetURL().ToString();
       const int replaced_status = v->page_status;
@@ -14491,7 +14500,6 @@ class Client : public CefClient,
       } else if (unannounced && v->page_blank) {
         replaced = v->nav_current;
         v->nav_current = 0;
-        v->page_unasked = true;
       } else {
         if (!unannounced) hlog("nav_late view=%u url=%s", view_, url.c_str());
         // tell of it now, too late for the application to cancel
@@ -14625,7 +14633,7 @@ class Client : public CefClient,
     }
     uint64_t id = v->nav_current;
     v->nav_current = 0;
-    if (!id && v->page_unasked) return;
+    if (!id) return;   // its navigation has ended, or it is a page the application is not told of
     completion_hold(v, id, status < 400, status);
   }
   static bool same_page(const std::string& a, const std::string& b) {
@@ -14665,8 +14673,8 @@ class Client : public CefClient,
         auto nit = it == v->frame_ids.end() ? v->frame_navs.end() : v->frame_navs.find(it->second);
         if (nit == v->frame_navs.end()) return;
         View::FrameNav& nav = nit->second;
-        uint64_t* id = nav.pending && url == nav.pending_url ? &nav.pending
-                     : nav.coming && url == nav.coming_url ? &nav.coming
+        uint64_t* id = nav.pending && same_page(url, nav.pending_url) ? &nav.pending
+                     : nav.coming && same_page(url, nav.coming_url) ? &nav.coming
                      : nav.current && url == nav.current_url ? &nav.current : nullptr;
         if (!id) return;  // one the application cancelled: completed already
         // the end of the request can be here before navigation_answered is
@@ -15903,6 +15911,14 @@ class Client : public CefClient,
       return;
     }
     if (t == "frameDom") {
+      auto nav = v ? v->frame_navs.find(frame_id) : std::map<uint32_t, View::FrameNav>::iterator();
+      const std::string url = unmap_file_url(d->GetString("url").ToString());
+      if (v && nav != v->frame_navs.end() && !url.empty() && same_page(url, unmap_file_url(nav->second.last_url)) &&
+          !same_page(url, unmap_file_url(nav->second.current_url))) {
+        // told of late by the page before: the one there now tells of itself
+        hlog("frame_dom_late view=%u frame=%u", view_, frame_id);
+        return;
+      }
       if (frame_id && v && v->frame_dom_sent.insert(frame_id).second)
         frame_dom_loaded(v, frame_id);
       return;

@@ -2331,6 +2331,19 @@ static bool frame_server_start(FrameServer& server)
 // S NavigationStarting, A SourceChanged (a: the same document), L ContentLoading, H HistoryChanged,
 // T DocumentTitleChanged, D DOMContentLoaded, C NavigationCompleted (+, or its WebErrorStatus)
 
+// The lines of the host's log (WV2HOST_LOG) that begin with this; -1 without a log
+static int host_log_lines(const char* begin)
+{
+    const wchar_t* log = _wgetenv(L"WV2HOST_LOG");
+    FILE* f = log ? _wfopen((std::wstring(L"Z:") + log).c_str(), L"r") : nullptr;
+    if (!f) return -1;
+    int lines = 0;
+    char line[4096];
+    while (fgets(line, sizeof(line), f)) if (strncmp(line, begin, strlen(begin)) == 0) lines++;
+    fclose(f);
+    return lines;
+}
+
 // Navigations that are replaced at the moment their page comes: it may come still. Each page has to have
 // the events of its own navigation.
 static void test_replaced_late(View&)
@@ -2378,6 +2391,7 @@ static void test_replaced_late(View&)
             if (http != expected) status += std::to_wstring(id) + L" " + events[id] + L" " + std::to_wstring(http) + L"  ";
             return S_OK;
         }), &t);
+    const int met = host_log_lines("nav_coming ");
     for (int i = 0; i < 300; i++) {
         const std::wstring url = base + std::to_wstring(i);
         const LONG before = late_answers;
@@ -2404,15 +2418,8 @@ static void test_replaced_late(View&)
     check(uris.size() == 300, L"replaced late: each has a NavigationId", std::to_wstring(uris.size()));
     check(wrong.empty(), L"replaced late: each page has the number of its own navigation", wrong.substr(0, 200));
     check(status.empty(), L"replaced late: HttpStatusCode is 200 for each page that came", status.substr(0, 200));
-    if (const wchar_t* log = _wgetenv(L"WV2HOST_LOG")) {   // the host saw what this test is about
-        int met = 0;
-        if (FILE* f = _wfopen((std::wstring(L"Z:") + log).c_str(), L"r")) {
-            char line[4096];
-            while (fgets(line, sizeof(line), f)) if (strncmp(line, "nav_coming ", 11) == 0) met++;
-            fclose(f);
-        }
-        check(met >= 3, L"replaced late: pages came after they were replaced", std::to_wstring(met));
-    }
+    if (met >= 0) check(host_log_lines("nav_coming ") - met >= 3, L"replaced late: pages came after they were replaced",
+                        std::to_wstring(host_log_lines("nav_coming ") - met));
     check(odd.empty(), L"replaced late: and its events come once, in their order", odd);
     close_view(w);
 }
@@ -2851,12 +2858,13 @@ static void test_frame_replaced_late(View& v)
         const std::wstring what = std::wstring(L"iframe replaced late, ") + host + L": ";
         const std::wstring late = std::wstring(L"http://") + host + L":" + std::to_wstring(server.port) + L"/late?iframe";
         events.clear(); uris.clear();
+        const int met = host_log_lines("frame_nav_coming ");
         exec(v, L"(async () => { const f = document.getElementById('f'); for (let i = 0; i < 180; i++) {"
                 L" f.src = '" + late + L"' + i; const end = performance.now() + (i * 7 % 40) / 2;"
                 L" while (performance.now() < end) await new Promise(r => { const c = new MessageChannel;"
                 L" c.port1.onmessage = r; c.port2.postMessage(0); }); } })(); 1");
         wait_until([&] { return !uris.empty() && uris.rbegin()->second == late + L"179" && events.rbegin()->second.back() == L'C'; }, 30000);
-        pump_ms(500);
+        pump_ms(1500);   // also until the host has ended what Chromium left open
         std::map<std::wstring, int> kinds;
         std::set<std::wstring> pages;
         for (const auto& u : uris) pages.insert(u.second);
@@ -2873,6 +2881,10 @@ static void test_frame_replaced_late(View& v)
         wprintf(L"  %ls\n", all.c_str());
         check(pages.size() >= 175 && uris.size() == pages.size(), (what + L"each starts once").c_str(),
               std::to_wstring(uris.size()) + L" for " + std::to_wstring(pages.size()) + L" pages");
+        // (not always the last navigation: Chromium gives that up if the page before comes at that moment)
+        check(events[shown] == L"SLDC", (what + L"the page there at the end has all its events").c_str(), events[shown]);
+        if (met >= 0 && host == std::wstring(L"localhost"))
+            check(host_log_lines("frame_nav_coming ") - met >= 1, (what + L"pages came after they were replaced").c_str());
         check(odd.empty(), (what + L"events come once, in their order").c_str(), odd);
     }
     frame->Release();
