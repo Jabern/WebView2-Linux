@@ -499,6 +499,7 @@ struct environment
     HWND window;
     WCHAR *user_data_folder;
     BOOL starting;    /* the host has not reported in yet: a reference is held for it */
+    BOOL awaits_tasks;
     struct event_list new_version_available;
     struct event_list process_infos_changed;
     struct event_list browser_process_exited;
@@ -507,6 +508,13 @@ struct environment
 static inline struct environment *impl_from_ICoreWebView2Environment12( ICoreWebView2Environment15 *iface )
 {
     return CONTAINING_RECORD( iface, struct environment, ICoreWebView2Environment12_iface );
+}
+
+/* Whether a page gets the result of a .NET method that returns a Task. The .NET library of older SDKs throws
+ * an exception on the application's thread, which may end it, when such a Task fails or has no result. */
+BOOL environment_awaits_tasks( ICoreWebView2Environment *iface )
+{
+    return impl_from_ICoreWebView2Environment12( (ICoreWebView2Environment15 *)iface )->awaits_tasks;
 }
 
 ICoreWebView2Environment *environment_iface( struct environment *env )
@@ -879,7 +887,24 @@ static WCHAR *default_user_data_folder(void)
     return wcsdup( path );
 }
 
-HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args,
+/* The library tells its version as the browser version it is made for, 159.0.4402.50 for example. That one is
+ * the oldest that is known to be right; without a version it counts as old. */
+static BOOL options_await_tasks( ICoreWebView2EnvironmentOptions *options )
+{
+    WCHAR *version = NULL, value[8];
+    UINT major, minor, build = 0;
+    DWORD len = GetEnvironmentVariableW( L"WINE_WEBVIEW2_AWAIT_TASKS", value, ARRAY_SIZE(value) );
+
+    if (len && len < ARRAY_SIZE(value)) return wcscmp( value, L"0" ) != 0;
+    if (!options || FAILED(ICoreWebView2EnvironmentOptions_get_TargetCompatibleBrowserVersion( options, &version )) ||
+        !version) return FALSE;
+    if (swscanf( version, L"%u.%u.%u", &major, &minor, &build ) != 3) build = 0;
+    TRACE( "made for %s\n", debugstr_w( version ) );
+    CoTaskMemFree( version );
+    return build >= 4402;
+}
+
+HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args, BOOL awaits_tasks,
                             ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler )
 {
     IErrorInfo *record;
@@ -889,6 +914,7 @@ HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args
     if (!(env = calloc( 1, sizeof(*env) ))) return E_OUTOFMEMORY;
     env->ICoreWebView2Environment12_iface.lpVtbl = &env_vtbl;
     env->ref = 1;
+    env->awaits_tasks = awaits_tasks;
     event_list_init( &env->new_version_available );
     event_list_init( &env->process_infos_changed );
     event_list_init( &env->browser_process_exited );
@@ -1113,7 +1139,7 @@ HRESULT WINAPI CreateCoreWebView2EnvironmentWithOptions( const WCHAR *browser_fo
 
     if (!handler) return E_POINTER;
     args = options_host_args( options );
-    hr = environment_create( user_data_folder, args, handler );
+    hr = environment_create( user_data_folder, args, options_await_tasks( options ), handler );
     free( args );
     return hr;
 }

@@ -8,6 +8,7 @@ help find problems.
 | `WINEDLLOVERRIDES=webview2loader=b` | Wine | Makes sure Wine uses the built-in loader. Use `webview2loader=n` to use Microsoft's loader instead. |
 | `WINE_WEBVIEW2_HOST=/path/to/wv2host` | the loader | Runs this host instead of `lib/wine-webview2/wv2host` next to Wine's `lib/wine`. |
 | `WEBVIEW2_DEFAULT_BACKGROUND_COLOR` | the loader | The default background colour of new WebViews, as in Microsoft's WebView2 (`AARRGGBB` in hex, for example `00FFFFFF` for transparent). |
+| `WINE_WEBVIEW2_AWAIT_TASKS=1` | the loader | Pages get the results of .NET methods that return a `Task` also with an old .NET library, which may end the application when one fails: see [known issues](known-issues.md). `0` turns it off for all. |
 | `WV2HOST_LOG=/path/to/file` | the host | Logs the requests and events between the loader and the host, and Chromium's own log next to it. |
 | `WV2HOST_LOG_TIMES=1` | the host | Adds times to `WV2HOST_LOG`. |
 | `WV2HOST_DEBUG_PORT=9222` | the host | Turns on Chromium's remote debugging on that port: open `http://localhost:9222` in a Chromium-based browser to inspect the pages. |

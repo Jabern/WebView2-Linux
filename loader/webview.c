@@ -2618,6 +2618,26 @@ static const struct method_continuation_vtbl continuation_vtbl =
     continuation_Invoke,
 };
 
+/* Tells a user why a page gets nothing: once for each method, by its name only */
+static void method_not_awaited( const WCHAR *member )
+{
+    static WCHAR *said[64];
+    static UINT count;
+    BOOL say = FALSE;
+    UINT i;
+
+    message_lock();
+    for (i = 0; i < count; i++) if (!wcscmp( said[i], member )) break;
+    if (i == count && count < ARRAY_SIZE(said) && (said[count] = wcsdup( member )))
+    {
+        count++;
+        say = TRUE;
+    }
+    message_unlock();
+    if (say) MESSAGE( "webview2: a page gets null from the method %s: it returns a Task, and with the application's "
+                      "WebView2 library that is not waited for\n", debugstr_w( member ) + 1 /* no L */ );
+}
+
 BOOL webview_await_method( struct webview *webview, IDispatch *object, const WCHAR *member, UINT count,
                            VARIANT *result, UINT req )
 {
@@ -2642,6 +2662,11 @@ BOOL webview_await_method( struct webview *webview, IDispatch *object, const WCH
             continue;
         }
         if (FAILED(helper->lpVtbl->IsAsyncMethod( helper, &var, member, count, &is_async ))) is_async = FALSE;
+    }
+    if (is_async && !environment_awaits_tasks( webview->env ))
+    {
+        method_not_awaited( member );
+        is_async = FALSE;
     }
     if (!is_async || webview->closed || !webview->controller || !(method = calloc( 1, sizeof(*method) )))
     {

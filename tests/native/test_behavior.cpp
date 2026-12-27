@@ -1042,6 +1042,49 @@ struct TaskHelper : HostObjectHelper {
     }
 };
 
+struct VersionOptions : ICoreWebView2EnvironmentOptions {
+    LONG ref = 1;
+    const wchar_t* version;
+    VersionOptions(const wchar_t* v) : version(v) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        *out = nullptr;
+        if (!IsEqualIID(iid, IID_IUnknown) && !IsEqualIID(iid, IID_ICoreWebView2EnvironmentOptions)) return E_NOINTERFACE;
+        *out = this; AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref; }
+    ULONG STDMETHODCALLTYPE Release() override { return --ref; }
+    HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR* v) override { *v = nullptr; return S_OK; }
+    HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_Language(LPWSTR* v) override { *v = nullptr; return S_OK; }
+    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(LPWSTR* v) override {
+        *v = (LPWSTR)CoTaskMemAlloc((wcslen(version) + 1) * sizeof(WCHAR)); wcscpy(*v, version); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL* v) override { *v = FALSE; return S_OK; }
+    HRESULT STDMETHODCALLTYPE put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL) override { return S_OK; }
+};
+
+// a view of an environment made by the library of a version
+static bool create_view_of(View& w, const wchar_t* version, const wchar_t* title)
+{
+    WCHAR temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring folder = std::wstring(temp) + L"wv2_behavior_of_" + version + L"_" + std::to_wstring(GetCurrentProcessId());
+    VersionOptions options(version);
+    ICoreWebView2Environment *env = nullptr, *saved = g_env;
+    CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), &options,
+        Handler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([&](HRESULT hr, ICoreWebView2Environment* e) {
+            if (SUCCEEDED(hr) && e) { env = e; env->AddRef(); }
+            return S_OK; }));
+    if (!wait_until([&]{ return env != nullptr; }, 30000)) return false;
+    g_env = env;
+    bool ok = create_view(w, title);
+    g_env = saved;
+    env->Release();
+    return ok;
+}
+
 static void test_running_methods(View& v)
 {
     wprintf(L"== running methods ==\n");
@@ -1049,7 +1092,27 @@ static void test_running_methods(View& v)
     static TaskHelper helper;
     helper.object = object;
     View w;
-    if (!create_view(w, L"running methods")) { check(false, L"running methods: a WebView"); return; }
+    // the .NET library before SDK 1.0.4402 may end the application, when a Task fails: it is not asked to wait
+    for (const wchar_t* version : {L"124.0.2478.35", L"158.0.4401.99", L"", L"159.0.4402.50"}) {
+        View x;
+        TaskHelper old;
+        old.object = object;
+        old.at_once = true;
+        std::wstring name = std::wstring(L"running methods, library ") + (*version ? version : L"unknown");
+        if (!create_view_of(x, version, name.c_str())) { check(false, (name + L": a WebView").c_str()); return; }
+        WebViewPartial* p = nullptr;
+        x.webview->QueryInterface(IID_WebViewPartial, (void**)&p);
+        if (p) { p->AddHostObjectHelper(&old); p->Release(); }
+        VARIANT o; V_VT(&o) = VT_DISPATCH; V_DISPATCH(&o) = object;
+        x.webview->AddHostObjectToScript(L"task", &o);
+        navigate_to_string(x, L"<p>x</p>");
+        std::wstring r = exec_async(x, L"chrome.webview.hostObjects.task.Answer().then((r) => window.__r = r)");
+        bool waits = !wcscmp(version, L"159.0.4402.50");
+        check(old.started == (waits ? 1 : 0) && r == (waits ? L"5" : L"42"), (name + (waits ? L": waits" : L": does not wait")).c_str(),
+              std::to_wstring(old.started) + L" " + r);
+        close_view(x);
+    }
+    if (!create_view_of(w, L"159.0.4402.50", L"running methods")) { check(false, L"running methods: a WebView"); return; }
     WebViewPartial* partial = nullptr;
     w.webview->QueryInterface(IID_WebViewPartial, (void**)&partial);
     if (!partial) { check(false, L"running methods: the WebView takes a helper"); close_view(w); return; }

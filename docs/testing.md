@@ -62,3 +62,7 @@ Logs and screenshots go to `tests/native/artifacts/`.
 `tests/parity/` runs the same page scripts against WebView2-Linux and against a Microsoft
 WebView2 runtime installed in a prefix, and compares the answers. See
 [tests/parity/README.md](../tests/parity/README.md).
+
+`tests/native/dotnet_tasks.cs` is a program to run by hand, for host objects of real .NET whose methods return a
+`Task`; its first lines tell how. Run with .NET Framework 4.8 and .NET 10, and with the libraries of SDK 1.0.1938.49,
+1.0.2478.35 and 1.0.4402.50.

@@ -151,10 +151,11 @@ struct environment;
 struct controller;
 struct webview;
 
-HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args,
+HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args, BOOL awaits_tasks,
                             ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler );
 struct host *environment_host( ICoreWebView2Environment *iface );
 ICoreWebView2Environment *environment_iface( struct environment *env );
+BOOL environment_awaits_tasks( ICoreWebView2Environment *iface );
 
 HRESULT controller_create( struct environment *env, HWND parent, ICoreWebView2ControllerOptions *options,
                            ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *handler );
