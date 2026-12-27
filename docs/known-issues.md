@@ -143,6 +143,8 @@ documentation. Fixes are welcome; each item says what an application would notic
 - Not tried at other scales than 100 %: input methods, and a real touchscreen.
 - A page that calls a method of a .NET host object that returns a `Task` gets `null` at once, not the result of
   the task, and does not hear of an error in it.
+- A script the application runs with `ExecuteScript` does not count as a click of the user: `IsUserInitiated` is
+  false for a window it opens, and it may not copy or show the page on the full screen. In Edge it may.
 - Some setting defaults differ from the documented ones.
 
 ## Not supported
