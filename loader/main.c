@@ -213,15 +213,35 @@ static void message_window_drain( HWND hwnd, struct message_target *target )
     }
 }
 
+/* A call into the application that fails can leave an error record (IErrorInfo) on the thread, and .NET's
+ * always do. It is for the caller, which is this loader. Left there, the next call of the application that
+ * fails, of any system function, takes it for its own: .NET then throws that exception instead of one the
+ * application is prepared for. So the thread gets back what it had before the call. */
+IErrorInfo *error_record_take( void )
+{
+    IErrorInfo *info = NULL;
+
+    if (GetErrorInfo( 0, &info ) != S_OK) return NULL;
+    return info;
+}
+
+void error_record_put_back( IErrorInfo *info )
+{
+    SetErrorInfo( 0, info );
+    if (info) IErrorInfo_Release( info );
+}
+
 static void message_dispatch( HWND hwnd, struct msg *m )
 {
     struct message_target *target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
     void *context = message_window_object( hwnd );
+    IErrorInfo *record = error_record_take();
 
     /* the callback releases the reference */
     if (context) target->callback( context, m );
     else message_reply_default( target, m );
     free( m );
+    error_record_put_back( record );
 }
 
 static void messages_handle_held( void )
@@ -739,6 +759,7 @@ static WCHAR *default_user_data_folder(void)
 HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args,
                             ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *handler )
 {
+    IErrorInfo *record;
     struct environment *env;
     HRESULT hr;
 
@@ -778,7 +799,9 @@ HRESULT environment_create( const WCHAR *user_data_folder, const char *host_args
      * needs the browser waits for it, and a browser that fails reaches the application
      * through its controllers and BrowserProcessExited. */
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_AddRef( handler );
+    record = error_record_take();
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Invoke( handler, S_OK, environment_iface( env ) );
+    error_record_put_back( record );
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler_Release( handler );
     ICoreWebView2Environment15_Release( &env->ICoreWebView2Environment12_iface );   /* the handler took its own */
     return S_OK;

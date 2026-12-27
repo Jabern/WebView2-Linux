@@ -632,6 +632,7 @@ void event_invoke( struct event_list *list, IUnknown *sender, IUnknown *args )
 {
     struct handler_entry *entry;
     IUnknown **handlers;
+    IErrorInfo *record;
     UINT count = 0, i;
 
     /* handlers may add or remove handlers */
@@ -644,6 +645,7 @@ void event_invoke( struct event_list *list, IUnknown *sender, IUnknown *args )
         IUnknown_AddRef( handlers[i] );
         i++;
     }
+    record = error_record_take();   /* not every event comes with a message of the browser */
     for (i = 0; i < count; i++)
     {
         const event_handler_vtbl *vtbl = (const event_handler_vtbl *)handlers[i]->lpVtbl;
@@ -651,5 +653,6 @@ void event_invoke( struct event_list *list, IUnknown *sender, IUnknown *args )
         if (FAILED(hr)) WARN( "handler %p failed, hr %#lx\n", handlers[i], hr );
         IUnknown_Release( handlers[i] );
     }
+    error_record_put_back( record );
     free( handlers );
 }
