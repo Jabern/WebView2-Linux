@@ -903,6 +903,13 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
         hr = IDispatch_Invoke( object, id, &IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYPUT, &params,
                                NULL, &excep, &arg_err );
     for (i = 0; i < count; i++) VariantClear( &args[i] );
+    /* a member that cannot be read is a method, and the page gets a function, as in Edge. An object of
+     * .NET says E_INVALIDARG for one that takes arguments: the call lacks them */
+    if (kind == 'g' && (hr == DISP_E_MEMBERNOTFOUND || hr == DISP_E_BADPARAMCOUNT || hr == E_INVALIDARG))
+    {
+        *result_json = strdup( "{\"__wv2_method__\":true}" );
+        return S_OK;
+    }
     if (FAILED(hr))
     {
         if (hr == DISP_E_EXCEPTION && excep.pfnDeferredFillIn) excep.pfnDeferredFillIn( &excep );

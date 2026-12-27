@@ -1426,10 +1426,11 @@ static std::wstring take_error_record()
 class FailingObject : public HostObject {
 public:
     int reads = 0;
+    HRESULT refusal = E_INVALIDARG;
     HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS* params,
                                     VARIANT* result, EXCEPINFO*, UINT*) override {
         if (id != 1) return DISP_E_MEMBERNOTFOUND;
-        if (!params->cArgs) { reads++; leave_error_record(L"an argument is missing"); return E_INVALIDARG; }
+        if (!params->cArgs) { reads++; leave_error_record(L"an argument is missing"); return refusal; }
         calls++;
         if (result) { VariantInit(result); V_VT(result) = VT_I4; V_I4(result) = 42; }
         return S_OK;
@@ -1458,6 +1459,19 @@ static void test_error_records(View& v)
     check(object->reads > 0 && object->calls > 0, L"error records: a method was read, then called",
           std::to_wstring(object->reads) + L" " + std::to_wstring(object->calls));
     check(left.empty(), L"error records: none left by reading a method", left);
+
+    // the page gets a function for such a method, and errors of a property
+    std::wstring got = exec_async(v, L"(async () => { const f = await chrome.webview.hostObjects.failing.Answer; return typeof f + ' ' + await f(1); })().then((x) => window.__r = x, (e) => window.__r = 'threw ' + e);");
+    check(got == L"\"function 42\"", L"error records: reading a method gives a function", got);
+    got = exec(v, L"(() => { const f = chrome.webview.hostObjects.sync.failing.Answer; return typeof f + ' ' + f(1); })()");
+    check(got == L"\"function 42\"", L"error records: so does a synchronous proxy", got);
+    object->refusal = DISP_E_TYPEMISMATCH;
+    got = exec_async(v, L"(async () => { try { return typeof await chrome.webview.hostObjects.failing.Answer; } catch (e) { return 'threw'; } })().then((x) => window.__r = x);");
+    check(got == L"\"threw\"", L"error records: a property that fails throws", got);
+    got = exec(v, L"(() => { try { return typeof chrome.webview.hostObjects.sync.failing.Answer; } catch (e) { return 'threw'; } })()");
+    check(got == L"\"threw\"", L"error records: so does a synchronous proxy's", got);
+    object->refusal = E_INVALIDARG;
+    take_error_record();
 
     // one that was there before stays
     leave_error_record(L"the application's own");

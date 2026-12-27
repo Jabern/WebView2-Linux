@@ -2620,6 +2620,9 @@ static std::string bootstrap_script(const View* view) {
   const toArgs = (a) => a.map((x) => toArg(x, new Set()));
   const GET = '\u0001g', SET = '\u0001s';
   const memberOf = (value, k) => (value === null || value === undefined) ? undefined : value[k];
+  // a member as it is read: the application's object tells that it is a method, which gives a function
+  const isMethod = (v) => !!v && typeof v === 'object' && v.__wv2_method__ === true;
+  const read = (o, m) => call(o, GET + m, []).then((v) => isMethod(v) ? ((...a) => call(o, m, toArgs(a))).bind() : v);
   // a member reached through a promise of its owner
   const chained = (owner, k) => new Proxy(function() {}, {
     get: (t, m) => {
@@ -2635,9 +2638,9 @@ static std::string bootstrap_script(const View* view) {
   });
   const memberProxy = (o, m) => new Proxy(function() {}, {
     get: (t, k) => {
-      if (k === 'then') { const p = call(o, GET + m, []); return p.then.bind(p); }
+      if (k === 'then') { const p = read(o, m); return p.then.bind(p); }
       if (typeof k !== 'string' || isLocal(k)) return Reflect.get(t, k);
-      return chained(call(o, GET + m, []), k);
+      return chained(read(o, m), k);
     },
     set: (t, k, v) => {
       if (typeof k !== 'string' || isLocal(k)) return Reflect.set(t, k, v);
@@ -2670,9 +2673,8 @@ static std::string bootstrap_script(const View* view) {
   };
   const syncMember = (o, m) => {
     const r = JSON.parse(syncCall(viewId, o, GET + m, '[]'));
-    if (r.ok && !(r.v && typeof r.v === 'object' && r.v.__wv2_method__)) return revive(r.v, true);
-    // a method: a function that calls it
-    return (...a) => syncInvoke(o, m, a);
+    if (!r.ok) throw new Error(r.v);
+    return isMethod(r.v) ? ((...a) => syncInvoke(o, m, a)).bind() : revive(r.v, true);
   };
   const remember = (o, p) => { proxyNames.set(p, o); return p; };
   // an object the application returned ("@" name) stays alive in the application while the

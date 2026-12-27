@@ -1,15 +1,11 @@
 # Changelog
 
-## Unreleased
-
-- The loader writes a line to the standard error output when an application gets an event or a result while
-  one of its handlers runs a message loop, once for each event, handler and WebView. Edge does not deliver any then, see
-  [known issues](docs/known-issues.md).
-
 ## v0.5
 
 Applications may see other results than before, as in Edge:
 
+- A page that reads a method of a host object, without calling it, gets a function. Before, it got an
+  exception. With `hostObjects.sync`, a property that fails now throws; before, it gave a function.
 - `NavigationCompleted` reports HTTP 4xx and 5xx responses as failed, with their status in `HttpStatusCode`.
 - Stopped and replaced navigations report `CONNECTION_ABORTED`, not `OPERATION_CANCELED`. That is left for
   the ones the application cancelled.
@@ -20,6 +16,8 @@ Applications may see other results than before, as in Edge:
 
 Fixed:
 
+- No error record (`IErrorInfo`) stays on the application's thread after any completed handler or stream of the
+  application either, also when it is called from inside a call of the application.
 - Each navigation completes once, when its page has loaded. Before, a page could be reported as loaded, or
   twice, when the one it replaced ended, or right after a navigation that failed.
 - The events of a navigation come in the order they have in Edge: `NavigationStarting`, `SourceChanged`,
@@ -28,6 +26,12 @@ Fixed:
 - `HistoryChanged` is raised for each navigation; `SourceChanged` and `DocumentTitleChanged` only if there is
   a new address or title. `SourceChanged` tells whether there is a new document.
 - `NavigationStarting` is raised for `about:blank`; it is too late to cancel it then.
+
+Added:
+
+- The loader writes a line to the standard error output when an application gets an event or a result while
+  one of its handlers runs a message loop, once for each event, handler and WebView. Edge does not deliver any then, see
+  [known issues](docs/known-issues.md).
 
 ## v0.4.1
 
