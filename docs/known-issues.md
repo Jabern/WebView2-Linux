@@ -81,6 +81,10 @@ documentation. Fixes are welcome; each item says what an application would notic
   application gives the focus then can still take the keyboard from another application.
 - `FrameNavigationCompleted` reports HTTP 4xx and 5xx responses as successful, and some network
   errors map to other `WebErrorStatus` values.
+- When an application, or a page with an iframe, goes on to another page twice while the first is just
+  arriving, the first is reported as aborted at once. Should it be shown still, it would have the
+  `NavigationId` of a later one. That has not been seen: of 441 iframe pages that arrived after the next
+  navigation had started, 4 at most were followed by a third at that moment, and none of these was shown.
 - What a page posts while it loads can arrive after `NavigationCompleted`, and not in order with the
   results of scripts.
 - `Source` is the address of a page at a `data:` address; in Edge it is empty.
