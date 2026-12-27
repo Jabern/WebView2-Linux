@@ -747,7 +747,13 @@ static void methods_ended( struct webview *webview )
         found = FALSE;
         LIST_FOR_EACH_ENTRY( method, &webview->running_methods, struct running_method, entry )
         {
-            if (!InterlockedCompareExchange( &method->ended, 0, 0 )) continue;
+            if (!InterlockedCompareExchange( &method->ended, 0, 0 ))
+            {
+                /* let go of without a call: the .NET library fails so for some tasks */
+                if (InterlockedCompareExchange( &method->ref, 0, 0 ) > 1 ||
+                    InterlockedCompareExchange( &method->ended, 0, 0 )) continue;
+                method->hr = E_ABORT;
+            }
             found = TRUE;
             list_remove( &method->entry );
             TRACE( "%p request %u -> %#lx\n", method, method->req, method->hr );
@@ -756,6 +762,8 @@ static void methods_ended( struct webview *webview )
             else
                 running_method_answer( webview, method, FALSE, host_object_error( method->hr,
                                        V_VT( &method->result ) == VT_BSTR ? V_BSTR( &method->result ) : NULL ) );
+            VariantClear( &method->result );   /* here, not on the thread that lets go of it last */
+            method->called = TRUE;
             method->iface.lpVtbl->Release( &method->iface );
             break;   /* the application may have changed the list */
         }
@@ -2543,6 +2551,16 @@ static struct running_method *impl_from_continuation( struct method_continuation
     return CONTAINING_RECORD( iface, struct running_method, iface );
 }
 
+static void method_post_ended( HWND window, UINT view )
+{
+    struct msg *msg;
+
+    if (!(msg = calloc( 1, sizeof(*msg) ))) return;
+    msg->type = WV2_LOADER_METHOD_ENDED;
+    msg->view = view;
+    if (!PostMessageW( window, WM_WV2_MESSAGE, 0, (LPARAM)msg )) free( msg );   /* it is closed */
+}
+
 static HRESULT STDMETHODCALLTYPE continuation_QueryInterface( struct method_continuation *iface, REFIID iid, void **out )
 {
     struct running_method *method = impl_from_continuation( iface );
@@ -2565,8 +2583,14 @@ static ULONG STDMETHODCALLTYPE continuation_AddRef( struct method_continuation *
 static ULONG STDMETHODCALLTYPE continuation_Release( struct method_continuation *iface )
 {
     struct running_method *method = impl_from_continuation( iface );
+    HWND window = method->window;
+    UINT view = method->view;
+    BOOL called = InterlockedCompareExchange( &method->called, 0, 0 );
     ULONG ref = InterlockedDecrement( &method->ref );
 
+    /* the WebView's reference is left, and nobody who could call: see methods_ended. The method itself may
+     * be gone here already */
+    if (ref == 1 && !called) method_post_ended( window, view );
     if (ref) return ref;
     VariantClear( &method->result );
     if (method->marshaler) IUnknown_Release( method->marshaler );
@@ -2577,16 +2601,12 @@ static ULONG STDMETHODCALLTYPE continuation_Release( struct method_continuation 
 static HRESULT STDMETHODCALLTYPE continuation_Invoke( struct method_continuation *iface, HRESULT error, VARIANT *result )
 {
     struct running_method *method = impl_from_continuation( iface );
-    struct msg *msg;
 
     if (InterlockedExchange( &method->called, TRUE )) return S_OK;
     method->hr = error;
     if (result && FAILED(VariantCopyInd( &method->result, result ))) method->hr = E_FAIL;
     InterlockedExchange( &method->ended, TRUE );
-    if (!(msg = calloc( 1, sizeof(*msg) ))) return E_OUTOFMEMORY;
-    msg->type = WV2_LOADER_METHOD_ENDED;
-    msg->view = method->view;
-    if (!PostMessageW( method->window, WM_WV2_MESSAGE, 0, (LPARAM)msg )) free( msg );   /* it is closed */
+    method_post_ended( method->window, method->view );
     return S_OK;
 }
 
@@ -2602,8 +2622,8 @@ BOOL webview_await_method( struct webview *webview, IDispatch *object, const WCH
                            VARIANT *result, UINT req )
 {
     struct host_object_helper2 *helper = NULL;
-    struct running_method *method;
-    BOOL is_async = FALSE;
+    struct running_method *method, *other;
+    BOOL is_async = FALSE, waits = FALSE;
     HRESULT hr;
     VARIANT var;
     UINT i;
@@ -2612,12 +2632,15 @@ BOOL webview_await_method( struct webview *webview, IDispatch *object, const WCH
     V_VT( &var ) = VT_DISPATCH;
     V_DISPATCH( &var ) = object;
     IDispatch_AddRef( object );
-    for (i = 0; i < ARRAY_SIZE(webview->helpers) && !is_async; i++)
+    /* one is enough: they are all of the same library */
+    for (i = 0; i < ARRAY_SIZE(webview->helpers) && !helper; i++)
     {
-        if (helper) helper->lpVtbl->Release( helper );
-        helper = NULL;
         if (!webview->helpers[i] || FAILED(webview->helpers[i]->lpVtbl->QueryInterface( webview->helpers[i],
-                &IID_ICoreWebView2PrivateHostObjectHelper2, (void **)&helper ))) continue;
+                &IID_ICoreWebView2PrivateHostObjectHelper2, (void **)&helper )))
+        {
+            helper = NULL;
+            continue;
+        }
         if (FAILED(helper->lpVtbl->IsAsyncMethod( helper, &var, member, count, &is_async ))) is_async = FALSE;
     }
     if (!is_async || webview->closed || !webview->controller || !(method = calloc( 1, sizeof(*method) )))
@@ -2636,10 +2659,22 @@ BOOL webview_await_method( struct webview *webview, IDispatch *object, const WCH
     /* it may end in here already */
     hr = helper->lpVtbl->SetAsyncMethodContinuation( helper, &var, member, count, result, &method->iface );
     TRACE( "%s goes on, request %u, %#lx\n", debugstr_w( member ), req, hr );
-    if (FAILED(hr)) method->iface.lpVtbl->Invoke( &method->iface, hr, NULL );
-    method->iface.lpVtbl->Release( &method->iface );
     helper->lpVtbl->Release( helper );
     VariantClear( &var );
+    if (FAILED(hr) && !InterlockedExchange( &method->called, TRUE ))
+    {
+        /* the page gets what the method returned, unless Close has answered it in there */
+        LIST_FOR_EACH_ENTRY( other, &webview->running_methods, struct running_method, entry )
+            if (other == method) { waits = TRUE; break; }
+        if (waits)
+        {
+            list_remove( &method->entry );
+            method->iface.lpVtbl->Release( &method->iface );
+        }
+        method->iface.lpVtbl->Release( &method->iface );
+        return !waits;
+    }
+    method->iface.lpVtbl->Release( &method->iface );
     return TRUE;
 }
 

@@ -1016,13 +1016,16 @@ struct TaskHelper : HostObjectHelper {
         ULONG STDMETHODCALLTYPE AddRef() override { return owner->AddRef(); }
         ULONG STDMETHODCALLTYPE Release() override { return owner->Release(); }
         virtual HRESULT STDMETHODCALLTYPE IsAsyncMethod(VARIANT* var, LPCWSTR name, INT, BOOL* async) {
-            *async = V_DISPATCH(var) == owner->object && !wcscmp(name, L"Answer");
+            // .NET's fails for what is no method with so many arguments
+            if (V_DISPATCH(var) != owner->object || wcscmp(name, L"Answer")) return DISP_E_MEMBERNOTFOUND;
+            *async = TRUE;
             return S_OK;
         }
         virtual HRESULT STDMETHODCALLTYPE SetAsyncMethodContinuation(VARIANT*, LPCWSTR, INT count, VARIANT* result,
                                                                      MethodContinuation* c) {
             owner->started++; owner->count = count;
             owner->token = V_VT(result) == VT_I4 ? V_I4(result) : 0;
+            if (owner->refuses) return E_POINTER;
             c->AddRef();
             if (owner->at_once) { VARIANT v; V_VT(&v) = VT_I4; V_I4(&v) = 5; c->Invoke(S_OK, &v); c->Release(); }
             else owner->running.push_back(c);
@@ -1031,7 +1034,7 @@ struct TaskHelper : HostObjectHelper {
     } second;
     std::vector<MethodContinuation*> running;
     int started = 0, count = 0, token = 0;
-    bool at_once = false;
+    bool at_once = false, refuses = false;
     TaskHelper() { second.owner = this; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (!IsEqualIID(iid, IID_HostObjectHelper2)) return HostObjectHelper::QueryInterface(iid, out);
@@ -1078,11 +1081,26 @@ static void test_running_methods(View& v)
 
     start(L"start('bad'); 1"); end(E_ACCESSDENIED, nullptr); r = got();
     check(r.rfind(L"\"bad threw ", 0) == 0, L"running methods: one that fails", r);
+    start(L"start('bad'); 1"); end(E_FAIL, &text); r = got();
+    check(r == L"\"bad threw late\"", L"running methods: and says why", r);
+
+    // the library of SDK 1.0.2478 has no answer for a Task without a result, or one that failed
+    helper.refuses = true;
+    exec(w, L"start('old'); 1"); pump_ms(500); r = got();
+    check(r == L"\"old 42\"", L"running methods: the library fails: what the method returned", r);
+    helper.refuses = false;
+    start(L"start('lost'); 1");
+    helper.running.front()->Release(); helper.running.clear();
+    pump_ms(500); r = got();
+    check(r.rfind(L"\"lost threw ", 0) == 0, L"running methods: the library forgets it: an error", r);
 
     start(L"start('thread'); 1");
     MethodContinuation* c = helper.running.front(); helper.running.clear();
     IUnknown* marshal = nullptr;
     check(c->QueryInterface(IID_IAgileObject, (void**)&marshal) == S_OK, L"running methods: may end on any thread");
+    if (marshal) marshal->Release();
+    marshal = nullptr;
+    check(c->QueryInterface(IID_IMarshal, (void**)&marshal) == S_OK, L"running methods: and is given there as it is");
     if (marshal) marshal->Release();
     struct Job { MethodContinuation* c; VARIANT* value; } job = {c, &text};
     HANDLE thread = CreateThread(nullptr, 0, [](void* arg) -> DWORD {
@@ -1157,6 +1175,24 @@ static void test_script_gesture(View& v)
     is(L"script gesture: the application's opens a window for the user", L"u");
     exec(v, L"setTimeout(o, 100);1");
     is(L"script gesture: also a little later", L"u");
+    // as in Edge: also the question whether to leave the page, which one without a click does not ask
+    int asked = 0;
+    EventRegistrationToken dialog = {};
+    v.webview->add_ScriptDialogOpening(Handler<ICoreWebView2ScriptDialogOpeningEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ScriptDialogOpeningEventArgs* args) { asked++; args->Accept(); return S_OK; }), &dialog);
+    ICoreWebView2Settings* settings = nullptr;
+    v.webview->get_Settings(&settings);
+    settings->put_AreDefaultScriptDialogsEnabled(FALSE);
+    const wchar_t* leave = L"<iframe srcdoc=\"<script>function o(){window.open('about:blank')}</script>\"></iframe>"
+                           L"<script>addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = 'x'; })</script>";
+    navigate_to_string(v, leave); navigate_to_string(v, leave);
+    check(asked == 0, L"script gesture: no question without a script", std::to_wstring(asked));
+    exec(v, L"1");
+    navigate_to_string(v, L"<body><p id=p>text</p>");
+    check(asked == 1, L"script gesture: the question whether to leave", std::to_wstring(asked));
+    settings->put_AreDefaultScriptDialogsEnabled(TRUE);
+    settings->Release();
+    v.webview->remove_ScriptDialogOpening(dialog);
     std::wstring r = exec_async(v, L"p.requestFullscreen().then(() => { document.exitFullscreen(); window.__r = 'full'; }, (e) => window.__r = 'refused');");
     check(r == L"\"full\"", L"script gesture: it may show the page on the full screen", r);
     v.webview->remove_NewWindowRequested(token);

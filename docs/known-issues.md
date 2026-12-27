@@ -141,6 +141,9 @@ documentation. Fixes are welcome; each item says what an application would notic
 - At other scales than 100 %, and after a change from one, a page can be a unit wider and higher than its
   WebView, or two at a scale such as 125 %, and that much of its right and lower edge is cut off.
 - Not tried at other scales than 100 %: input methods, and a real touchscreen.
+- The .NET library of older SDKs, 1.0.1938 and 1.0.2478 for example, throws a `NullReferenceException` on the
+  application's thread when a `Task` that a page waits for fails or has no result. That can end the application,
+  as it does with Edge (seen with 116). The library of SDK 1.0.4402 does not.
 - With `hostObjects.sync`, a method of a .NET host object that returns a `Task` gives `null` at once. The page does
   not wait for the task.
 - A page that opens two windows at one click, or in one script of the application, gets `IsUserInitiated` for
