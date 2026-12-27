@@ -2,19 +2,26 @@
 
 ## v0.5
 
+Applications may see other results than before, as in Edge:
+
+- `NavigationCompleted` reports HTTP 4xx and 5xx responses as failed, with their status in `HttpStatusCode`.
+- Stopped and replaced navigations report `CONNECTION_ABORTED`, not `OPERATION_CANCELED`. That is left for
+  the ones the application cancelled.
+- After `NavigateToString`, `Source` is `about:blank`, also that of messages from the page, and the `Uri` of
+  `NavigationStarting` is the `data:` address. It was the other way round.
+- A script still running at `Close()` completes from inside `Close()`, with `null`, on the thread of the
+  WebView.
+
+Fixed:
+
+- Each navigation completes once, when its page has loaded. Before, a page could be reported as loaded, or
+  twice, when the one it replaced ended, or right after a navigation that failed.
 - The events of a navigation come in the order they have in Edge: `NavigationStarting`, `SourceChanged`,
   `ContentLoading`, `HistoryChanged`, `DocumentTitleChanged`, `DOMContentLoaded`, `NavigationCompleted`.
   Before, `NavigationCompleted` often came before `DOMContentLoaded`.
 - `HistoryChanged` is raised for each navigation; `SourceChanged` and `DocumentTitleChanged` only if there is
   a new address or title. `SourceChanged` tells whether there is a new document.
-- `NavigationCompleted` reports HTTP 4xx and 5xx responses as failed, with their status in `HttpStatusCode`,
-  and stopped or replaced navigations as `CONNECTION_ABORTED`. Each navigation completes once: before, a page
-  could be reported as loaded when the one it replaced ended.
 - `NavigationStarting` is raised for `about:blank`; it is too late to cancel it then.
-- With `NavigateToString`, `Source` is `about:blank`, also that of messages from the page, and the `Uri` of
-  `NavigationStarting` is the `data:` address.
-- A script still running at `Close()` completes from inside `Close()`, with `null`, on the thread of the
-  WebView.
 
 ## v0.4.1
 

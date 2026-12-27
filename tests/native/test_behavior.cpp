@@ -1976,7 +1976,22 @@ static void test_event_order(View&)
     go(L"/part?4"); is(L"a page that goes on loading, a fourth time", L"SALH");
     exec(w, L"history.replaceState({}, '', '/renamed'); 1"); is(L"and changes its address", L"aH");
     w.webview->Stop(); is(L"Stop after that", L"C9");
-    go(L"/once"); is(L"a page that goes on loading, a fifth time", L"SALH");
+    go(L"/part?5"); is(L"a page that goes on loading, before a reload", L"SALH");
+    exec(w, L"history.replaceState({}, '', '/slow?renamed'); 1"); is(L"which changes its address", L"aH");
+    w.webview->Reload();
+    wait_until([&]{ return heard.find(L'S') != std::wstring::npos; }, 5000); pump_ms(1000);
+    check(ended(base + L"/slow?renamed").empty(), L"order: a reload of the new address is not ended by the old page", heard);
+    server.release();
+    wait_until([&]{ return !ended(base + L"/slow?renamed").empty(); }, 5000); pump_ms(500);
+    check(ended(base + L"/slow?renamed") == L"C+", L"order: and completes once", ended(base + L"/slow?renamed"));
+    heard.clear();
+    go(L"/part?6"); wait_until([&]{ return heard.find(L'H') != std::wstring::npos; }, 5000); pump_ms(300);
+    w.webview->Stop(); go(L"/short?after-stop");
+    wait_until([&]{ return !ended(base + L"/short?after-stop").empty(); }, 5000); pump_ms(300);
+    check(ended(base + L"/part?6") == L"C9" && ended(base + L"/short?after-stop") == L"C+",
+          L"order: Stop and another navigation at once", ended(base + L"/part?6"));
+    heard.clear();
+    go(L"/once"); is(L"a page that goes on loading, a fifth time", L"SALHT");
     go(L"/once"); is(L"its address again, without an answer", L"S");
     w.webview->Stop(); is(L"Stop ends both", L"C9C9");
     server.release();
@@ -1992,8 +2007,8 @@ static void test_event_order(View&)
         heard.clear();
         w.webview->Navigate(L"http://127.0.0.1:9/");
         wait_until([&]{ return heard.find(L'C') != std::wstring::npos; }, 5000);
-        go(next); pump_ms(700);
-        check(ended(base + next).empty(), L"order: a page after one that failed goes on loading", heard);
+        go(next); wait_until([&]{ return heard.rfind(L'L') > heard.find(L'C'); }, 5000); pump_ms(500);
+        check(!uris.empty() && uris.rbegin()->second == base + next && ended(base + next).empty(), L"order: a page after one that failed goes on loading", heard);
         w.webview->Stop(); wait_until([&]{ return !ended(base + next).empty(); }, 3000);
         check(ended(base + next) == L"C9", L"order: and is stopped", ended(base + next));
     }

@@ -936,7 +936,7 @@ struct View {
   bool page_dom = false;            // DOMContentLoaded was sent for the page
   std::string page_frame;           // the frame of the page: another one has another, or the same process
   uint64_t aborts = 0, aborts_ended = 0;   // ERR_ABORTED, and the last one that was of the page
-  bool stop_asked = false;          // Stop, since the last navigation began
+  uint64_t stop_asked = 0;          // the navigation of the page Stop was for
   bool page_blank = false;          // navigation_blank asked for the next about:blank
   bool page_unasked = false;        // the page is that one
   bool error_shown = false;         // an error page whose place in the history is still to be told
@@ -14498,13 +14498,13 @@ class Client : public CefClient,
     hlog("load_end view=%u status=%d page=%d", view_, status, page == v->page_frame);
     // One that was replaced, also an error page, can end after the page there now has begun. In the same
     // process it ends before. An error page has a process of its own, and OnLoadStart does not tell of it.
+    if (status == ERR_ABORTED) v->aborts_ended = v->aborts;
     if (page != v->page_frame) return;
     if (status == ERR_ABORTED) {
-      v->aborts_ended = v->aborts;
       uint64_t id = v->nav_current;
       v->nav_current = 0;
       // As in Edge the page ends well if another is on its way, and is aborted if it was stopped
-      bool ok = v->nav_pending && !v->stop_asked;
+      bool ok = v->nav_pending && v->stop_asked != id;
       if (id) nav_complete(id, ok, ok ? 0 : ERR_CONNECTION_ABORTED);
       return;
     }
@@ -14557,10 +14557,10 @@ class Client : public CefClient,
       hlog("load_aborted view=%u url=%s pending=%llu current=%llu", view_, url.c_str(),
            (unsigned long long)v->nav_pending, (unsigned long long)v->nav_current);
       // For the page that is loading OnLoadEnd follows at once and tells of it. If it does not, this is a
-      // navigation that has not begun; with another address than the page's, there is no need to wait.
+      // navigation that has not begun. The address does not tell: a script may have changed the page's.
       uint64_t n = ++v->aborts;
       if (!v->nav_pending || (!url.empty() && url != v->nav_pending_url)) return;
-      if (!v->nav_current || (!url.empty() && url != v->nav_current_url)) {
+      if (!v->nav_current) {
         navigation_aborted(v);
         return;
       }
@@ -14731,7 +14731,6 @@ class Client : public CefClient,
          (unsigned long long)id);
     v->nav_pending = id;
     v->nav_pending_url = raw_url;
-    v->stop_asked = false;
     // The navigation waits for the application's NavigationStarting handlers
     Msg ask = make_msg(WV2_NAVIGATION_STARTING, view_, 0,
                        {url, user_gesture ? "1" : "0", is_redirect ? "1" : "0",
@@ -17090,7 +17089,7 @@ static void handle_msg(Msg m) {
     case WV2_GO_BACK: history_go(v, -1); break;
     case WV2_GO_FORWARD: history_go(v, 1); break;
     case WV2_RELOAD: v->history_steps = 0; v->browser->Reload(); break;
-    case WV2_STOP: v->history_steps = 0; v->stop_asked = true; v->browser->StopLoad(); break;
+    case WV2_STOP: v->history_steps = 0; v->stop_asked = v->nav_current; v->browser->StopLoad(); break;
     case WV2_FIND:
       if (!m.str(0).empty())
         v->browser->GetHost()->Find(m.str(0), m.num(1) != 0, m.num(2) != 0, m.num(3) != 0);
