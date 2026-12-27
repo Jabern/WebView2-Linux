@@ -943,6 +943,65 @@ static void test_json_limits(View& v)
     obj->Release();
 }
 
+// The .NET library gives the WebView an object that tells which members are methods: reading one of a .NET
+// object would call it
+
+static const GUID IID_HostObjectHelper = {0x1656d586, 0xe714, 0x4092, {0x9c, 0x76, 0x01, 0x46, 0x47, 0x94, 0x0e, 0xff}};
+static const GUID IID_WebViewPartial = {0x2c94dd56, 0xe252, 0x40a1, {0xba, 0x7e, 0xb1, 0x94, 0x17, 0xb2, 0x6a, 0x60}};
+struct HostObjectHelper : IUnknown {
+    LONG ref = 1;
+    IDispatch* object = nullptr;
+    int asked = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        *out = nullptr;
+        if (!IsEqualIID(iid, IID_IUnknown) && !IsEqualIID(iid, IID_HostObjectHelper)) return E_NOINTERFACE;
+        *out = this; AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref; }
+    ULONG STDMETHODCALLTYPE Release() override { return --ref; }
+    virtual HRESULT STDMETHODCALLTYPE IsMethodMember(VARIANT* var, LPCWSTR name, BOOL* method) {
+        asked++;
+        *method = V_VT(var) == VT_DISPATCH && V_DISPATCH(var) == object && !wcscmp(name, L"Answer");
+        return S_OK;
+    }
+};
+struct WebViewPartial : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE AddHostObjectHelper(IUnknown* helper) = 0;
+};
+
+static void test_method_members(View& v)
+{
+    wprintf(L"== method members ==\n");
+    HostObject* method = new HostObject(), *property = new HostObject();
+    HostObjectHelper helper;
+    helper.object = method;
+    WebViewPartial* partial = nullptr;
+    v.webview->QueryInterface(IID_WebViewPartial, (void**)&partial);
+    check(partial && partial->AddHostObjectHelper(&helper) == S_OK, L"method members: the WebView takes a helper");
+    for (auto o : {std::make_pair(L"withmethod", method), std::make_pair(L"withproperty", property)}) {
+        VARIANT var; VariantInit(&var); V_VT(&var) = VT_DISPATCH; V_DISPATCH(&var) = o.second;
+        v.webview->AddHostObjectToScript(o.first, &var);
+    }
+    navigate_to_string(v, L"<p>method members");
+    std::wstring r = exec_async(v, L"(async () => { const h = chrome.webview.hostObjects;"
+                                   L" window.__r = typeof await h.withmethod.Answer + ' ' + typeof h.sync.withmethod.Answer; })()");
+    check(r == L"\"function function\"", L"method members: the page gets a function", r);
+    check(!method->calls && helper.asked, L"method members: reading a method does not call it", std::to_wstring(method->calls));
+    r = exec_async(v, L"(async () => { const h = chrome.webview.hostObjects; const f = await h.withmethod.Answer;"
+                      L" window.__r = [await f(), await h.withmethod.Answer(), h.sync.withmethod.Answer(),"
+                      L" await h.withproperty.Answer, h.sync.withproperty.Answer].join(); })()");
+    check(r == L"\"42,42,42,42,42\"" && method->calls == 3, L"method members: calls and properties work",
+          r + L" calls " + std::to_wstring(method->calls));
+    v.webview->RemoveHostObjectFromScript(L"withmethod");
+    v.webview->RemoveHostObjectFromScript(L"withproperty");
+    method->Release(); property->Release();
+    pump_ms(200);
+    static HostObjectHelper last[4];   // the WebView keeps the last ones only
+    if (partial) for (auto& h : last) partial->AddHostObjectHelper(&h);
+    check(helper.ref == 1, L"method members: the first helper is let go", std::to_wstring(helper.ref));
+    if (partial) partial->Release();
+}
+
 // Objects returned to a page are released once the page lets go of them, or leaves
 
 static void test_returned_objects(View& v)
@@ -1443,7 +1502,7 @@ static std::wstring take_error_record()
 class FailingObject : public HostObject {
 public:
     int reads = 0;
-    HRESULT refusal = E_INVALIDARG;
+    HRESULT refusal = DISP_E_MEMBERNOTFOUND;
     HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS* params,
                                     VARIANT* result, EXCEPINFO*, UINT*) override {
         if (id != 1) return DISP_E_MEMBERNOTFOUND;
@@ -1482,17 +1541,15 @@ static void test_error_records(View& v)
     check(got == L"\"function 42\"", L"error records: reading a method gives a function", got);
     got = exec(v, L"(() => { const f = chrome.webview.hostObjects.sync.failing.Answer; return typeof f + ' ' + f(1); })()");
     check(got == L"\"function 42\"", L"error records: so does a synchronous proxy", got);
-    for (HRESULT refusal : {DISP_E_MEMBERNOTFOUND, DISP_E_BADPARAMCOUNT}) {
-        object->refusal = refusal;
-        got = exec(v, L"typeof chrome.webview.hostObjects.sync.failing.Answer");
-        check(got == L"\"function\"", L"error records: also with another refusal", got);
-    }
-    object->refusal = DISP_E_TYPEMISMATCH;
+    object->refusal = DISP_E_BADPARAMCOUNT;
+    got = exec(v, L"typeof chrome.webview.hostObjects.sync.failing.Answer");
+    check(got == L"\"function\"", L"error records: also with another refusal", got);
+    object->refusal = E_INVALIDARG;
     got = exec_async(v, L"(async () => { try { return typeof await chrome.webview.hostObjects.failing.Answer; } catch (e) { return 'threw'; } })().then((x) => window.__r = x);");
     check(got == L"\"threw\"", L"error records: a property that fails throws", got);
     got = exec(v, L"(() => { try { return typeof chrome.webview.hostObjects.sync.failing.Answer; } catch (e) { return 'threw'; } })()");
     check(got == L"\"threw\"", L"error records: so does a synchronous proxy's", got);
-    object->refusal = E_INVALIDARG;
+    object->refusal = DISP_E_MEMBERNOTFOUND;
     take_error_record();
 
     // one that was there before stays
@@ -6112,6 +6169,7 @@ int wmain(int argc, wchar_t** argv)
         {L"error_records", test_error_records},
         {L"json", test_json},
         {L"json_limits", test_json_limits},
+        {L"method_members", test_method_members},
         {L"returned_objects", test_returned_objects},
         {L"script_dialogs", test_script_dialogs},
         {L"close", test_close},

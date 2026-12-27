@@ -141,9 +141,6 @@ documentation. Fixes are welcome; each item says what an application would notic
 - At other scales than 100 %, and after a change from one, a page can be a unit wider and higher than its
   WebView, or two at a scale such as 125 %, and that much of its right and lower edge is cut off.
 - Not tried at other scales than 100 %: input methods, and a real touchscreen.
-- A page that reads a member of a host object gets a function if the object answers the read with
-  `DISP_E_MEMBERNOTFOUND`, `DISP_E_BADPARAMCOUNT` or `E_INVALIDARG`. For `E_INVALIDARG`, Edge throws unless the
-  object is one of .NET.
 - Some setting defaults differ from the documented ones.
 
 ## Not supported

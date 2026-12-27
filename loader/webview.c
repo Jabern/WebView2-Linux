@@ -99,9 +99,47 @@ struct resource_filter
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS kinds;
 };
 
+/* Two interfaces that the .NET library of the WebView2 SDK declares: with them it gives the WebView an object
+ * that knows the methods of .NET objects, whose IDispatch does not tell them from properties. */
+static const GUID IID_ICoreWebView2PrivatePartial =
+    { 0x2c94dd56, 0xe252, 0x40a1, { 0xba, 0x7e, 0xb1, 0x94, 0x17, 0xb2, 0x6a, 0x60 } };
+static const GUID IID_ICoreWebView2PrivateHostObjectHelper =
+    { 0x1656d586, 0xe714, 0x4092, { 0x9c, 0x76, 0x01, 0x46, 0x47, 0x94, 0x0e, 0xff } };
+
+struct host_object_helper;
+
+struct host_object_helper_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)( struct host_object_helper *iface, REFIID iid, void **out );
+    ULONG (STDMETHODCALLTYPE *AddRef)( struct host_object_helper *iface );
+    ULONG (STDMETHODCALLTYPE *Release)( struct host_object_helper *iface );
+    HRESULT (STDMETHODCALLTYPE *IsMethodMember)( struct host_object_helper *iface, VARIANT *object, LPCWSTR member,
+                                                 BOOL *is_method );
+};
+
+struct host_object_helper
+{
+    const struct host_object_helper_vtbl *lpVtbl;
+};
+
+struct webview_partial
+{
+    const struct webview_partial_vtbl *lpVtbl;
+};
+
+struct webview_partial_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)( struct webview_partial *iface, REFIID iid, void **out );
+    ULONG (STDMETHODCALLTYPE *AddRef)( struct webview_partial *iface );
+    ULONG (STDMETHODCALLTYPE *Release)( struct webview_partial *iface );
+    HRESULT (STDMETHODCALLTYPE *AddHostObjectHelper)( struct webview_partial *iface, IUnknown *helper );
+};
+
 struct webview
 {
     ICoreWebView2_29 ICoreWebView2_19_iface;
+    struct webview_partial partial_iface;
+    struct host_object_helper *helpers[4];
     LONG ref;
     DWORD thread;       /* the thread it is used on: its controller's */
     struct controller *controller;  /* NULL once the controller is gone */
@@ -2325,6 +2363,73 @@ BOOL webview_browser_accelerators( struct webview *webview )
 
 /* ICoreWebView2_29 */
 
+static struct webview *impl_from_partial( struct webview_partial *iface )
+{
+    return CONTAINING_RECORD( iface, struct webview, partial_iface );
+}
+
+static HRESULT STDMETHODCALLTYPE partial_QueryInterface( struct webview_partial *iface, REFIID iid, void **out )
+{
+    return ICoreWebView2_29_QueryInterface( &impl_from_partial( iface )->ICoreWebView2_19_iface, iid, out );
+}
+
+static ULONG STDMETHODCALLTYPE partial_AddRef( struct webview_partial *iface )
+{
+    return ICoreWebView2_29_AddRef( &impl_from_partial( iface )->ICoreWebView2_19_iface );
+}
+
+static ULONG STDMETHODCALLTYPE partial_Release( struct webview_partial *iface )
+{
+    return ICoreWebView2_29_Release( &impl_from_partial( iface )->ICoreWebView2_19_iface );
+}
+
+static HRESULT STDMETHODCALLTYPE partial_AddHostObjectHelper( struct webview_partial *iface, IUnknown *unknown )
+{
+    struct webview *webview = impl_from_partial( iface );
+    struct host_object_helper *helper;
+    HRESULT hr;
+    UINT i;
+
+    if (!unknown) return E_POINTER;
+    if (FAILED(hr = IUnknown_QueryInterface( unknown, &IID_ICoreWebView2PrivateHostObjectHelper, (void **)&helper )))
+        return hr;
+    /* .NET gives another one each time it wraps the WebView; the last ones do */
+    if (webview->helpers[ARRAY_SIZE(webview->helpers) - 1])
+        webview->helpers[ARRAY_SIZE(webview->helpers) - 1]->lpVtbl->Release(
+                webview->helpers[ARRAY_SIZE(webview->helpers) - 1] );
+    for (i = ARRAY_SIZE(webview->helpers) - 1; i; i--) webview->helpers[i] = webview->helpers[i - 1];
+    webview->helpers[0] = helper;
+    return S_OK;
+}
+
+static const struct webview_partial_vtbl partial_vtbl =
+{
+    partial_QueryInterface,
+    partial_AddRef,
+    partial_Release,
+    partial_AddHostObjectHelper,
+};
+
+BOOL webview_is_method( struct webview *webview, IDispatch *object, const WCHAR *member )
+{
+    struct host_object_helper *helpers[ARRAY_SIZE(webview->helpers)];
+    BOOL is_method = FALSE;
+    VARIANT var;
+    UINT i;
+
+    if (!webview) return FALSE;
+    /* a helper may add another */
+    for (i = 0; i < ARRAY_SIZE(helpers); i++)
+        if ((helpers[i] = webview->helpers[i])) helpers[i]->lpVtbl->AddRef( helpers[i] );
+    V_VT( &var ) = VT_DISPATCH;
+    V_DISPATCH( &var ) = object;
+    for (i = 0; i < ARRAY_SIZE(helpers) && !is_method; i++)
+        if (helpers[i] && FAILED(helpers[i]->lpVtbl->IsMethodMember( helpers[i], &var, member, &is_method )))
+            is_method = FALSE;
+    for (i = 0; i < ARRAY_SIZE(helpers); i++) if (helpers[i]) helpers[i]->lpVtbl->Release( helpers[i] );
+    return is_method;
+}
+
 static HRESULT STDMETHODCALLTYPE webview_QueryInterface( ICoreWebView2_29 *iface, REFIID iid, void **out )
 {
     struct webview *webview = impl_from_ICoreWebView2_19( iface );
@@ -2346,6 +2451,12 @@ static HRESULT STDMETHODCALLTYPE webview_QueryInterface( ICoreWebView2_29 *iface
         IsEqualIID( iid, &IID_ICoreWebView2_29 ))
     {
         *out = &webview->ICoreWebView2_19_iface;
+        ICoreWebView2_29_AddRef( iface );
+        return S_OK;
+    }
+    if (IsEqualIID( iid, &IID_ICoreWebView2PrivatePartial ))
+    {
+        *out = &webview->partial_iface;
         ICoreWebView2_29_AddRef( iface );
         return S_OK;
     }
@@ -2373,6 +2484,7 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     struct print_request *print_req, *next_print;
     struct favicon_request *fav, *next_fav;
     struct devtools_receiver *receiver, *next_receiver;
+    UINT i;
     struct host_object *object, *next_object;
     struct resource_filter *filter, *next_filter;
 
@@ -2421,6 +2533,8 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     }
     LIST_FOR_EACH_ENTRY_SAFE( object, next_object, &webview->host_objects, struct host_object, entry )
         host_object_free( object );
+    for (i = 0; i < ARRAY_SIZE(webview->helpers); i++)
+        if (webview->helpers[i]) webview->helpers[i]->lpVtbl->Release( webview->helpers[i] );
     LIST_FOR_EACH_ENTRY_SAFE( filter, next_filter, &webview->resource_filters, struct resource_filter, entry )
     {
         free( filter->uri );
@@ -3689,6 +3803,7 @@ struct webview *webview_create( struct controller *controller, ICoreWebView2Envi
 
     if (!(webview = calloc( 1, sizeof(*webview) ))) return NULL;
     webview->ICoreWebView2_19_iface.lpVtbl = &webview_vtbl;
+    webview->partial_iface.lpVtbl = &partial_vtbl;
     webview->thread = GetCurrentThreadId();
     webview->ref = 1;
     webview->controller = controller;   /* cleared by webview_detach_controller */

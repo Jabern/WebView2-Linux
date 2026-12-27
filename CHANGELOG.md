@@ -4,9 +4,9 @@
 
 Applications may see other results than before, as in Edge:
 
-- A page that reads a method of a host object, without calling it, gets a function. Before, it got an
-  exception. With `hostObjects.sync`, a property that fails now throws; before, it gave a function. See
-  [known issues](docs/known-issues.md) for a difference that is left.
+- A page that reads a method of a host object, without calling it, gets a function. Before, a method of a .NET
+  object that takes no arguments was called, and others gave an exception. With `hostObjects.sync`, a property
+  that fails now throws; before, it gave a function.
 - `NavigationCompleted` reports HTTP 4xx and 5xx responses as failed, with their status in `HttpStatusCode`.
 - Stopped and replaced navigations report `CONNECTION_ABORTED`, not `OPERATION_CANCELED`. That is left for
   the ones the application cancelled.

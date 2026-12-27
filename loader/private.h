@@ -105,6 +105,9 @@ void messages_unhold( void );
 void message_delivered( void );
 void message_returned( void );
 IErrorInfo *error_record_take( void );
+struct webview;
+/* Whether a helper of the application says that a member of a host object is a method */
+BOOL webview_is_method( struct webview *webview, IDispatch *object, const WCHAR *member );
 void error_record_put_back( IErrorInfo *info );
 /* a call into the application that does not come with a message or an event */
 #define CALL_APPLICATION( call ) do { IErrorInfo *record__ = error_record_take(); call; \
