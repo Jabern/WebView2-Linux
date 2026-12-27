@@ -14506,6 +14506,8 @@ class Client : public CefClient,
     // process it ends before. An error page has a process of its own, and OnLoadStart does not tell of it.
     if (status == ERR_ABORTED) v->aborts_ended = v->aborts;
     if (page != v->page_frame) return;
+    // a file or a page given as text has none, though Chromium says 200
+    if (status > 0 && frame->GetURL().ToString().rfind("http", 0) != 0) status = 0;
     if (status == ERR_ABORTED) {
       uint64_t id = v->nav_current;
       v->nav_current = 0;

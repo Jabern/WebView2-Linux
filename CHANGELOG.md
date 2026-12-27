@@ -8,6 +8,7 @@ Applications may see other results than before, as in Edge:
   object that takes no arguments was called, and others gave an exception. With `hostObjects.sync`, a property
   that fails with an error now throws; before, it gave a function.
 - `NavigationCompleted` reports HTTP 4xx and 5xx responses as failed, with their status in `HttpStatusCode`.
+  That is 0 for files and for pages given with `NavigateToString`; it was 200.
 - Stopped and replaced navigations report `CONNECTION_ABORTED`, not `OPERATION_CANCELED`. That is left for
   the ones the application cancelled.
 - After `NavigateToString`, `Source` is `about:blank`, also that of messages from the page, and the `Uri` of

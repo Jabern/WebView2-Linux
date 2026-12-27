@@ -2142,6 +2142,7 @@ static void test_event_order(View&)
     w.webview->Navigate((base + L"/slow?2").c_str()); is(L"no answer again", L"S");
     w.webview->Navigate((base + L"/short?r").c_str()); is(L"replaced by another", L"C9SALHTDC+");
     w.webview->NavigateToString(L"<title>one</title>"); is(L"NavigateToString", L"SALHTDC+");
+    check(http == 0, L"order: which has no HttpStatusCode", std::to_wstring(http));
     check(uri.rfind(L"data:text/html", 0) == 0, L"order: its Uri is the data address", uri.substr(0, 40));
     check(source() == L"about:blank", L"order: its Source is about:blank", source().substr(0, 40));
     exec(w, L"chrome.webview.postMessage('from here'); 1");
@@ -2150,6 +2151,15 @@ static void test_event_order(View&)
           w.message_sources.empty() ? L"none" : w.message_sources.back().substr(0, 40));
     w.webview->NavigateToString(L"<title>two</title>"); is(L"NavigateToString again", L"SLHTDC+");
     w.webview->Navigate((base + L"/short?b").c_str()); is(L"a page after it", L"SALHTDC+");
+    check(http == 200, L"order: HttpStatusCode of a page", std::to_wstring(http));
+    WCHAR folder[MAX_PATH], file[MAX_PATH];
+    GetTempPathW(MAX_PATH, folder);
+    GetTempFileNameW(folder, L"wv2", 0, file);
+    const std::wstring html = std::wstring(file) + L".html";
+    if (FILE* f = _wfopen(html.c_str(), L"wb")) { fputs("<title>file</title>", f); fclose(f); }
+    w.webview->Navigate(html.c_str()); is(L"a file", L"SALHTDC+");
+    check(http == 0, L"order: a file has no HttpStatusCode", std::to_wstring(http));
+    DeleteFileW(file); DeleteFileW(html.c_str());
     w.webview->Navigate(L"about:blank");
     wait_until([&]{ return heard.find(L'+') != std::wstring::npos; }, 5000); pump_ms(500);
     // Edge: the title of a page without one, its address, comes before C
