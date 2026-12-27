@@ -150,8 +150,8 @@ documentation. Fixes are welcome; each item says what an application would notic
   the application, as it does with Edge (seen with 116). With the environment variable
   `WINE_WEBVIEW2_AWAIT_TASKS=1` the page gets the results as in Edge, and the application takes that risk. The
   error of a task the library has failed at comes only when .NET next collects its garbage.
-- With `hostObjects.sync`, a method of a .NET host object that returns a `Task` gives `null` at once. The page does
-  not wait for the task.
+- With `hostObjects.sync`, a method of a .NET host object that returns a `Task` always gives `null` at once. Edge
+  gives the result of a task that has ended already; with one that still runs, Edge 116 ended the application.
 - A page that opens two windows at one click, or in one script of the application, gets `IsUserInitiated` for
   both. In Edge only the first has it.
 - `document.execCommand('copy')` in a script of the application returns `false`; in Edge it copies.
