@@ -2204,8 +2204,8 @@ void webview_end_scripts( struct webview *webview )
             if (!request->execute || request->with_result) continue;
             found = TRUE;
             list_remove( &request->entry );
-            ICoreWebView2ExecuteScriptCompletedHandler_Invoke(
-                    (ICoreWebView2ExecuteScriptCompletedHandler *)request->handler, S_OK, L"null" );
+            CALL_APPLICATION( ICoreWebView2ExecuteScriptCompletedHandler_Invoke(
+                    (ICoreWebView2ExecuteScriptCompletedHandler *)request->handler, S_OK, L"null" ) );
             IUnknown_Release( request->handler );
             free( request );
             break;   /* the handler may have changed the list */
@@ -2229,14 +2229,14 @@ void webview_fail_pending( struct webview *webview )
     {
         list_remove( &request->entry );
         if (request->execute && request->with_result)
-            ICoreWebView2ExecuteScriptWithResultCompletedHandler_Invoke(
-                    (ICoreWebView2ExecuteScriptWithResultCompletedHandler *)request->handler, hr, NULL );
+            CALL_APPLICATION( ICoreWebView2ExecuteScriptWithResultCompletedHandler_Invoke(
+                    (ICoreWebView2ExecuteScriptWithResultCompletedHandler *)request->handler, hr, NULL ) );
         else if (request->execute)
-            ICoreWebView2ExecuteScriptCompletedHandler_Invoke(
-                    (ICoreWebView2ExecuteScriptCompletedHandler *)request->handler, hr, NULL );
+            CALL_APPLICATION( ICoreWebView2ExecuteScriptCompletedHandler_Invoke(
+                    (ICoreWebView2ExecuteScriptCompletedHandler *)request->handler, hr, NULL ) );
         else
-            ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler_Invoke(
-                    (ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler *)request->handler, hr, NULL );
+            CALL_APPLICATION( ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler_Invoke(
+                    (ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler *)request->handler, hr, NULL ) );
         IUnknown_Release( request->handler );
         free( request );
     }
@@ -2245,8 +2245,8 @@ void webview_fail_pending( struct webview *webview )
         list_remove( &cdp->entry );
         if (cdp->handler)
         {
-            ICoreWebView2CallDevToolsProtocolMethodCompletedHandler_Invoke(
-                    (ICoreWebView2CallDevToolsProtocolMethodCompletedHandler *)cdp->handler, hr, NULL );
+            CALL_APPLICATION( ICoreWebView2CallDevToolsProtocolMethodCompletedHandler_Invoke(
+                    (ICoreWebView2CallDevToolsProtocolMethodCompletedHandler *)cdp->handler, hr, NULL ) );
             IUnknown_Release( cdp->handler );
         }
         free( cdp );
@@ -2254,16 +2254,16 @@ void webview_fail_pending( struct webview *webview )
     LIST_FOR_EACH_ENTRY_SAFE( content, next_content, &webview->content_requests, struct content_request, entry )
     {
         list_remove( &content->entry );
-        ICoreWebView2WebResourceResponseViewGetContentCompletedHandler_Invoke(
-                (ICoreWebView2WebResourceResponseViewGetContentCompletedHandler *)content->handler, hr, NULL );
+        CALL_APPLICATION( ICoreWebView2WebResourceResponseViewGetContentCompletedHandler_Invoke(
+                (ICoreWebView2WebResourceResponseViewGetContentCompletedHandler *)content->handler, hr, NULL ) );
         IUnknown_Release( content->handler );
         free( content );
     }
     LIST_FOR_EACH_ENTRY_SAFE( capture, next_capture, &webview->capture_requests, struct capture_request, entry )
     {
         list_remove( &capture->entry );
-        ICoreWebView2CapturePreviewCompletedHandler_Invoke(
-                (ICoreWebView2CapturePreviewCompletedHandler *)capture->handler, hr );
+        CALL_APPLICATION( ICoreWebView2CapturePreviewCompletedHandler_Invoke(
+                (ICoreWebView2CapturePreviewCompletedHandler *)capture->handler, hr ) );
         IStream_Release( capture->stream );
         IUnknown_Release( capture->handler );
         free( capture );
@@ -2272,22 +2272,22 @@ void webview_fail_pending( struct webview *webview )
     {
         list_remove( &print->entry );
         if (print->kind == 0)
-            ICoreWebView2PrintToPdfCompletedHandler_Invoke(
-                    (ICoreWebView2PrintToPdfCompletedHandler *)print->handler, hr, FALSE );
+            CALL_APPLICATION( ICoreWebView2PrintToPdfCompletedHandler_Invoke(
+                    (ICoreWebView2PrintToPdfCompletedHandler *)print->handler, hr, FALSE ) );
         else if (print->kind == 1)
-            ICoreWebView2PrintToPdfStreamCompletedHandler_Invoke(
-                    (ICoreWebView2PrintToPdfStreamCompletedHandler *)print->handler, hr, NULL );
+            CALL_APPLICATION( ICoreWebView2PrintToPdfStreamCompletedHandler_Invoke(
+                    (ICoreWebView2PrintToPdfStreamCompletedHandler *)print->handler, hr, NULL ) );
         else
-            ICoreWebView2PrintCompletedHandler_Invoke( (ICoreWebView2PrintCompletedHandler *)print->handler,
-                    hr, COREWEBVIEW2_PRINT_STATUS_OTHER_ERROR );
+            CALL_APPLICATION( ICoreWebView2PrintCompletedHandler_Invoke( (ICoreWebView2PrintCompletedHandler *)print->handler,
+                    hr, COREWEBVIEW2_PRINT_STATUS_OTHER_ERROR ) );
         IUnknown_Release( print->handler );
         free( print );
     }
     LIST_FOR_EACH_ENTRY_SAFE( favicon, next_favicon, &webview->favicon_requests, struct favicon_request, entry )
     {
         list_remove( &favicon->entry );
-        ICoreWebView2GetFaviconCompletedHandler_Invoke(
-                (ICoreWebView2GetFaviconCompletedHandler *)favicon->handler, hr, NULL );
+        CALL_APPLICATION( ICoreWebView2GetFaviconCompletedHandler_Invoke(
+                (ICoreWebView2GetFaviconCompletedHandler *)favicon->handler, hr, NULL ) );
         IUnknown_Release( favicon->handler );
         free( favicon );
     }
@@ -2976,7 +2976,7 @@ static HRESULT STDMETHODCALLTYPE webview_TrySuspend( ICoreWebView2_29 *iface,
     msg_add_int( &w, 1 );
     host_send( webview->host, &w );
     ICoreWebView2TrySuspendCompletedHandler_AddRef( handler );
-    ICoreWebView2TrySuspendCompletedHandler_Invoke( handler, S_OK, TRUE );
+    CALL_APPLICATION( ICoreWebView2TrySuspendCompletedHandler_Invoke( handler, S_OK, TRUE ) );
     ICoreWebView2TrySuspendCompletedHandler_Release( handler );
     return S_OK;
 }
@@ -3484,11 +3484,13 @@ static HRESULT STDMETHODCALLTYPE webview_NavigateWithWebResourceRequest( ICoreWe
     char *body = NULL;
     size_t body_len = 0, body_cap = 0;
     struct msg_writer w;
+    IErrorInfo *record;
     HRESULT hr;
 
     if (!request_iface) return E_INVALIDARG;
     if (FAILED(hr = web_resource_request_get_details( request_iface, &uri, &method, &headers, &content )))
         return hr;
+    record = error_record_take();   /* the stream may be the application's */
     if (content)
     {
         LARGE_INTEGER zero = {0};
@@ -3520,6 +3522,7 @@ static HRESULT STDMETHODCALLTYPE webview_NavigateWithWebResourceRequest( ICoreWe
     else msg_add_str( &w, "" );
     hr = host_send( webview->host, &w );
 done:
+    error_record_put_back( record );
     free( uri ); free( method ); free( headers ); free( body );
     return hr;
 }
@@ -3623,7 +3626,7 @@ static HRESULT STDMETHODCALLTYPE webview_ClearServerCertificateErrorActions( ICo
     (void)iface;
     if (!handler) return E_POINTER;
     ICoreWebView2ClearServerCertificateErrorActionsCompletedHandler_AddRef( handler );
-    ICoreWebView2ClearServerCertificateErrorActionsCompletedHandler_Invoke( handler, S_OK );
+    CALL_APPLICATION( ICoreWebView2ClearServerCertificateErrorActionsCompletedHandler_Invoke( handler, S_OK ) );
     ICoreWebView2ClearServerCertificateErrorActionsCompletedHandler_Release( handler );
     return S_OK;
 }

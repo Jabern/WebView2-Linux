@@ -1482,6 +1482,18 @@ static void test_error_records(View& v)
     pump_ms(200);
     left = take_error_record();
     check(called && left.empty(), L"error records: none left by a handler", left);
+
+    // nor by one that is called inside the application's own call
+    ICoreWebView2_14* wv14 = nullptr;
+    called = false;
+    if (SUCCEEDED(v.webview->QueryInterface(IID_ICoreWebView2_14, (void**)&wv14))) {
+        wv14->ClearServerCertificateErrorActions(Handler<ICoreWebView2ClearServerCertificateErrorActionsCompletedHandler>(
+            [&](HRESULT) { called = true; leave_error_record(L"a completed handler failed"); return E_FAIL; }));
+        wait_until([&]{ return called; });
+        left = take_error_record();
+        check(called && left.empty(), L"error records: none left by a handler inside a call", left);
+        wv14->Release();
+    }
     v.webview->remove_WebMessageReceived(token);
     v.webview->RemoveHostObjectFromScript(L"failing");
     object->Release();

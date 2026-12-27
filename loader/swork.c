@@ -540,7 +540,7 @@ static HRESULT STDMETHODCALLTYPE shared_manager_GetSharedWorkers( ICoreWebView2S
         return E_OUTOFMEMORY;
     LIST_FOR_EACH_ENTRY( worker, &manager->pw->shared_workers, struct shared_worker, entry )
         holder_add( result, (IUnknown *)&worker->iface );
-    ICoreWebView2GetSharedWorkersCompletedHandler_Invoke( handler, S_OK, &result->u.shared );
+    CALL_APPLICATION( ICoreWebView2GetSharedWorkersCompletedHandler_Invoke( handler, S_OK, &result->u.shared ) );
     holder_Release( (IUnknown *)&result->u );
     return S_OK;
 }
@@ -846,8 +846,8 @@ void profile_workers_fail_pending( struct profile_workers *pw )
     LIST_FOR_EACH_ENTRY_SAFE( request, next, &pw->list_requests, struct list_request, entry )
     {
         list_remove( &request->entry );
-        ICoreWebView2GetServiceWorkerRegistrationsCompletedHandler_Invoke( request->handler,
-                HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), NULL );
+        CALL_APPLICATION( ICoreWebView2GetServiceWorkerRegistrationsCompletedHandler_Invoke( request->handler,
+                HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), NULL ) );
         ICoreWebView2GetServiceWorkerRegistrationsCompletedHandler_Release( request->handler );
         free( request->scope );
         free( request );
@@ -868,7 +868,7 @@ void profile_workers_destroy( struct profile_workers *pw )
         registration_remove( LIST_ENTRY( list_head( &pw->registrations ), struct sw_registration, entry ) );
     LIST_FOR_EACH_ENTRY_SAFE( request, next, &pw->list_requests, struct list_request, entry )
     {
-        ICoreWebView2GetServiceWorkerRegistrationsCompletedHandler_Invoke( request->handler, E_ABORT, NULL );
+        CALL_APPLICATION( ICoreWebView2GetServiceWorkerRegistrationsCompletedHandler_Invoke( request->handler, E_ABORT, NULL ) );
         ICoreWebView2GetServiceWorkerRegistrationsCompletedHandler_Release( request->handler );
         free( request->scope );
         free( request );

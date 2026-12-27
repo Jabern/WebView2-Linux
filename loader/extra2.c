@@ -1880,7 +1880,7 @@ static HRESULT profile_clear( struct profile *p, COREWEBVIEW2_BROWSING_DATA_KIND
     if (!handler) return E_POINTER;
     if (!p->host || p->deleted)
     {
-        ICoreWebView2ClearBrowsingDataCompletedHandler_Invoke( handler, p->deleted ? E_FAIL : S_OK );
+        CALL_APPLICATION( ICoreWebView2ClearBrowsingDataCompletedHandler_Invoke( handler, p->deleted ? E_FAIL : S_OK ) );
         return S_OK;
     }
     if (!(pending = calloc( 1, sizeof(*pending) ))) return E_OUTOFMEMORY;
@@ -1971,7 +1971,7 @@ done:
     if (handler)
     {
         ICoreWebView2SetPermissionStateCompletedHandler_AddRef( handler );
-        ICoreWebView2SetPermissionStateCompletedHandler_Invoke( handler, S_OK );
+        CALL_APPLICATION( ICoreWebView2SetPermissionStateCompletedHandler_Invoke( handler, S_OK ) );
         ICoreWebView2SetPermissionStateCompletedHandler_Release( handler );
     }
     return S_OK;
@@ -2005,7 +2005,7 @@ static HRESULT STDMETHODCALLTYPE profile_GetNonDefaultPermissionSettings( ICoreW
         }
     }
     ICoreWebView2GetNonDefaultPermissionSettingsCompletedHandler_AddRef( handler );
-    ICoreWebView2GetNonDefaultPermissionSettingsCompletedHandler_Invoke( handler, S_OK, &coll->iface );
+    CALL_APPLICATION( ICoreWebView2GetNonDefaultPermissionSettingsCompletedHandler_Invoke( handler, S_OK, &coll->iface ) );
     ICoreWebView2GetNonDefaultPermissionSettingsCompletedHandler_Release( handler );
     ICoreWebView2PermissionSettingCollectionView_Release( &coll->iface );
     return S_OK;
@@ -2235,8 +2235,8 @@ static HRESULT STDMETHODCALLTYPE profile_AddBrowserExtension( ICoreWebView2Profi
     if (!handler) return E_POINTER;
     hr = profile_add_extension_internal( p, path, TRUE, TRUE, &ext );
     ICoreWebView2ProfileAddBrowserExtensionCompletedHandler_AddRef( handler );
-    ICoreWebView2ProfileAddBrowserExtensionCompletedHandler_Invoke( handler,
-            SUCCEEDED(hr) ? S_OK : hr, SUCCEEDED(hr) ? ext : NULL );
+    CALL_APPLICATION( ICoreWebView2ProfileAddBrowserExtensionCompletedHandler_Invoke( handler,
+            SUCCEEDED(hr) ? S_OK : hr, SUCCEEDED(hr) ? ext : NULL ) );
     ICoreWebView2ProfileAddBrowserExtensionCompletedHandler_Release( handler );
     if (ext) ICoreWebView2BrowserExtension_Release( ext );
     return S_OK;
@@ -2264,7 +2264,7 @@ static HRESULT STDMETHODCALLTYPE profile_GetBrowserExtensions( ICoreWebView2Prof
     }
     free( items );
     ICoreWebView2ProfileGetBrowserExtensionsCompletedHandler_AddRef( handler );
-    ICoreWebView2ProfileGetBrowserExtensionsCompletedHandler_Invoke( handler, SUCCEEDED(hr) ? S_OK : hr, list );
+    CALL_APPLICATION( ICoreWebView2ProfileGetBrowserExtensionsCompletedHandler_Invoke( handler, SUCCEEDED(hr) ? S_OK : hr, list ) );
     ICoreWebView2ProfileGetBrowserExtensionsCompletedHandler_Release( handler );
     if (list) ICoreWebView2BrowserExtensionList_Release( list );
     return S_OK;
@@ -2344,8 +2344,8 @@ void profile_fail_pending( ICoreWebView2Profile *iface, struct host *host )
     {
         if (cookie->host != host) continue;
         list_remove( &cookie->entry );
-        ICoreWebView2GetCookiesCompletedHandler_Invoke( (ICoreWebView2GetCookiesCompletedHandler *)cookie->handler,
-                                                        hr, NULL );
+        CALL_APPLICATION( ICoreWebView2GetCookiesCompletedHandler_Invoke( (ICoreWebView2GetCookiesCompletedHandler *)cookie->handler,
+                                                        hr, NULL ) );
         IUnknown_Release( cookie->handler );
         free( cookie );
     }
@@ -2353,7 +2353,7 @@ void profile_fail_pending( ICoreWebView2Profile *iface, struct host *host )
     {
         if (clear->host != host) continue;
         list_remove( &clear->entry );
-        ICoreWebView2ClearBrowsingDataCompletedHandler_Invoke( clear->handler, hr );
+        CALL_APPLICATION( ICoreWebView2ClearBrowsingDataCompletedHandler_Invoke( clear->handler, hr ) );
         ICoreWebView2ClearBrowsingDataCompletedHandler_Release( clear->handler );
         free( clear );
     }

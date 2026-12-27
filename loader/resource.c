@@ -655,6 +655,7 @@ HRESULT web_resource_response_create( IStream *content, int status, const WCHAR 
 /* Adds all of a stream to a message as one field, empty without a stream */
 static void stream_write( IStream *content, struct msg_writer *w )
 {
+    IErrorInfo *record = error_record_take();   /* the stream may be the application's */
     char *body = NULL;
     size_t body_size = 0, capacity = 0;
     ULONG read;
@@ -679,6 +680,7 @@ static void stream_write( IStream *content, struct msg_writer *w )
     TRACE( "body: %lu bytes\n", (unsigned long)body_size );
     msg_add( w, body, body_size );
     free( body );
+    error_record_put_back( record );
 }
 
 /* Status, reason, headers and the whole content, for the host. */

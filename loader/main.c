@@ -227,6 +227,10 @@ IErrorInfo *error_record_take( void )
 
 void error_record_put_back( IErrorInfo *info )
 {
+    IErrorInfo *left = error_record_take();
+
+    /* first, and off the thread: releasing it may call into the application */
+    if (left) IErrorInfo_Release( left );
     SetErrorInfo( 0, info );
     if (info) IErrorInfo_Release( info );
 }
@@ -750,8 +754,8 @@ static HRESULT STDMETHODCALLTYPE env_GetProcessExtendedInfos( ICoreWebView2Envir
     if (!handler) return E_POINTER;
     hr = process_extended_infos_create( host_pid( env->host ), (void **)&collection );
     ICoreWebView2GetProcessExtendedInfosCompletedHandler_AddRef( handler );
-    ICoreWebView2GetProcessExtendedInfosCompletedHandler_Invoke( handler, SUCCEEDED(hr) ? S_OK : hr,
-                                                                  SUCCEEDED(hr) ? collection : NULL );
+    CALL_APPLICATION( ICoreWebView2GetProcessExtendedInfosCompletedHandler_Invoke( handler, SUCCEEDED(hr) ? S_OK : hr,
+                                                                  SUCCEEDED(hr) ? collection : NULL ) );
     ICoreWebView2GetProcessExtendedInfosCompletedHandler_Release( handler );
     if (collection) ICoreWebView2ProcessExtendedInfoCollection_Release( collection );
     return S_OK;

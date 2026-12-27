@@ -117,7 +117,7 @@ static void find_complete_start( struct find *find, HRESULT hr )
 
     if (!handler) return;
     find->start_handler = NULL;
-    ICoreWebView2FindStartCompletedHandler_Invoke( handler, hr );
+    CALL_APPLICATION( ICoreWebView2FindStartCompletedHandler_Invoke( handler, hr ) );
     ICoreWebView2FindStartCompletedHandler_Release( handler );
 }
 

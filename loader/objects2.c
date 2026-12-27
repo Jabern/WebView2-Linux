@@ -1071,7 +1071,7 @@ static HRESULT STDMETHODCALLTYPE extension_obj_Enable( ICoreWebView2BrowserExten
     if (handler)
     {
         ICoreWebView2BrowserExtensionEnableCompletedHandler_AddRef( handler );
-        ICoreWebView2BrowserExtensionEnableCompletedHandler_Invoke( handler, S_OK );
+        CALL_APPLICATION( ICoreWebView2BrowserExtensionEnableCompletedHandler_Invoke( handler, S_OK ) );
         ICoreWebView2BrowserExtensionEnableCompletedHandler_Release( handler );
     }
     return S_OK;
@@ -1093,7 +1093,7 @@ static HRESULT STDMETHODCALLTYPE extension_obj_Remove( ICoreWebView2BrowserExten
     if (handler)
     {
         ICoreWebView2BrowserExtensionRemoveCompletedHandler_AddRef( handler );
-        ICoreWebView2BrowserExtensionRemoveCompletedHandler_Invoke( handler, S_OK );
+        CALL_APPLICATION( ICoreWebView2BrowserExtensionRemoveCompletedHandler_Invoke( handler, S_OK ) );
         ICoreWebView2BrowserExtensionRemoveCompletedHandler_Release( handler );
     }
     return S_OK;
