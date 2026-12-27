@@ -637,6 +637,7 @@ void event_invoke( struct event_list *list, IUnknown *sender, IUnknown *args )
     /* handlers may add or remove handlers */
     count = list_count( &list->handlers );
     if (!count || !(handlers = malloc( count * sizeof(*handlers) ))) return;
+    message_delivered();
     i = 0;
     LIST_FOR_EACH_ENTRY( entry, &list->handlers, struct handler_entry, entry )
     {

@@ -213,14 +213,135 @@ static void message_window_drain( HWND hwnd, struct message_target *target )
     }
 }
 
+/* While one of its handlers runs a message loop, a dialog's for example, an application still gets
+ * events and results here. Edge keeps them until the handler has returned, and some application may
+ * count on that: say once for each kind that it happens. */
+
+struct delivery
+{
+    struct list entry;
+    DWORD tid;
+    UINT type, view;
+    BOOL called;       /* the application was */
+};
+
+static struct list deliveries = LIST_INIT( deliveries );   /* the innermost first, under message_cs */
+
+static const char *message_name( UINT type )
+{
+    static const struct { UINT type; const char *name; } names[] =
+    {
+        { WV2_READY, "environment created" }, { WV2_CREATED, "controller created" },
+        { WV2_NAVIGATION_STARTING, "NavigationStarting" }, { WV2_SOURCE_CHANGED, "SourceChanged" },
+        { WV2_CONTENT_LOADING, "ContentLoading" }, { WV2_DOM_CONTENT_LOADED, "DOMContentLoaded" },
+        { WV2_NAVIGATION_COMPLETED, "NavigationCompleted" }, { WV2_HISTORY_CHANGED, "HistoryChanged" },
+        { WV2_TITLE_CHANGED, "DocumentTitleChanged" }, { WV2_SCRIPT_RESULT, "ExecuteScript completed" },
+        { WV2_HOST_OBJECT_CALL, "host object call" }, { WV2_RESOURCE_REQUEST, "WebResourceRequested" },
+        { WV2_NEW_WINDOW, "NewWindowRequested" }, { WV2_ACCELERATOR_KEY, "AcceleratorKeyPressed" },
+        { WV2_GOT_FOCUS, "GotFocus" }, { WV2_WEB_MESSAGE, "WebMessageReceived" },
+        { WV2_PROCESS_FAILED, "ProcessFailed" }, { WV2_CDP_RESULT, "CallDevToolsProtocolMethod completed" },
+        { WV2_CDP_EVENT, "DevToolsProtocolEventReceived" }, { WV2_CAPTURE_RESULT, "CapturePreview completed" },
+        { WV2_PRINT_RESULT, "print completed" }, { WV2_FAVICON_URI, "FaviconChanged" },
+        { WV2_FAVICON_RESULT, "GetFavicon completed" }, { WV2_CURSOR_CHANGED, "CursorChanged" },
+        { WV2_SCRIPT_DIALOG, "ScriptDialogOpening" }, { WV2_PERMISSION_REQUEST, "PermissionRequested" },
+        { WV2_DOWNLOAD_STARTING, "DownloadStarting" }, { WV2_DOWNLOAD_UPDATED, "download changed" },
+        { WV2_CONTEXT_MENU_REQUEST, "ContextMenuRequested" }, { WV2_COOKIES_RESULT, "GetCookies completed" },
+        { WV2_FRAME_CREATED, "FrameCreated" }, { WV2_FRAME_DESTROYED, "frame Destroyed" },
+        { WV2_FRAME_NAVIGATION_STARTING, "FrameNavigationStarting" },
+        { WV2_FRAME_NAVIGATION_COMPLETED, "FrameNavigationCompleted" },
+        { WV2_RESOURCE_RESPONSE, "WebResourceResponseReceived" },
+        { WV2_RESPONSE_CONTENT_RESULT, "GetContent completed" },
+        { WV2_CLEAR_DATA_DONE, "ClearBrowsingData completed" }, { WV2_ZOOM_CHANGED, "ZoomFactorChanged" },
+        { WV2_WINDOW_CLOSE, "WindowCloseRequested" },
+    };
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++) if (names[i].type == type) return names[i].name;
+    return NULL;
+}
+
+/* A handler of the application is about to be called for the message this thread handles */
+void message_delivered( void )
+{
+    static struct { UINT outer, type, view; } said[64];
+    static UINT count;
+    struct delivery *delivery, *current = NULL, *outer = NULL;
+    UINT i, type = 0, around = 0, view = 0;
+
+    message_lock();
+    LIST_FOR_EACH_ENTRY( delivery, &deliveries, struct delivery, entry )
+    {
+        if (delivery->tid != GetCurrentThreadId()) continue;
+        if (!current) current = delivery;
+        else if (delivery->called) { outer = delivery; break; }
+    }
+    if (current && !current->called)
+    {
+        current->called = TRUE;
+        if (outer)
+        {
+            for (i = 0; i < count; i++)
+                if (said[i].outer == outer->type && said[i].type == current->type && said[i].view == current->view) break;
+            if (i == count && count < ARRAY_SIZE(said))
+            {
+                around = said[i].outer = outer->type;
+                type = said[i].type = current->type;
+                view = said[i].view = current->view;
+                count++;
+            }
+        }
+    }
+    message_unlock();
+    if (type)
+    {
+        const char *what = message_name( type ), *handler = message_name( around );
+        MESSAGE( "webview2: WebView %u: %s (%u) while the handler of %s (%u) runs a message loop\n", view,
+                 what ? what : "event", type, handler ? handler : "event", around );
+    }
+}
+
 static void message_dispatch( HWND hwnd, struct msg *m )
 {
     struct message_target *target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
     void *context = message_window_object( hwnd );
+    struct delivery *delivery;
 
+    /* not on the stack: a handler may end the thread */
+    if ((delivery = calloc( 1, sizeof(*delivery) )))
+    {
+        delivery->tid = GetCurrentThreadId();
+        delivery->type = m->type;
+        delivery->view = m->view;
+        message_lock();
+        list_add_head( &deliveries, &delivery->entry );
+        message_unlock();
+    }
+    switch (m->type)
+    {
+    /* these call a completed handler, or a host object; event_invoke tells of the others */
+    case WV2_READY:
+    case WV2_CREATED:
+    case WV2_SCRIPT_RESULT:
+    case WV2_HOST_OBJECT_CALL:
+    case WV2_CDP_RESULT:
+    case WV2_CAPTURE_RESULT:
+    case WV2_PRINT_RESULT:
+    case WV2_FAVICON_RESULT:
+    case WV2_COOKIES_RESULT:
+    case WV2_RESPONSE_CONTENT_RESULT:
+    case WV2_CLEAR_DATA_DONE:
+        if (context) message_delivered();
+    }
     /* the callback releases the reference */
     if (context) target->callback( context, m );
     else message_reply_default( target, m );
+    if (delivery)
+    {
+        message_lock();
+        list_remove( &delivery->entry );
+        message_unlock();
+        free( delivery );
+    }
     free( m );
 }
 

@@ -117,8 +117,13 @@ documentation. Fixes are welcome; each item says what an application would notic
   on Linux 6.15 or newer. It is not raised for utility processes. The report of a page that does
   not respond has not been tested. An iframe whose process crashed is reported as destroyed, and
   as a new frame when it loads again; WebView2 keeps the frame.
-- Some completion handlers run before the call returns, and events can be raised
-  re-entrantly.
+- Some completion handlers run before the call returns.
+- While a handler of the application runs a message loop, a modal dialog's for example, the application still
+  gets events and results. In Edge (version 116) nothing comes until the handler has returned, but for a new
+  environment: no event of any WebView, no result of `ExecuteScript`, and no new controller. A dialog that a
+  handler opens with a WebView in it works here and stays blank there. Open such dialogs after the handler
+  has returned, for example with `PostMessage`. The loader writes a line that starts with `webview2:` to the
+  standard error output, once for each kind of event and handler, when this happens.
 - DevTools Protocol calls from the application share the host's own session.
 - When Wine's scale changes while an application runs, `screen.width` and `outerWidth` in its pages, and the
   size of the browser's own menus, scroll bars and dialogs, count with the scale it started with. A page

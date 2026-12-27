@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The loader writes a line to the standard error output when an application gets an event or a result while
+  one of its handlers runs a message loop, once for each kind. Edge does not deliver any then, see
+  [known issues](docs/known-issues.md).
+
 ## v0.5
 
 Applications may see other results than before, as in Edge:
