@@ -70,6 +70,9 @@ documentation. Fixes are welcome; each item says what an application would notic
   cannot be written to means the Downloads folder.
 - "Save image as" and "Save link as" ask the server again, without a referrer: a site can refuse that,
   and what a form was sent for is not saved.
+- While the mouse pointer is over a page and a control beside it has the keyboard: if the focus goes to
+  another window between a key's press and its release, as when a dialog opens, the release can be lost.
+  Input methods (ibus, fcitx) and a second keyboard layout have not been tried there.
 - Without XInput 2 and XDamage in the X server, a page takes the focus when it loads, and a control of the
   application does not get the keys while the mouse pointer is over a page in the same window.
 - A touch gives a page the focus only where scripts run: not with `IsScriptEnabled` off, not in a

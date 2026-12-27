@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.4
 
+- Keys typed beside a page while the mouse pointer rested on it were lost: a text box or a command line in
+  the same window did not get them. Now it does.
 - Pages follow Wine's scale when it changes while an application runs, as in Edge: a page keeps its size in
   an application that Wine enlarges, and is laid out again, sharp, in one that is aware of its monitor's
   DPI. That one gets `RasterizationScaleChanged`.
@@ -10,8 +12,6 @@
   monitor's scale soon counts again, with an event.
 - After such a change, the mouse and pointer positions an application gives a composition controller, the
   size of `CapturePreview`, the first size of a new WebView and the location of a context menu are right.
-- A control of the application gets its keys also while the mouse pointer is over a page in the same window.
-  They were lost.
 
 ## v0.3
 
