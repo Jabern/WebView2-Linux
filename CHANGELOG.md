@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A script the application runs with `ExecuteScript` has the rights of a click, as in Edge: a window it opens
+  has `IsUserInitiated`, and it may show the page on the full screen. Scripts in iframes do not have them.
+
 ## v0.5
 
 Applications may see other results than before, as in Edge:

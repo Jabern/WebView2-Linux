@@ -143,6 +143,9 @@ documentation. Fixes are welcome; each item says what an application would notic
 - Not tried at other scales than 100 %: input methods, and a real touchscreen.
 - A page that calls a method of a .NET host object that returns a `Task` gets `null` at once, not the result of
   the task, and does not hear of an error in it.
+- A page that opens two windows at one click, or in one script of the application, gets `IsUserInitiated` for
+  both. In Edge only the first has it.
+- `document.execCommand('copy')` in a script of the application returns `false`; in Edge it copies.
 - Some setting defaults differ from the documented ones.
 
 ## Not supported

@@ -17138,6 +17138,9 @@ static void handle_msg(Msg m) {
         CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
         p->SetString("expression", m.str(0));
         p->SetBool("returnByValue", true);
+        // as in Edge, a script of the application has the rights of a click. Without a request it is a call
+        // of a function the page gave to a host object
+        p->SetBool("userGesture", m.req != 0);
         int id = 0;
         devtools_call(v, "Runtime.evaluate", p, &id);
         if (id) v->script_requests[id] = m.req;

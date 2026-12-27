@@ -1002,6 +1002,40 @@ static void test_method_members(View& v)
     if (partial) partial->Release();
 }
 
+// As in Edge, a script the application runs in the page counts as a click of the user, one in an iframe not
+
+static void test_script_gesture(View& v)
+{
+    wprintf(L"== script gesture ==\n");
+    std::wstring opened;
+    EventRegistrationToken token = {};
+    v.webview->add_NewWindowRequested(Handler<ICoreWebView2NewWindowRequestedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) {
+            BOOL user = FALSE;
+            args->get_IsUserInitiated(&user);
+            args->put_Handled(TRUE);
+            opened += user ? L"u" : L"-";
+            return S_OK;
+        }), &token);
+    auto is = [&](const wchar_t* what, const wchar_t* expected) {
+        wait_until([&]{ return opened.size() >= wcslen(expected); }, 5000);
+        pump_ms(300);
+        check(opened == expected, what, opened + L", expected " + expected);
+        opened.clear();
+    };
+    navigate_to_string(v, L"<body><p id=p>text</p><script>function o(){window.open('about:blank')} o()</script>");
+    is(L"script gesture: a page's own script has none", L"-");
+    v.webview->CallDevToolsProtocolMethod(L"Runtime.evaluate", L"{\"expression\":\"o()\"}", nullptr);
+    is(L"script gesture: DevTools' has none", L"-");
+    exec(v, L"o()");
+    is(L"script gesture: the application's opens a window for the user", L"u");
+    exec(v, L"setTimeout(o, 100);1");
+    is(L"script gesture: also a little later", L"u");
+    std::wstring r = exec_async(v, L"p.requestFullscreen().then(() => { document.exitFullscreen(); window.__r = 'full'; }, (e) => window.__r = 'refused');");
+    check(r == L"\"full\"", L"script gesture: it may show the page on the full screen", r);
+    v.webview->remove_NewWindowRequested(token);
+}
+
 // Objects returned to a page are released once the page lets go of them, or leaves
 
 static void test_returned_objects(View& v)
@@ -6198,6 +6232,7 @@ int wmain(int argc, wchar_t** argv)
         {L"json", test_json},
         {L"json_limits", test_json_limits},
         {L"method_members", test_method_members},
+        {L"script_gesture", test_script_gesture},
         {L"returned_objects", test_returned_objects},
         {L"script_dialogs", test_script_dialogs},
         {L"close", test_close},
