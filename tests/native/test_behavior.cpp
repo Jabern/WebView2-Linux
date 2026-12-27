@@ -4523,6 +4523,14 @@ static void test_scale(View& v)
     };
     View first;
     first.hwnd = make_window(L"first size");
+    // a window manager can maximize a window that nearly fills the screen a moment after it is shown, and
+    // the page has the size its window has when the WebView is created
+    RECT last = {};
+    ULONGLONG since = GetTickCount64();
+    wait_until([&] {
+        const RECT now = client_area(first.hwnd);
+        if (!EqualRect(&now, &last)) { last = now; since = GetTickCount64(); }
+        return GetTickCount64() - since > 1500; }, 10000);
     HRESULT result = E_PENDING;
     g_env->CreateCoreWebView2Controller(first.hwnd, Handler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
         [&](HRESULT hr, ICoreWebView2Controller* c) {
