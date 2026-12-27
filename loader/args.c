@@ -329,7 +329,7 @@ static HRESULT STDMETHODCALLTYPE nav_completed_get_HttpStatusCode( ICoreWebView2
 {
     struct nav_completed *args = impl_from_ICoreWebView2NavigationCompletedEventArgs2( iface );
     if (!value) return E_POINTER;
-    *value = args->success ? args->status : 0;
+    *value = args->status > 0 ? args->status : 0;
     return S_OK;
 }
 

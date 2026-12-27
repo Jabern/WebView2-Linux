@@ -1039,19 +1039,26 @@ static void test_close(View& v)
     // a script still running at Close
     bool done = false;
     HRESULT done_hr = E_PENDING;
+    std::wstring result;
     v.webview->ExecuteScript(L"(() => { const t = Date.now(); while (Date.now() - t < 3000) {} return 1; })()",
-        Handler<ICoreWebView2ExecuteScriptCompletedHandler>([&](HRESULT hr, LPCWSTR) {
-            done = true; done_hr = hr; return S_OK;
+        Handler<ICoreWebView2ExecuteScriptCompletedHandler>([&](HRESULT hr, LPCWSTR json) {
+            done = true; done_hr = hr; result = json ? json : L""; return S_OK;
         }));
     pump_ms(200);
+    // another call still waiting then
+    bool called = false, called_in_close = false;
+    HRESULT called_hr = S_OK;
+    v.webview->CallDevToolsProtocolMethod(L"Runtime.evaluate", L"{\"expression\":\"1\"}",
+        Handler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>([&](HRESULT hr, LPCWSTR) {
+            called = true; called_hr = hr; return S_OK;
+        }));
     size_t completed = v.completed_count(), messages = v.messages.size();
     v.webview->Navigate(L"about:blank#after-close");
-    bool handler_ran_in_close = false;
     v.controller->Close();
-    handler_ran_in_close = done;
-    check(!handler_ran_in_close, L"close: pending completions do not run inside Close()");
-    check(wait_until([&]{ return done; }, 6000), L"close: a pending ExecuteScript completes");
-    check(FAILED(done_hr), L"close: ...with a failure");
+    called_in_close = called;
+    check(done && done_hr == S_OK && result == L"null", L"close: a running script gives null, inside Close()", result);
+    check(!called_in_close, L"close: other completions do not run inside Close()");
+    check(wait_until([&]{ return called; }, 6000) && FAILED(called_hr), L"close: a pending DevTools call fails");
     pump_ms(1000);
     check(v.completed_count() == completed && v.messages.size() == messages, L"close: no events after Close()");
     check(refs() == 1, L"close: the event handlers are released", std::to_wstring(refs()));
@@ -1781,7 +1788,16 @@ static DWORD WINAPI frame_connection_thread(void* param)
         EnterCriticalSection(&server->cs);
         server->waiting.push_back(c);
         LeaveCriticalSection(&server->cs);
-    } else if (is("/redirect")) frame_server_answer(c, "302 Found", "Location: /target\r\n", "");
+    } else if (is("/part")) {   // the head of a page, and the rest does not come
+        const std::string text = "HTTP/1.1 200 OK\r\n" + html + "Connection: close\r\n\r\n<title>part</title><p>" +
+                                 std::string(4096, ' ');
+        send(c, text.data(), (int)text.size(), 0);
+        EnterCriticalSection(&server->cs);
+        server->waiting.push_back(c);
+        LeaveCriticalSection(&server->cs);
+    } else if (is("/missing")) frame_server_answer(c, "404 Not Found", html, "<title>missing</title>");
+    else if (is("/short")) frame_server_answer(c, "200 OK", html, "<title>short</title>");
+    else if (is("/redirect")) frame_server_answer(c, "302 Found", "Location: /target\r\n", "");
     else if (is("/external")) frame_server_answer(c, "302 Found", "Location: wv2probe:redirected\r\n", "");
     else if (is("/to-worker")) frame_server_answer(c, "302 Found",
         "Location: " + server->to_worker + "\r\n", "");
@@ -1827,6 +1843,107 @@ static bool frame_server_start(FrameServer& server)
     server.port = ntohs(addr.sin_port);
     CloseHandle(CreateThread(nullptr, 0, frame_server_thread, &server, 0, nullptr));
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// The events of a navigation come in Edge's order: these are what Edge 116 gives for the same steps
+// S NavigationStarting, A SourceChanged (a: the same document), L ContentLoading, H HistoryChanged,
+// T DocumentTitleChanged, D DOMContentLoaded, C NavigationCompleted (+, or its WebErrorStatus)
+
+static void test_event_order(View&)
+{
+    wprintf(L"== event order ==\n");
+    static FrameServer server;
+    if (!frame_server_start(server)) { check(false, L"order: local server starts"); return; }
+    const std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    View w;
+    if (!create_view(w, L"event order")) { check(false, L"order: a WebView"); return; }
+    std::wstring heard, uri;
+    int http = -1;
+    std::map<UINT64, int> ids;   // events by NavigationId
+    EventRegistrationToken t;
+    w.webview->add_NavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) {
+            LPWSTR text = nullptr; UINT64 id = 0;
+            args->get_Uri(&text); uri = take_str(text); args->get_NavigationId(&id); ids[id]++;
+            heard += L"S"; return S_OK;
+        }), &t);
+    w.webview->add_SourceChanged(Handler<ICoreWebView2SourceChangedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2SourceChangedEventArgs* args) {
+            BOOL document = FALSE; args->get_IsNewDocument(&document);
+            heard += document ? L"A" : L"a"; return S_OK;
+        }), &t);
+    w.webview->add_ContentLoading(Handler<ICoreWebView2ContentLoadingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs* args) {
+            UINT64 id = 0; args->get_NavigationId(&id); ids[id]++;
+            heard += L"L"; return S_OK;
+        }), &t);
+    w.webview->add_HistoryChanged(Handler<ICoreWebView2HistoryChangedEventHandler>(
+        [&](ICoreWebView2*, IUnknown*) { heard += L"H"; return S_OK; }), &t);
+    w.webview->add_DocumentTitleChanged(Handler<ICoreWebView2DocumentTitleChangedEventHandler>(
+        [&](ICoreWebView2*, IUnknown*) { heard += L"T"; return S_OK; }), &t);
+    ICoreWebView2_2* w2 = nullptr;
+    w.webview->QueryInterface(IID_ICoreWebView2_2, (void**)&w2);
+    if (!w2) { check(false, L"order: ICoreWebView2_2"); close_view(w); return; }
+    w2->add_DOMContentLoaded(Handler<ICoreWebView2DOMContentLoadedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2DOMContentLoadedEventArgs* args) {
+            UINT64 id = 0; args->get_NavigationId(&id); ids[id]++;
+            heard += L"D"; return S_OK;
+        }), &t);
+    w2->Release();
+    w.webview->add_NavigationCompleted(Handler<ICoreWebView2NavigationCompletedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) {
+            BOOL ok = FALSE; COREWEBVIEW2_WEB_ERROR_STATUS status; UINT64 id = 0;
+            args->get_IsSuccess(&ok); args->get_WebErrorStatus(&status);
+            args->get_NavigationId(&id); ids[id]++;
+            ICoreWebView2NavigationCompletedEventArgs2* args2 = nullptr;
+            args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2, (void**)&args2);
+            if (args2) { args2->get_HttpStatusCode(&http); args2->Release(); }
+            heard += ok ? L"C+" : L"C" + std::to_wstring((int)status);
+            return S_OK;
+        }), &t);
+    auto source = [&] { LPWSTR u = nullptr; w.webview->get_Source(&u); return take_str(u); };
+    auto is = [&](const wchar_t* what, const wchar_t* expected) {
+        wait_until([&]{ return heard.size() >= wcslen(expected); }, 5000);
+        pump_ms(500);   // and nothing after it
+        check(heard == expected, (std::wstring(L"order: ") + what).c_str(), heard + L", expected " + expected);
+        heard.clear();
+    };
+
+    ids.clear();
+    w.webview->Navigate((base + L"/short").c_str()); is(L"a short page", L"SALHTDC+");
+    check(ids.size() == 1 && ids.begin()->second == 4, L"order: with one NavigationId");
+    for (int i = 0; i < 8; i++) w.webview->Navigate((base + L"/short?" + std::to_wstring(i)).c_str()),
+        wait_until([&]{ return !heard.empty() && heard.back() == L'+'; }, 5000), pump_ms(100),
+        check(heard == L"SALHDC+", L"order: a short page again, with the same title", heard), heard.clear();
+    w.webview->Reload(); is(L"Reload", L"SLHDC+");
+    exec(w, L"history.pushState({}, '', '/pushed'); 1"); is(L"pushState", L"aH");
+    exec(w, L"history.replaceState({a: 1}, ''); 1"); is(L"replaceState at the same address", L"H");
+    w.webview->GoBack(); is(L"GoBack in the page", L"aH");
+    w.webview->Navigate((base + L"/missing").c_str()); is(L"a 404", L"SALHTDC0");
+    check(http == 404, L"order: HttpStatusCode of a 404", std::to_wstring(http));
+    w.webview->Navigate((base + L"/nothing").c_str()); is(L"a 204", L"SC9");
+    w.webview->Navigate((base + L"/slow").c_str()); is(L"no answer yet", L"S");
+    w.webview->Stop(); is(L"Stop before an answer", L"C9");
+    w.webview->Navigate((base + L"/part?1").c_str()); is(L"a page that goes on loading", L"SALHT");
+    w.webview->Stop(); is(L"Stop while it loads", L"C9");
+    w.webview->Navigate((base + L"/slow?2").c_str()); is(L"no answer again", L"S");
+    w.webview->Navigate((base + L"/short?r").c_str()); is(L"replaced by another", L"C9SALHTDC+");
+    w.webview->NavigateToString(L"<title>one</title>"); is(L"NavigateToString", L"SALHTDC+");
+    check(uri.rfind(L"data:text/html", 0) == 0, L"order: its Uri is the data address", uri.substr(0, 40));
+    check(source() == L"about:blank", L"order: its Source is about:blank", source().substr(0, 40));
+    w.webview->NavigateToString(L"<title>two</title>"); is(L"NavigateToString again", L"SLHTDC+");
+    w.webview->Navigate((base + L"/short?b").c_str()); is(L"a page after it", L"SALHTDC+");
+    w.webview->Navigate(L"about:blank");
+    wait_until([&]{ return heard.find(L'+') != std::wstring::npos; }, 5000); pump_ms(500);
+    // Edge: the title of a page without one, its address, comes before C
+    check(heard.rfind(L"SALHD", 0) == 0 && heard.size() == 8, L"order: about:blank", heard);
+    heard.clear();
+    w.webview->Navigate(L"http://127.0.0.1:9/"); is(L"a page that fails", L"SALHTDC0");
+    w.webview->GoBack(); wait_until([&]{ return heard.find(L'+') != std::wstring::npos; }, 5000); pump_ms(500);
+    check(heard.rfind(L"SALH", 0) == 0, L"order: GoBack from it", heard);
+    server.release();
+    close_view(w);
 }
 
 // The application cancels an iframe's navigation while the page around it still loads: that goes on
@@ -5769,6 +5886,7 @@ int wmain(int argc, wchar_t** argv)
         {L"navigation", test_navigation},
         {L"new_window", test_new_window},
         {L"history", test_history_and_close},
+        {L"event_order", test_event_order},
         {L"resource_filters", test_resource_filters},
         {L"resource_network", test_resource_network},
         {L"message_source", test_message_source},

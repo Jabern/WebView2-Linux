@@ -23,7 +23,7 @@
 /* The commands of context menu items an application makes are above this one, and above Chromium's */
 #define APP_MENU_COMMAND_FIRST 60000
 
-#define WV2_PROTOCOL_VERSION 8
+#define WV2_PROTOCOL_VERSION 9
 
 enum wv2_msg
 {
@@ -93,11 +93,11 @@ enum wv2_msg
     WV2_READY = 100,        /* version, browser version, profiles folder in the user data folder */
     WV2_CREATED,
     WV2_NAVIGATION_STARTING,/* req; url, user initiated, redirect, kind, navigation id -> WV2_REPLY: cancel */
-    WV2_SOURCE_CHANGED,     /* url */
+    WV2_SOURCE_CHANGED,     /* url, new document */
     WV2_CONTENT_LOADING,    /* error page, navigation id */
     WV2_DOM_CONTENT_LOADED, /* navigation id */
     WV2_NAVIGATION_COMPLETED, /* success, HTTP status or net error, navigation id */
-    WV2_HISTORY_CHANGED,    /* can go back, can go forward */
+    WV2_HISTORY_CHANGED,    /* can go back, can go forward, there was a navigation */
     WV2_TITLE_CHANGED,      /* title */
     WV2_SCRIPT_RESULT,      /* req; ok, JSON result or error message */
     WV2_HOST_OBJECT_CALL,   /* req; object, member, JSON array of arguments, frame id, frame origin

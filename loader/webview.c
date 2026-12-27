@@ -1865,13 +1865,17 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         navigation_starting( webview, msg );
         break;
     case WV2_SOURCE_CHANGED:
-        replace_string( &webview->source, msg_wstr( msg, 0 ) );
-        if ((args = (IUnknown *)source_changed_args_create( TRUE )))
+    {
+        WCHAR *source = msg_wstr( msg, 0 );
+        BOOL same = source && !wcscmp( source, webview->source ? webview->source : L"about:blank" );
+        replace_string( &webview->source, source );
+        if (!same && (args = (IUnknown *)source_changed_args_create( msg_int( msg, 1 ) != 0 )))
         {
             event_invoke( &webview->source_changed, webview_sender( webview ), args );
             IUnknown_Release( args );
         }
         break;
+    }
     case WV2_CONTENT_LOADING:
         release_returned_objects( webview, NULL, 0 );   /* the old document's are gone */
         if ((args = (IUnknown *)content_loading_args_create( msg_navigation_id( webview, msg, 1 ),
@@ -1897,7 +1901,8 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         }
         break;
     case WV2_HISTORY_CHANGED:
-        if (webview->can_go_back == !!msg_int( msg, 0 ) && webview->can_go_forward == !!msg_int( msg, 1 )) break;
+        if (webview->can_go_back == !!msg_int( msg, 0 ) && webview->can_go_forward == !!msg_int( msg, 1 ) &&
+            !msg_int( msg, 2 )) break;
         webview->can_go_back = !!msg_int( msg, 0 );
         webview->can_go_forward = !!msg_int( msg, 1 );
         event_invoke( &webview->history_changed, webview_sender( webview ), NULL );
@@ -1908,9 +1913,13 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
             event_invoke( &webview->window_close_requested, webview_sender( webview ), NULL );
         break;
     case WV2_TITLE_CHANGED:
-        replace_string( &webview->title, msg_wstr( msg, 0 ) );
-        event_invoke( &webview->document_title_changed, webview_sender( webview ), NULL );
+    {
+        WCHAR *title = msg_wstr( msg, 0 );
+        BOOL same = title && !wcscmp( title, webview->title ? webview->title : L"" );
+        replace_string( &webview->title, title );
+        if (!same) event_invoke( &webview->document_title_changed, webview_sender( webview ), NULL );
         break;
+    }
     case WV2_SCRIPT_RESULT:
     case WV2_REPLY:
         script_result( webview, msg );
@@ -2173,6 +2182,29 @@ static void webview_clear_events( struct webview *webview )
     event_list_clear( &webview->dedicated_worker_created );
     event_list_clear( &webview->save_as_ui_showing );
     event_list_clear( &webview->save_file_security_check_starting );
+}
+
+/* As in Edge, the scripts still running when the WebView is closed give null, from inside Close */
+void webview_end_scripts( struct webview *webview )
+{
+    struct script_request *request;
+    BOOL found;
+
+    do
+    {
+        found = FALSE;
+        LIST_FOR_EACH_ENTRY( request, &webview->script_requests, struct script_request, entry )
+        {
+            if (!request->execute || request->with_result) continue;
+            found = TRUE;
+            list_remove( &request->entry );
+            ICoreWebView2ExecuteScriptCompletedHandler_Invoke(
+                    (ICoreWebView2ExecuteScriptCompletedHandler *)request->handler, S_OK, L"null" );
+            IUnknown_Release( request->handler );
+            free( request );
+            break;   /* the handler may have changed the list */
+        }
+    } while (found);
 }
 
 /* Calls still waiting for the browser when the WebView is closed fail, rather than never complete */

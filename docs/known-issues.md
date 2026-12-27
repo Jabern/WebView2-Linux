@@ -51,7 +51,7 @@ documentation. Fixes are welcome; each item says what an application would notic
   or a stream in it, such as a `FormData` with a file.
 - `GetContent` fails for a response the application held on to while over 256 MB of later ones
   arrived.
-- After `Close()`, pending `ExecuteScript`, DevTools Protocol, `CapturePreview`, `PrintToPdf`,
+- After `Close()`, pending `ExecuteScriptWithResult`, DevTools Protocol, `CapturePreview`, `PrintToPdf`,
   `Print` and `GetFavicon` calls fail with `HRESULT_FROM_WIN32(ERROR_INVALID_STATE)`; pending
   cookie calls do not complete. (When the browser process is gone, all of them fail.)
 - `Print()` prints through the CUPS `lp` command; without CUPS it reports
@@ -79,14 +79,12 @@ documentation. Fixes are welcome; each item says what an application would notic
   sandboxed iframe without scripts, and not in a page that has replaced itself with `document.open`.
 - When the window manager does not let an application come to the front, a WebView that the
   application gives the focus then can still take the keyboard from another application.
-- HTTP 4xx and 5xx responses are reported as successful navigations, and some network
+- `FrameNavigationCompleted` reports HTTP 4xx and 5xx responses as successful, and some network
   errors map to other `WebErrorStatus` values.
-- `HistoryChanged` is raised only when `CanGoBack` or `CanGoForward` change, and for a page that failed to
-  load only after `NavigationCompleted`.
-- `NavigationCompleted` can come before a page has loaded, or twice: when the page replaces one of another
-  site that is still loading, when an application navigates right after a navigation that failed, and for
-  a navigation right after one to `about:blank`.
-- `SourceChanged.IsNewDocument` is always true.
+- `DocumentTitleChanged` for a page without a title comes after `NavigationCompleted`, not before.
+- What a page posts while it loads can arrive after `NavigationCompleted`, and not in order with the
+  results of scripts.
+- `Source` is the address of a page at a `data:` address; in Edge it is empty.
 - `window.closed` stays false after a page called `window.close()`.
 - `ExecuteScript` called during a navigation runs in the old document.
 - `chrome.webview` message events are not `MessageEvent` objects, and a listener that

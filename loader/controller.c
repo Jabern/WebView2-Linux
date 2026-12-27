@@ -571,7 +571,7 @@ static void controller_close( struct controller *controller )
         controller->window = NULL;
     }
     /* the WebView lets go of the application's handlers, and its pending calls fail (later, not
-       from inside Close) */
+       from inside Close, but for scripts) */
     controller_clear_events( controller );
     if (controller->message_window && controller->ref)  /* not from the final Release */
     {
@@ -582,6 +582,12 @@ static void controller_close( struct controller *controller )
             msg->view = controller->view;
             if (!PostMessageW( controller->message_window, WM_WV2_MESSAGE, 0, (LPARAM)msg )) free( msg );
         }
+    }
+    if (controller->webview && controller->ref)
+    {
+        ICoreWebView2Controller4_AddRef( &controller->ICoreWebView2Controller4_iface );
+        webview_end_scripts( controller->webview );
+        ICoreWebView2Controller4_Release( &controller->ICoreWebView2Controller4_iface );
     }
 }
 

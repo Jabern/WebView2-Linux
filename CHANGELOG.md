@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.5
+
+- The events of a navigation come in the order they have in Edge: `NavigationStarting`, `SourceChanged`,
+  `ContentLoading`, `HistoryChanged`, `DocumentTitleChanged`, `DOMContentLoaded`, `NavigationCompleted`.
+  Before, `NavigationCompleted` often came before `DOMContentLoaded`.
+- `HistoryChanged` is raised for each navigation; `SourceChanged` and `DocumentTitleChanged` only if there is
+  a new address or title. `SourceChanged` tells whether there is a new document.
+- `NavigationCompleted` reports HTTP 4xx and 5xx responses as failed, with their status in `HttpStatusCode`,
+  and stopped or replaced navigations as `CONNECTION_ABORTED`. A page that was stopped completes once.
+- `NavigationStarting` is raised for `about:blank`; it is too late to cancel it then.
+- With `NavigateToString`, `Source` is `about:blank` and the `Uri` of `NavigationStarting` the `data:` address.
+- A script still running at `Close()` completes from inside `Close()`, with `null`.
+
 ## v0.4.1
 
 - `window.close()` in a page raises `WindowCloseRequested`, if the page is the only one in its history or was
