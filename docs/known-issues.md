@@ -140,6 +140,8 @@ documentation. Fixes are welcome; each item says what an application would notic
 - A page that reads a method of a .NET host object without calling it, as `await hostObjects.x.Save` does,
   calls the method if it takes no arguments, and gets an exception if it takes some. In Edge it gets a
   function. `typeof hostObjects.x.Save` is right.
+- A completed handler that is called from inside the application's own call, that of `TrySuspend` for example,
+  and that fails can leave its error record (`IErrorInfo`) on the application's thread.
 - Some setting defaults differ from the documented ones.
 
 ## Not supported
