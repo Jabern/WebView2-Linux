@@ -934,8 +934,9 @@ struct View {
   // What an application hears of a page comes in a fixed order, see completion_hold
   bool page_shown = false;          // OnLoadStart told of the new address, OnAddressChange need not
   bool page_dom = false;            // DOMContentLoaded was sent for the page
-  bool page_stopped = false;        // its loading was stopped, and that is told
+  int page_aborts = 0;              // ERR_ABORTED for the address of the page, see OnLoadError
   bool page_blank = false;          // navigation_blank asked for the next about:blank
+  bool page_unasked = false;        // the page is that one
   bool error_shown = false;         // an error page whose place in the history is still to be told
   bool completion_held = false, completion_ok = false;
   int completion_status = 0;
@@ -13692,7 +13693,8 @@ class Client : public CefClient,
         unmap_file_url(url.ToString()), user_gesture ? "1" : "0",
         target_frame_name.ToString(),
         frame ? frame->GetName().ToString() : "",
-        frame ? unmap_file_url(frame->GetURL().ToString()) : "",
+        !frame ? "" : frame->IsMain() ? source_address(frame->GetURL().ToString())
+                                      : unmap_file_url(frame->GetURL().ToString()),
         has_position ? "1" : "0", std::to_string(popup_features.x),
         std::to_string(popup_features.y), has_size ? "1" : "0",
         std::to_string(popup_features.width), std::to_string(popup_features.height),
@@ -13728,7 +13730,7 @@ class Client : public CefClient,
     }
     int kind = dialog_type == JSDIALOGTYPE_ALERT ? 0 : dialog_type == JSDIALOGTYPE_CONFIRM ? 1 : 2;
     std::string uri = origin_url.ToString();
-    if (uri.empty()) uri = v->browser->GetMainFrame()->GetURL().ToString();
+    if (uri.empty()) uri = source_address(v->browser->GetMainFrame()->GetURL().ToString());
     request_async_ui(make_msg(WV2_SCRIPT_DIALOG, view_, 0,
                               {std::to_string(kind), uri, message_text.ToString(), default_prompt_text.ToString()}),
                      [callback, kind](const Msg& reply) {
@@ -13746,7 +13748,7 @@ class Client : public CefClient,
       callback->Continue(true, "");  // no dialog: the page may be left
       return true;
     }
-    std::string uri = v->browser->GetMainFrame()->GetURL().ToString();
+    std::string uri = source_address(v->browser->GetMainFrame()->GetURL().ToString());
     request_async_ui(make_msg(WV2_SCRIPT_DIALOG, view_, 0, {"3", uri, message_text.ToString(), ""}),
                      [callback](const Msg& reply) { callback->Continue(reply.num(0) != 0, ""); });
     return true;
@@ -14384,16 +14386,23 @@ class Client : public CefClient,
     }
     if (v && v->created_sent) {
       completion_release(v);
-      v->load_failed = v->page_dom = v->page_stopped = v->error_shown = false;
+      v->load_failed = v->page_dom = v->error_shown = v->page_unasked = false;
+      v->page_aborts = 0;
       std::string url = frame->GetURL().ToString();
       uint64_t replaced = 0;
-      if (v->nav_pending) {
+      // CEF does not announce about:blank; a navigation still starting can be a later one
+      bool unannounced = url.rfind("about:", 0) == 0 && (!v->nav_pending || url != v->nav_pending_url);
+      if (v->nav_pending && !unannounced) {
         replaced = v->nav_current;
         v->nav_current = v->nav_pending;
         v->nav_current_url = v->nav_pending_url;
         v->nav_pending = 0;
-      } else if (url.rfind("about:", 0) == 0 && !v->page_blank) {
-        // CEF does not announce these: tell of it now, too late for the application to cancel
+      } else if (unannounced && v->page_blank) {
+        replaced = v->nav_current;
+        v->nav_current = 0;
+        v->page_unasked = true;
+      } else if (unannounced) {
+        // tell of it now, too late for the application to cancel
         replaced = v->nav_current;
         v->nav_current = ++v->nav_next;
         v->nav_current_url = url;
@@ -14437,6 +14446,7 @@ class Client : public CefClient,
   // NavigationCompleted comes after DOMContentLoaded. The two are told of on different ways, and with a
   // short page the end of loading is often here first: it waits then until the page's event is sent.
   void completion_hold(View* v, uint64_t id, bool ok, int status) {
+    completion_release(v);
     if (v->page_dom) { nav_complete(id, ok, status); return; }
     v->completion_held = true;
     v->completion_id = id;
@@ -14480,15 +14490,30 @@ class Client : public CefClient,
       }
       return;
     }
+    hlog("load_end view=%u status=%d", view_, status);
+    if (status == ERR_ABORTED) {
+      if (!v->page_aborts) return;   // the page before, which this one replaced
+      v->page_aborts--;
+      uint64_t id = v->nav_current;
+      v->nav_current = 0;
+      // As in Edge the page ends well if another is on its way, and is aborted if it was stopped
+      if (id) nav_complete(id, v->nav_pending != 0, v->nav_pending ? 0 : ERR_CONNECTION_ABORTED);
+      return;
+    }
     if (v->load_failed) {
       v->load_failed = false;
       return;  // OnLoadError already sent the completion for this navigation
     }
-    hlog("load_end view=%u status=%d", view_, status);
-    if (v->page_stopped) return;   // completed when it was
     uint64_t id = v->nav_current;
     v->nav_current = 0;
+    if (!id && v->page_unasked) return;
     completion_hold(v, id, status < 400, status);
+  }
+  // The navigation that is starting ended before its page came
+  void navigation_aborted(View* v) {
+    uint64_t id = v->nav_pending;
+    v->nav_pending = 0;
+    nav_complete(id, false, nav_gate_cancelled_id(view_, "main", id) ? ERR_ABORTED : ERR_CONNECTION_ABORTED);
   }
   void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, ErrorCode error, const CefString&,
                    const CefString& failed_url) override {
@@ -14523,15 +14548,20 @@ class Client : public CefClient,
       }
       hlog("load_aborted view=%u url=%s pending=%llu current=%llu", view_, url.c_str(),
            (unsigned long long)v->nav_pending, (unsigned long long)v->nav_current);
-      if (v->nav_pending && (url.empty() || url == v->nav_pending_url)) {
-        uint64_t id = v->nav_pending;
-        v->nav_pending = 0;
-        nav_complete(id, false, nav_gate_cancelled_id(view_, "main", id) ? ERR_ABORTED : ERR_CONNECTION_ABORTED);
-      } else if (!v->nav_pending && v->nav_current && (url.empty() || url == v->nav_current_url)) {
-        uint64_t id = v->nav_current;
-        v->nav_current = 0;
-        v->page_stopped = true;
-        nav_complete(id, false, ERR_CONNECTION_ABORTED);
+      if (v->nav_current && (url.empty() || url == v->nav_current_url)) {
+        // The page that is loading, whose OnLoadEnd follows; or, if none does, a navigation to its
+        // address that has not begun.
+        v->page_aborts++;
+        CefRefPtr<Client> self(this);
+        auto none = [self, page = v->nav_current, id = v->nav_pending, url] {
+          View* v = self->view();
+          if (!v || v->nav_current != page || !v->page_aborts) return;
+          v->page_aborts--;
+          if (id && v->nav_pending == id && (url.empty() || url == v->nav_pending_url)) self->navigation_aborted(v);
+        };
+        CefPostDelayedTask(TID_UI, base::BindOnce([](std::function<void()> f) { f(); }, std::function<void()>(none)), 50);
+      } else if (v->nav_pending && (url.empty() || url == v->nav_pending_url)) {
+        navigation_aborted(v);
       }
       return;
     }
@@ -15433,7 +15463,8 @@ class Client : public CefClient,
       if (object == v->frame_objects.end() || id == v->frame_ids.end() || id->second != fit->second) return false;
       frame = object->second;
     }
-    *source = frame ? unmap_file_url(frame->GetURL().ToString()) : "";
+    *source = !frame ? "" : fit->second ? unmap_file_url(frame->GetURL().ToString())
+                                        : source_address(frame->GetURL().ToString());
     if (c.origin.rfind("http", 0) == 0 && origin_of(*source) != origin_of(c.origin)) {
       if (source->rfind("http", 0) == 0) *source = origin_of(c.origin);
     }

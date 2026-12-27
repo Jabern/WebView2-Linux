@@ -583,7 +583,8 @@ static void controller_close( struct controller *controller )
             if (!PostMessageW( controller->message_window, WM_WV2_MESSAGE, 0, (LPARAM)msg )) free( msg );
         }
     }
-    if (controller->webview && controller->ref)
+    if (controller->webview && controller->ref && controller->message_window &&
+        GetWindowThreadProcessId( controller->message_window, NULL ) == GetCurrentThreadId())
     {
         ICoreWebView2Controller4_AddRef( &controller->ICoreWebView2Controller4_iface );
         webview_end_scripts( controller->webview );

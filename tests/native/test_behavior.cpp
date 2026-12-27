@@ -1861,11 +1861,15 @@ static void test_event_order(View&)
     std::wstring heard, uri;
     int http = -1;
     std::map<UINT64, int> ids;   // events by NavigationId
+    std::map<UINT64, std::wstring> uris, ends;   // what each navigation goes to, and all its completions
+    bool refuse = false;
     EventRegistrationToken t;
     w.webview->add_NavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
         [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) {
             LPWSTR text = nullptr; UINT64 id = 0;
             args->get_Uri(&text); uri = take_str(text); args->get_NavigationId(&id); ids[id]++;
+            uris[id] = uri;
+            if (refuse) args->put_Cancel(TRUE);
             heard += L"S"; return S_OK;
         }), &t);
     w.webview->add_SourceChanged(Handler<ICoreWebView2SourceChangedEventHandler>(
@@ -1899,7 +1903,8 @@ static void test_event_order(View&)
             ICoreWebView2NavigationCompletedEventArgs2* args2 = nullptr;
             args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2, (void**)&args2);
             if (args2) { args2->get_HttpStatusCode(&http); args2->Release(); }
-            heard += ok ? L"C+" : L"C" + std::to_wstring((int)status);
+            std::wstring end = ok ? L"C+" : L"C" + std::to_wstring((int)status);
+            heard += end; ends[id] += end;
             return S_OK;
         }), &t);
     auto source = [&] { LPWSTR u = nullptr; w.webview->get_Source(&u); return take_str(u); };
@@ -1932,6 +1937,10 @@ static void test_event_order(View&)
     w.webview->NavigateToString(L"<title>one</title>"); is(L"NavigateToString", L"SALHTDC+");
     check(uri.rfind(L"data:text/html", 0) == 0, L"order: its Uri is the data address", uri.substr(0, 40));
     check(source() == L"about:blank", L"order: its Source is about:blank", source().substr(0, 40));
+    exec(w, L"chrome.webview.postMessage('from here'); 1");
+    wait_until([&]{ return !w.message_sources.empty(); }, 3000);
+    check(!w.message_sources.empty() && w.message_sources.back() == L"about:blank", L"order: and that of its messages",
+          w.message_sources.empty() ? L"none" : w.message_sources.back().substr(0, 40));
     w.webview->NavigateToString(L"<title>two</title>"); is(L"NavigateToString again", L"SLHTDC+");
     w.webview->Navigate((base + L"/short?b").c_str()); is(L"a page after it", L"SALHTDC+");
     w.webview->Navigate(L"about:blank");
@@ -1939,9 +1948,44 @@ static void test_event_order(View&)
     // Edge: the title of a page without one, its address, comes before C
     check(heard.rfind(L"SALHD", 0) == 0 && heard.size() == 8, L"order: about:blank", heard);
     heard.clear();
-    w.webview->Navigate(L"http://127.0.0.1:9/"); is(L"a page that fails", L"SALHTDC0");
+
+    // a page still loading is replaced: what ends for it later is not the end of the new one
+    auto ended = [&](const std::wstring& to) {   // the completions of the last navigation there
+        std::wstring all = L"none started";
+        for (auto& u : uris) if (u.second == to) all = ends[u.first];
+        return all;
+    };
+    auto go = [&](const std::wstring& path) { w.webview->Navigate((base + path).c_str()); };
+    go(L"/part?2"); is(L"a page that goes on loading, again", L"SALHT");
+    server.page = "<title>picture</title><img src='/slow.png'>";
+    w.webview->Navigate((L"http://localhost:" + std::to_wstring(server.port) + L"/page").c_str());   // another process
+    is(L"replaced by one that waits for a picture", L"SALHC9TD");
+    server.release(); is(L"which completes with its picture", L"C+");
+    go(L"/part?3"); is(L"a page that goes on loading, a third time", L"SALHT");
+    go(L"/part?3"); wait_until([&]{ return heard.find(L'L') != std::wstring::npos; }, 5000); pump_ms(500);
+    check(ended(base + L"/part?3").empty(), L"order: the same address again: does not complete with the first", heard);
+    heard.clear(); refuse = true;
+    go(L"/part?3"); is(L"and again, cancelled", L"SC14");
+    refuse = false;
+    w.webview->Stop(); is(L"the page there went on loading until Stop", L"C9");
+    w.webview->Navigate(L"about:blank"); go(L"/slow?3");
+    pump_ms(1500);
+    check(ended(base + L"/slow?3").empty(), L"order: about:blank and another at once: no end without an answer", heard);
+    server.release();
+    wait_until([&]{ return !ended(base + L"/slow?3").empty(); }, 5000); pump_ms(500);
+    check(ended(base + L"/slow?3") == L"C+", L"order: it completes with the answer, once", ended(base + L"/slow?3"));
+    bool once = true;
+    for (auto& u : uris) once = once && (ends[u.first].size() == 2 || ends[u.first] == L"C14");
+    check(once && ends.size() == uris.size(), L"order: every navigation completes once");
+    heard.clear();
+
+    // later Chromium tries a page that failed again, by itself
+    w.webview->Navigate(L"http://127.0.0.1:9/");
+    wait_until([&]{ return heard.find(L'C') != std::wstring::npos; }, 5000);
+    check(heard == L"SALHTDC0", L"order: a page that fails", heard);
+    heard.clear();
     w.webview->GoBack(); wait_until([&]{ return heard.find(L'+') != std::wstring::npos; }, 5000); pump_ms(500);
-    check(heard.rfind(L"SALH", 0) == 0, L"order: GoBack from it", heard);
+    check(heard.find(L"SALH") != std::wstring::npos, L"order: GoBack from it", heard);
     server.release();
     close_view(w);
 }
