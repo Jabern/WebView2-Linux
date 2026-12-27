@@ -13,7 +13,8 @@
 - `NavigationStarting` is raised for `about:blank`; it is too late to cancel it then.
 - With `NavigateToString`, `Source` is `about:blank`, also that of messages from the page, and the `Uri` of
   `NavigationStarting` is the `data:` address.
-- A script still running at `Close()` completes from inside `Close()`, with `null`.
+- A script still running at `Close()` completes from inside `Close()`, with `null`, on the thread of the
+  WebView.
 
 ## v0.4.1
 

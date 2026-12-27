@@ -1788,10 +1788,15 @@ static DWORD WINAPI frame_connection_thread(void* param)
         EnterCriticalSection(&server->cs);
         server->waiting.push_back(c);
         LeaveCriticalSection(&server->cs);
-    } else if (is("/part")) {   // the head of a page, and the rest does not come
+    } else if (is("/part") || (is("/once") && server->asked("/once") == 1)) {
+        // the head of a page, and the rest does not come
         const std::string text = "HTTP/1.1 200 OK\r\n" + html + "Connection: close\r\n\r\n<title>part</title><p>" +
                                  std::string(4096, ' ');
         send(c, text.data(), (int)text.size(), 0);
+        EnterCriticalSection(&server->cs);
+        server->waiting.push_back(c);
+        LeaveCriticalSection(&server->cs);
+    } else if (is("/once") && server->asked("/once") > 1) {   // the head of a page once, then no answer
         EnterCriticalSection(&server->cs);
         server->waiting.push_back(c);
         LeaveCriticalSection(&server->cs);
@@ -1968,12 +1973,31 @@ static void test_event_order(View&)
     go(L"/part?3"); is(L"and again, cancelled", L"SC14");
     refuse = false;
     w.webview->Stop(); is(L"the page there went on loading until Stop", L"C9");
+    go(L"/part?4"); is(L"a page that goes on loading, a fourth time", L"SALH");
+    exec(w, L"history.replaceState({}, '', '/renamed'); 1"); is(L"and changes its address", L"aH");
+    w.webview->Stop(); is(L"Stop after that", L"C9");
+    go(L"/once"); is(L"a page that goes on loading, a fifth time", L"SALH");
+    go(L"/once"); is(L"its address again, without an answer", L"S");
+    w.webview->Stop(); is(L"Stop ends both", L"C9C9");
+    server.release();
     w.webview->Navigate(L"about:blank"); go(L"/slow?3");
     pump_ms(1500);
     check(ended(base + L"/slow?3").empty(), L"order: about:blank and another at once: no end without an answer", heard);
     server.release();
     wait_until([&]{ return !ended(base + L"/slow?3").empty(); }, 5000); pump_ms(500);
     check(ended(base + L"/slow?3") == L"C+", L"order: it completes with the answer, once", ended(base + L"/slow?3"));
+    // the error page of one that failed ends after the next navigation began
+    for (int i = 0; i < 5; i++) {
+        const std::wstring next = L"/part?after" + std::to_wstring(i);
+        heard.clear();
+        w.webview->Navigate(L"http://127.0.0.1:9/");
+        wait_until([&]{ return heard.find(L'C') != std::wstring::npos; }, 5000);
+        go(next); pump_ms(700);
+        check(ended(base + next).empty(), L"order: a page after one that failed goes on loading", heard);
+        w.webview->Stop(); wait_until([&]{ return !ended(base + next).empty(); }, 3000);
+        check(ended(base + next) == L"C9", L"order: and is stopped", ended(base + next));
+    }
+    pump_ms(300);
     bool once = true;
     for (auto& u : uris) once = once && (ends[u.first].size() == 2 || ends[u.first] == L"C14");
     check(once && ends.size() == uris.size(), L"order: every navigation completes once");
