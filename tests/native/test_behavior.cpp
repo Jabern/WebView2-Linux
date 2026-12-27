@@ -6020,6 +6020,14 @@ int wmain(int argc, wchar_t** argv)
         View v;
         bool ok = create_view(v, t.name);
         check(ok, (std::wstring(L"controller for ") + t.name).c_str());
+        if (IsIconic(v.hwnd)) {
+            // Seen once: Wine took a new window for minimized that the window manager showed. The tests
+            // that use the mouse would click at -32000.
+            wprintf(L"NOTE the new window counts as minimized, restored\n");
+            ShowWindow(v.hwnd, SW_RESTORE);
+            wait_until([&]{ return !IsIconic(v.hwnd); }, 3000);
+            pump_ms(500);
+        }
         g_got_focus = 0;
         if (ok) t.fn(v);
         // WebViews in different windows must not go on taking the focus from each other
