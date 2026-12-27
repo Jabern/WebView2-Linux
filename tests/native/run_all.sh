@@ -1,6 +1,9 @@
 #!/bin/sh
 # Run the native WebView2 test suite under a built Wine runtime.
 #   WINE=/path/to/wine-runtime/bin/wine WINEPREFIX=/tmp/wv2prefix tests/native/run_all.sh
+# All tests run, also after one that failed; the failed ones are named at the end.
+# WV2_PARTS: only these of "screen api extended behavior scaling folders". Parts can run at the same
+# time ("behavior" is behavior1 behavior2 behavior3), each with a WINEPREFIX, WV2_TEST_TMP and WV2_ARTIFACTS of its own. WV2_BUILT=1: do not build the tests.
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -10,9 +13,19 @@ mkdir -p "$T"
 WINEPREFIX="${WINEPREFIX:-$T/prefix}"
 export WINEPREFIX DISPLAY="${DISPLAY:-:0}" WINEDEBUG="${WINEDEBUG:--all}"
 unset WAYLAND_DISPLAY
-ART="$HERE/artifacts"
+ART="${WV2_ARTIFACTS:-$HERE/artifacts}"
 mkdir -p "$ART"
-sh "$HERE/build.sh"
+[ -n "${WV2_BUILT:-}" ] || sh "$HERE/build.sh"
+FAILED="$ART/failed.txt"
+: > "$FAILED"
+failed() { echo "$1"; echo "$1" >> "$FAILED"; }
+for name in ${WV2_PARTS:-}; do case "$name" in
+    screen|api|extended|behavior|behavior[123]|scaling|folders) ;;
+    *) echo "unknown part $name in WV2_PARTS"; exit 2;;
+esac; done
+# stopped, by run_headless.sh for example: no program of the tests stays
+trap 'timeout 20 "$(dirname "$WINE")/wineserver" -k 2>/dev/null; exit 143' TERM INT HUP
+part() { case " ${WV2_PARTS:-screen api extended behavior scaling folders} " in *" $1 "*) return 0;; *) return 1;; esac; }
 
 if [ ! -f "$WINEPREFIX/system.reg" ]; then
     # without Mono and Gecko, whose install prompts would wait on a screen nobody watches
@@ -22,7 +35,8 @@ fi
 
 # WV2_HEADLESS: a screen with no desktop, whose image cannot be read and which loses typed
 # keys, so the two tests that need those are skipped
-if [ -n "${WV2_HEADLESS:-}" ]; then
+if ! part screen; then :
+elif [ -n "${WV2_HEADLESS:-}" ]; then
     echo "== rendering smoke test and input test: skipped (WV2_HEADLESS) =="
 else
     echo "== rendering smoke test =="
@@ -30,29 +44,17 @@ else
         --log "$ART/smoke.log" --shot "$ART/smoke.png" > "$ART/smoke.out" 2>&1 || true
     cat "$ART/smoke.out"
     if ! grep -q '^SMOKE_RESULT PASS$' "$ART/smoke.out"; then
-        echo "RENDERING SMOKE TEST FAILED"
-        exit 1
+        failed "RENDERING SMOKE TEST FAILED"
     fi
     echo "== input and resize test =="
     python3 "$HERE/verify_input.py" --wine "$WINE" --prefix "$WINEPREFIX" \
         --log "$ART/input.log" > "$ART/input.out" 2>&1 || true
     cat "$ART/input.out"
     if ! grep -q '^INPUT_RESULT PASS$' "$ART/input.out"; then
-        echo "INPUT TEST FAILED"
-        exit 1
+        failed "INPUT TEST FAILED"
     fi
 fi
 
-echo "== API test =="
-set +e
-timeout 60 "$WINE" "$HERE/build/test_api.exe" > "$ART/api.log" 2>&1
-api_rc=$?
-set -e
-cat "$ART/api.log"
-if [ "$api_rc" -ne 0 ] || ! grep -q 'TEST SUMMARY passes=.* failures=0' "$ART/api.log"; then
-    echo "API TEST FAILED rc=$api_rc"
-    exit 1
-fi
 # clear_profiles NAME: removes test profiles NAME* from the prefix's temp folder. A browser
 # that is still exiting may write into one meanwhile: try again, and go on if it stays.
 clear_profiles() {
@@ -68,12 +70,21 @@ run_test() {  # run_test EXE LOG PATTERN [SECONDS [ARGUMENT]]: a test that print
     timeout "${4:-150}" "$WINE" "$1" ${5:+"$5"} > "$2" 2>&1
     rc=$?
     set -e
-    grep -E '^FAIL|SUMMARY' "$2"
+    grep -E '^FAIL|SUMMARY' "$2" || true
     if [ "$rc" -ne 0 ] || ! grep -q "$3 passes=.* failures=0" "$2"; then
-        echo "$1 FAILED rc=$rc"
-        exit 1
+        failed "$(basename "$1") ${5:-} FAILED rc=$rc, see $2"
     fi
 }
+if part api; then
+echo "== API test =="
+set +e
+timeout 60 "$WINE" "$HERE/build/test_api.exe" > "$ART/api.log" 2>&1
+api_rc=$?
+set -e
+cat "$ART/api.log"
+if [ "$api_rc" -ne 0 ] || ! grep -q 'TEST SUMMARY passes=.* failures=0' "$ART/api.log"; then
+    failed "API TEST FAILED rc=$api_rc"
+fi
 echo "== environment options and profile test =="
 run_test "$HERE/build/test_options.exe" "$ART/options.log" 'OPTIONS TEST SUMMARY'
 echo "== permission request test =="
@@ -88,11 +99,13 @@ if [ -d "$HERE/build/x86" ]; then
     run_test "$HERE/build/x86/test_options.exe" "$ART/options32.log" 'OPTIONS TEST SUMMARY'
     run_test "$HERE/build/x86/test_permissions.exe" "$ART/permissions32.log" 'PERMISSION TEST SUMMARY'
 fi
+fi
+if part extended; then
 echo "== extended API test =="
 # a new profile: Wine reuses process ids, and with them the test's profile folder
 clear_profiles wv2_ext_test_
 set +e
-rm -f "$ART/extended-host.log" "$ART"/behavior-host.log* "$ART/notify-signals.log" "$ART/action-click.log" "$ART/context-menu-click.log" $T/action-click-trigger $T/context-menu-click-trigger
+rm -f "$ART/extended-host.log" "$ART/notify-signals.log" "$ART/action-click.log" "$ART/context-menu-click.log" $T/action-click-trigger $T/context-menu-click-trigger
 python3 "$HERE/notify_signal_helper.py" "$ART/extended-host.log" > "$ART/notify-signals.log" 2>&1 &
 notify_helper=$!
 python3 "$HERE/action_click_helper.py" "$ART/extended-host.log" $T/action-click-trigger > "$ART/action-click.log" 2>&1 &
@@ -111,21 +124,26 @@ wait "$proxy_server" 2>/dev/null || true
 set -e
 cat "$ART/extended.log"
 if [ "$ext_rc" -ne 0 ] || ! grep -q 'EXTENDED TEST SUMMARY passes=.* failures=0' "$ART/extended.log"; then
-    echo "EXTENDED API TEST FAILED rc=$ext_rc"
-    exit 1
+    failed "EXTENDED API TEST FAILED rc=$ext_rc"
 fi
-echo "== behaviour test =="
-clear_profiles wv2_behavior_test_
-WV2HOST_LOG="$ART/behavior-host.log"
-export WV2HOST_LOG
-run_test "$HERE/build/test_behavior.exe" "$ART/behavior.log" 'BEHAVIOR TEST SUMMARY' 600
-unset WV2HOST_LOG
+fi
+for share in 1 2 3; do if part behavior || part behavior$share; then
+    echo "== behaviour test, share $share of 3 =="
+    clear_profiles wv2_behavior_test_
+    rm -f "$ART/behavior$share-host.log"*
+    WV2HOST_LOG="$ART/behavior$share-host.log"; export WV2HOST_LOG
+    run_test "$HERE/build/test_behavior.exe" "$ART/behavior$share.log" 'BEHAVIOR TEST SUMMARY' 500 $share/3
+    unset WV2HOST_LOG
+fi; done
+if part behavior || part behavior3; then
 echo "== cancelled iframes, the request ends before the answer is handled =="
 clear_profiles wv2_behavior_test_
 WV2HOST_TEST_CANCEL_MS=200
 export WV2HOST_TEST_CANCEL_MS
 run_test "$HERE/build/test_behavior.exe" "$ART/behavior-cancel.log" 'BEHAVIOR TEST SUMMARY' 100 frame_navigation_pairs
 unset WV2HOST_TEST_CANCEL_MS
+fi
+if part scaling; then
 echo "== display scaling =="
 # Wine's scale is a setting of the prefix, which a program reads when it starts
 desktop='HKCU\Control Panel\Desktop'
@@ -154,7 +172,7 @@ for percent in 100 125 150 200; do
         fi
         unset WV2_TEST_SCALE WV2_TEST_AWARE WV2HOST_LOG
         if grep -q set_scale "$name-host.log"; then
-            echo "FAIL a page was drawn at another scale although Wine's did not change"; exit 1
+            failed "FAIL a page was drawn at another scale although Wine's did not change, $name"
         fi
     done
 done
@@ -174,6 +192,8 @@ done; else echo "SKIP a scale that changes: not on a hidden screen"; fi
 restore_dpi
 trap - EXIT
 timeout 60 "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
+fi
+if part folders; then
 echo "== several applications on one user data folder =="
 clear_profiles wv2_shared_folder_
 # browsers that take 3 s to end, so that an application started again at once has to wait
@@ -188,8 +208,7 @@ for _ in $(seq 12); do
     sleep 1
 done
 if [ -z "$gone" ]; then
-    echo "SHARED FOLDER TEST FAILED: a browser stayed after its application closed"
-    exit 1
+    failed "SHARED FOLDER TEST FAILED: a browser stayed after its application closed"
 fi
 echo "== reparent and dock test =="
 rm -f "$ART"/reparent*.log "$ART"/reparent*.out
@@ -200,14 +219,20 @@ for gpu in "" --disable-gpu; do
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="${WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:-} $gpu" \
         WV2HOST_LOG="$ART/reparent$gpu-host.log" python3 "$HERE/verify_reparent.py" --wine "$WINE" \
         --prefix "$WINEPREFIX" --log "$ART/reparent$gpu.log" > "$ART/reparent$gpu.out" 2>&1 || true
-    grep -E '^FAIL|^SKIP|SUMMARY|^  test:' "$ART/reparent$gpu.out"
+    grep -E '^FAIL|^SKIP|SUMMARY|^  test:' "$ART/reparent$gpu.out" || true
     if ! grep -q '^REPARENT_RESULT PASS$' "$ART/reparent$gpu.out"; then
-        echo "REPARENT TEST FAILED"
-        exit 1
+        failed "REPARENT TEST FAILED ${gpu:-with the GPU as found}"
     fi
 done
 echo "== TLS certificate metadata test =="
+rm -f "$ART/tls.out"
 python3 "$HERE/verify_tls_cert.py" --wine "$WINE" --prefix "$WINEPREFIX" \
-    --log "$ART/tls.log"
-grep -q '^TLS_RESULT PASS$' "$ART/tls.out"
-echo "ALL NATIVE WEBVIEW2 TESTS PASSED"
+    --log "$ART/tls.log" || true
+grep -q '^TLS_RESULT PASS$' "$ART/tls.out" 2>/dev/null || failed "TLS TEST FAILED"
+fi
+if [ -s "$FAILED" ]; then
+    echo "SOME TESTS FAILED:"
+    cat "$FAILED"
+    exit 1
+fi
+if [ -n "${WV2_PARTS:-}" ]; then echo "TESTS PASSED: $WV2_PARTS"; else echo "ALL NATIVE WEBVIEW2 TESTS PASSED"; fi

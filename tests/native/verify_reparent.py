@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ART = HERE / "artifacts"
+ART = Path(os.environ.get("WV2_ARTIFACTS") or HERE / "artifacts")
 
 W = ctypes.c_ulong
 

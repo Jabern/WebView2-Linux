@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ART = HERE / "artifacts"
+ART = Path(os.environ.get("WV2_ARTIFACTS") or HERE / "artifacts")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):

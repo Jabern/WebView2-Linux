@@ -55,7 +55,12 @@ It builds the tests, creates a test prefix (in `$WV2_TEST_TMP`, by default
 | behaviour test | Documented behaviour applications rely on: settings that take effect, navigation events, deferrals, resource filters, script results, dialogs, `Close()`, printing, local files |
 | TLS certificate test | Certificate errors and certificate details |
 
-Logs and screenshots go to `tests/native/artifacts/`.
+All tests run, also after one that failed; the failed ones are named at the end. Logs and screenshots go to
+`tests/native/artifacts/`, or the folder in `WV2_ARTIFACTS`.
+
+`WV2_PARTS` runs only some of `screen api extended behavior scaling folders`. To save time, parts can run at
+the same time (`behavior1`, `behavior2` and `behavior3` are shares of `behavior`), each with a `WINEPREFIX`, `WV2_TEST_TMP` and `WV2_ARTIFACTS` of its own; build the tests before
+with `tests/native/build.sh`, and set `WV2_BUILT=1`.
 
 ## Comparing with Microsoft's WebView2
 

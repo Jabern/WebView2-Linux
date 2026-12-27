@@ -52,15 +52,24 @@ for name in xdg-open xdg-email; do
 done
 PATH="$OPENER:$PATH"; export PATH
 set +e
-env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY WV2_HERE="$HERE" WV2_HEADLESS=1 \
+setsid env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY WV2_HERE="$HERE" WV2_HEADLESS=1 \
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--password-store=basic --use-fake-device-for-media-stream" \
     dbus-run-session --config-file="$BUS" -- mutter --wayland --headless --virtual-monitor "${WV2_SCREEN:-1920x1080}" \
-    --wayland-display "wv2-test-$$" -- "$INNER" "$@"
-rc=$?
+    --wayland-display "wv2-test-$$" -- "$INNER" "$@" &
+screen=$!
+# Also when this script is stopped, by a time limit for example, the screen and the command end: they would
+# stay, and use a processor. They are a process group of their own.
+clean_up() {
+    kill -TERM -- "-$screen" 2>/dev/null
+    rm -f "$INNER" "$BUS" "$OPENER/xdg-open" "$OPENER/xdg-email" "$OPENER/opened-links.txt"
+    rmdir "$OPENER" 2>/dev/null
+}
+trap 'clean_up; wait "$screen"; exit 143' TERM INT HUP
+wait "$screen"; rc=$?
+trap - TERM INT HUP
 if [ -s "$OPENER/opened-links.txt" ]; then
     echo "NOTE links the tests opened, kept from the desktop:"
     sort -u "$OPENER/opened-links.txt"
 fi
-rm -f "$INNER" "$BUS" "$OPENER/xdg-open" "$OPENER/xdg-email" "$OPENER/opened-links.txt"
-rmdir "$OPENER"
+clean_up
 exit $rc
