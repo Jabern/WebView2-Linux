@@ -137,6 +137,9 @@ documentation. Fixes are welcome; each item says what an application would notic
 - At other scales than 100 %, and after a change from one, a page can be a unit wider and higher than its
   WebView, or two at a scale such as 125 %, and that much of its right and lower edge is cut off.
 - Not tried at other scales than 100 %: input methods, and a real touchscreen.
+- A page that reads a method of a .NET host object without calling it, as `await hostObjects.x.Save` does,
+  calls the method if it takes no arguments, and gets an exception if it takes some. In Edge it gets a
+  function. `typeof hostObjects.x.Save` is right.
 - Some setting defaults differ from the documented ones.
 
 ## Not supported
