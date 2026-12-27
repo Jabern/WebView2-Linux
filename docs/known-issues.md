@@ -83,6 +83,9 @@ documentation. Fixes are welcome; each item says what an application would notic
   errors map to other `WebErrorStatus` values.
 - `HistoryChanged` is raised only when `CanGoBack` or `CanGoForward` change, and for a page that failed to
   load only after `NavigationCompleted`.
+- `NavigationCompleted` can come before a page has loaded, or twice: when the page replaces one of another
+  site that is still loading, when an application navigates right after a navigation that failed, and for
+  a navigation right after one to `about:blank`.
 - `SourceChanged.IsNewDocument` is always true.
 - `window.closed` stays false after a page called `window.close()`.
 - `ExecuteScript` called during a navigation runs in the old document.
