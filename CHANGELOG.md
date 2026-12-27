@@ -4,8 +4,8 @@
 
 - A call into the application that fails, a host object's or an event handler's, no longer leaves its error
   record (`IErrorInfo`) on the application's thread. A .NET application could take it for the error of a later
-  call and end with an exception it does not expect: with v0.4, one whose page reads a method of a host object
-  that takes arguments, when a key was typed while the mouse pointer rested on the page.
+  call and end with an exception it does not expect. That could happen, for example, after a page had read a
+  method of a host object that takes arguments. Microsoft's WebView2 leaves such records (seen with version 116).
 - `window.close()` in a page raises `WindowCloseRequested`, if the page is the only one in its history or was
   opened by another page. Before, it ended the page and left a WebView that did nothing more.
 - `GoBack` and `GoForward` also go to the entries a page made without a click, with `history.pushState` for

@@ -1429,7 +1429,8 @@ public:
     }
 };
 
-// The next system call of the application that fails takes a record that lies on its thread for its own
+// The next system call of the application that fails takes a record that lies on its thread for its own.
+// Edge (116) leaves the records of all these calls there; this loader does not, on purpose.
 static void test_error_records(View& v)
 {
     wprintf(L"== error records ==\n");
@@ -1439,8 +1440,7 @@ static void test_error_records(View& v)
     V_VT(&var) = VT_DISPATCH;
     V_DISPATCH(&var) = object;
     v.webview->AddHostObjectToScript(L"failing", &var);
-    v.webview->NavigateToString(L"<p>error records");
-    wait_until([&]{ return v.navs.size() && v.navs.back().completed; });
+    navigate_to_string(v, L"<p>error records");
     take_error_record();
 
     // reading a member to see whether it is a method, as "typeof" does
