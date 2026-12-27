@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.6
+
+Applications may see other results than before, as in Edge:
 
 - A script the application runs with `ExecuteScript` has the rights of a click, as in Edge: a window it opens
   has `IsUserInitiated`, it may show the page on the full screen, and a page with a `beforeunload` handler then
@@ -19,6 +21,10 @@
   with; it was 0.
 - A page whose connection ends in the middle stays as far as it came, and its navigation fails at once. Before,
   an error page took its place.
+
+Still open: three navigations at one moment. If a page is just arriving while two more navigations start, and it
+is shown still, it would have the `NavigationId` of a later one. That has not been seen, see
+[known issues](docs/known-issues.md).
 
 ## v0.5
 
