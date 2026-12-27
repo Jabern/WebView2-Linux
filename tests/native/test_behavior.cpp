@@ -1400,6 +1400,93 @@ static std::wstring exec_frame_async(ICoreWebView2Frame2* frame, const std::wstr
     return r;
 }
 
+// Its members fail the way .NET's objects do: with an error record (IErrorInfo) left on the thread
+static void leave_error_record(const wchar_t* text)
+{
+    ICreateErrorInfo* create = nullptr;
+    IErrorInfo* info = nullptr;
+    if (FAILED(CreateErrorInfo(&create))) return;
+    create->SetDescription(const_cast<LPOLESTR>(text));
+    if (SUCCEEDED(create->QueryInterface(IID_IErrorInfo, (void**)&info))) { SetErrorInfo(0, info); info->Release(); }
+    create->Release();
+}
+
+static std::wstring take_error_record()
+{
+    IErrorInfo* info = nullptr;
+    BSTR text = nullptr;
+    if (GetErrorInfo(0, &info) != S_OK || !info) return L"";
+    info->GetDescription(&text);
+    info->Release();
+    std::wstring ret = text ? text : L"?";
+    SysFreeString(text);
+    return ret;
+}
+
+class FailingObject : public HostObject {
+public:
+    int reads = 0;
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS* params,
+                                    VARIANT* result, EXCEPINFO*, UINT*) override {
+        if (id != 1) return DISP_E_MEMBERNOTFOUND;
+        if (!params->cArgs) { reads++; leave_error_record(L"an argument is missing"); return E_INVALIDARG; }
+        calls++;
+        if (result) { VariantInit(result); V_VT(result) = VT_I4; V_I4(result) = 42; }
+        return S_OK;
+    }
+};
+
+// The next system call of the application that fails takes a record that lies on its thread for its own.
+// Edge (116) leaves the records of all these calls there; this loader does not, on purpose.
+static void test_error_records(View& v)
+{
+    wprintf(L"== error records ==\n");
+    FailingObject* object = new FailingObject();
+    VARIANT var;
+    VariantInit(&var);
+    V_VT(&var) = VT_DISPATCH;
+    V_DISPATCH(&var) = object;
+    v.webview->AddHostObjectToScript(L"failing", &var);
+    navigate_to_string(v, L"<p>error records");
+    take_error_record();
+
+    // reading a member to see whether it is a method, as "typeof" does
+    exec(v, L"window.got = ''; chrome.webview.hostObjects.sync.failing.Answer(1); window.got = 'done'");
+    wait_until([&]{ return object->calls > 0; });
+    pump_ms(200);
+    std::wstring left = take_error_record();
+    check(object->reads > 0 && object->calls > 0, L"error records: a method was read, then called",
+          std::to_wstring(object->reads) + L" " + std::to_wstring(object->calls));
+    check(left.empty(), L"error records: none left by reading a method", left);
+
+    // one that was there before stays
+    leave_error_record(L"the application's own");
+    int calls = object->calls;
+    exec(v, L"chrome.webview.hostObjects.sync.failing.Answer(1); 1");
+    wait_until([&]{ return object->calls > calls; });
+    pump_ms(200);
+    left = take_error_record();
+    check(left == L"the application's own", L"error records: the application's own stays", left);
+
+    // nor by a handler that fails
+    bool called = false;
+    EventRegistrationToken token = {};
+    v.webview->add_WebMessageReceived(Handler<ICoreWebView2WebMessageReceivedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs*) {
+            called = true;
+            leave_error_record(L"a handler failed");
+            return E_FAIL;
+        }), &token);
+    exec(v, L"chrome.webview.postMessage('x'); 1");
+    wait_until([&]{ return called; });
+    pump_ms(200);
+    left = take_error_record();
+    check(called && left.empty(), L"error records: none left by a handler", left);
+    v.webview->remove_WebMessageReceived(token);
+    v.webview->RemoveHostObjectFromScript(L"failing");
+    object->Release();
+}
+
 static void test_host_objects(View& v)
 {
     wprintf(L"== host objects ==\n");
@@ -5974,6 +6061,7 @@ int wmain(int argc, wchar_t** argv)
         {L"resource_network", test_resource_network},
         {L"message_source", test_message_source},
         {L"host_objects", test_host_objects},
+        {L"error_records", test_error_records},
         {L"json", test_json},
         {L"json_limits", test_json_limits},
         {L"returned_objects", test_returned_objects},
