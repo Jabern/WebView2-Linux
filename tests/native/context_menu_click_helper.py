@@ -22,12 +22,13 @@ while time.time() < deadline:
         label = trigger.read_text().strip()
     except OSError:
         label = ""
+    if not label:  # created, and not written yet
+        time.sleep(0.03)
+        continue
     try:
         trigger.unlink()
     except OSError:
         pass
-    if not label:
-        continue
     target = None
     target_idx = -1
     wait_deadline = time.time() + 5
