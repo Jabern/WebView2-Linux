@@ -808,15 +808,28 @@ void release_page_functions( struct webview *webview, UINT32 frame_id, const cha
     }
 }
 
+char *host_object_value( VARIANT *value, struct webview *webview )
+{
+    struct buffer b = {0};
+
+    put_variant( &b, value, webview );
+    return b.data ? b.data : strdup( "null" );
+}
+
+char *host_object_error( HRESULT hr, BSTR description )
+{
+    return error_text( hr, description );
+}
+
+/* S_FALSE: the method goes on, and the answer comes later. Never without a request (req) */
 HRESULT host_object_call( IDispatch *object, const char *member, const char *args_json, struct webview *webview,
-                          UINT32 frame_id, UINT *functions, char **result_json, char **error )
+                          UINT32 frame_id, UINT req, UINT *functions, char **result_json, char **error )
 {
     struct parse_ctx ctx = { webview, frame_id, 0 };
     VARIANT args[16], result;
     DISPPARAMS params = {0};
     EXCEPINFO excep = {0};
     UINT count = 0, i, arg_err;
-    struct buffer b = {0};
     const char *p, *end;
     WCHAR *name;
     DISPID id, put_id = DISPID_PROPERTYPUT;
@@ -842,9 +855,9 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
         *result_json = strdup( "{\"__wv2_method__\":true}" );
         return *result_json ? S_OK : E_OUTOFMEMORY;
     }
-    free( name );
     if (FAILED(hr))
     {
+        free( name );
         *error = error_text( hr, NULL );
         return hr;
     }
@@ -853,6 +866,7 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
      * its own), and the parser below trusts its brackets */
     if (args_json && !json_valid( args_json ))
     {
+        free( name );
         *error = strdup( "the arguments are not JSON" );
         return E_INVALIDARG;
     }
@@ -877,6 +891,7 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
     if (FAILED(hr))
     {
         for (i = 0; i < count; i++) VariantClear( &args[i] );
+        free( name );
         return hr;
     }
     for (i = 0; i < count / 2; i++)
@@ -892,6 +907,7 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
         if (count != 1)
         {
             for (i = 0; i < count; i++) VariantClear( &args[i] );
+            free( name );
             *error = strdup( "a property takes one value" );
             return DISP_E_BADPARAMCOUNT;
         }
@@ -910,6 +926,13 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
         hr = IDispatch_Invoke( object, id, &IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYPUT, &params,
                                NULL, &excep, &arg_err );
     for (i = 0; i < count; i++) VariantClear( &args[i] );
+    if (SUCCEEDED(hr) && !kind && req && webview_await_method( webview, object, name, count, &result, req ))
+    {
+        free( name );
+        VariantClear( &result );
+        return S_FALSE;
+    }
+    free( name );
     /* a member that cannot be read is a method, and the page gets a function, as in Edge */
     if (kind == 'g' && (hr == DISP_E_MEMBERNOTFOUND || hr == DISP_E_BADPARAMCOUNT))
     {
@@ -930,8 +953,7 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
         SysFreeString( excep.bstrHelpFile );
         return hr;
     }
-    put_variant( &b, &result, webview );
+    *result_json = host_object_value( &result, webview );
     VariantClear( &result );
-    *result_json = b.data ? b.data : strdup( "null" );
     return S_OK;
 }

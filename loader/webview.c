@@ -122,6 +122,59 @@ struct host_object_helper
     const struct host_object_helper_vtbl *lpVtbl;
 };
 
+/* The second one also knows the methods that go on after they return, those with a Task */
+static const GUID IID_ICoreWebView2PrivateHostObjectHelper2 =
+    { 0xa791a659, 0x3ad9, 0x41c3, { 0x9c, 0x7e, 0x76, 0x8f, 0xcc, 0x23, 0x36, 0x66 } };
+static const GUID IID_ICoreWebView2PrivateHostObjectAsyncMethodContinuation =
+    { 0xff1bbf9a, 0x37e0, 0x45f8, { 0x88, 0xc5, 0x9d, 0xf6, 0xb5, 0xdd, 0x5f, 0x4c } };
+
+struct method_continuation;
+
+struct host_object_helper2
+{
+    const struct host_object_helper2_vtbl *lpVtbl;
+};
+
+struct host_object_helper2_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)( struct host_object_helper2 *iface, REFIID iid, void **out );
+    ULONG (STDMETHODCALLTYPE *AddRef)( struct host_object_helper2 *iface );
+    ULONG (STDMETHODCALLTYPE *Release)( struct host_object_helper2 *iface );
+    HRESULT (STDMETHODCALLTYPE *IsAsyncMethod)( struct host_object_helper2 *iface, VARIANT *object, LPCWSTR member,
+                                                INT count, BOOL *is_async );
+    HRESULT (STDMETHODCALLTYPE *SetAsyncMethodContinuation)( struct host_object_helper2 *iface, VARIANT *object,
+                                                             LPCWSTR member, INT count, VARIANT *result,
+                                                             struct method_continuation *continuation );
+};
+
+struct method_continuation_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)( struct method_continuation *iface, REFIID iid, void **out );
+    ULONG (STDMETHODCALLTYPE *AddRef)( struct method_continuation *iface );
+    ULONG (STDMETHODCALLTYPE *Release)( struct method_continuation *iface );
+    HRESULT (STDMETHODCALLTYPE *Invoke)( struct method_continuation *iface, HRESULT error, VARIANT *result );
+};
+
+struct method_continuation
+{
+    const struct method_continuation_vtbl *lpVtbl;
+};
+
+/* Called once the method has ended, on any thread. It knows the WebView by its message window only, and the
+ * WebView has a reference in its list of running methods. */
+struct running_method
+{
+    struct method_continuation iface;
+    LONG ref;
+    struct list entry;
+    IUnknown *marshaler;
+    HWND window;
+    UINT view, req;
+    LONG called, ended;
+    HRESULT hr;
+    VARIANT result;
+};
+
 struct webview_partial
 {
     const struct webview_partial_vtbl *lpVtbl;
@@ -140,6 +193,7 @@ struct webview
     ICoreWebView2_29 ICoreWebView2_19_iface;
     struct webview_partial partial_iface;
     struct host_object_helper *helpers[4];
+    struct list running_methods;
     LONG ref;
     DWORD thread;       /* the thread it is used on: its controller's */
     struct controller *controller;  /* NULL once the controller is gone */
@@ -672,6 +726,56 @@ static void web_resource_requested( struct webview *webview, const struct msg *m
 /* As WebView2 has it: the WebView's host objects are for its top-level document, a frame's
  * for the frame's documents whose origin it lists. Objects returned to script, "@" and a
  * name script cannot guess, are for any of them. */
+static void running_method_answer( struct webview *webview, struct running_method *method, BOOL ok, char *text )
+{
+    struct msg_writer w;
+
+    msg_start( &w, WV2_HOST_OBJECT_RESULT, method->view, method->req );
+    msg_add_int( &w, ok );
+    msg_add_str( &w, text ? text : ok ? "null" : "error" );
+    host_send( webview->host, &w );
+    free( text );
+}
+
+static void methods_ended( struct webview *webview )
+{
+    struct running_method *method;
+    BOOL found;
+
+    do
+    {
+        found = FALSE;
+        LIST_FOR_EACH_ENTRY( method, &webview->running_methods, struct running_method, entry )
+        {
+            if (!InterlockedCompareExchange( &method->ended, 0, 0 )) continue;
+            found = TRUE;
+            list_remove( &method->entry );
+            TRACE( "%p request %u -> %#lx\n", method, method->req, method->hr );
+            if (SUCCEEDED(method->hr))
+                running_method_answer( webview, method, TRUE, host_object_value( &method->result, webview ) );
+            else
+                running_method_answer( webview, method, FALSE, host_object_error( method->hr,
+                                       V_VT( &method->result ) == VT_BSTR ? V_BSTR( &method->result ) : NULL ) );
+            method->iface.lpVtbl->Release( &method->iface );
+            break;   /* the application may have changed the list */
+        }
+    } while (found);
+}
+
+/* Nobody waits for them any more */
+static void webview_drop_methods( struct webview *webview )
+{
+    struct running_method *method;
+
+    while (!list_empty( &webview->running_methods ))
+    {
+        method = LIST_ENTRY( list_head( &webview->running_methods ), struct running_method, entry );
+        list_remove( &method->entry );
+        running_method_answer( webview, method, FALSE, strdup( "the WebView is closed" ) );
+        method->iface.lpVtbl->Release( &method->iface );
+    }
+}
+
 static void host_object_called( struct webview *webview, const struct msg *msg )
 {
     char *name = msg_str( msg, 0 ), *member = msg_str( msg, 1 ), *args = msg_str( msg, 2 ), *result = NULL;
@@ -710,7 +814,8 @@ static void host_object_called( struct webview *webview, const struct msg *msg )
     if (!settings_flag( webview->settings, SETTING_HOST_OBJECTS ))
         error = strdup( "host objects are not allowed" );
     else if (found)
-        hr = host_object_call( found, member, args, webview, frame_id, &functions, &result, &error );
+        hr = host_object_call( found, member, args, webview, frame_id, msg_int( msg, 5 ) ? 0 : msg->req, &functions,
+                               &result, &error );
     else error = strdup( "no such host object" );
     if (found) IDispatch_Release( found );
     /* the page's functions the call did not take */
@@ -720,10 +825,13 @@ done:
 
     TRACE( "%s.%s(%s) -> %#lx %s\n", debugstr_a( name ), debugstr_a( member ), debugstr_a( args ), hr,
            debugstr_a( SUCCEEDED(hr) ? result : error ) );
-    msg_start( &w, WV2_HOST_OBJECT_RESULT, msg->view, msg->req );
-    msg_add_int( &w, SUCCEEDED(hr) );
-    msg_add_str( &w, SUCCEEDED(hr) ? result : (error ? error : "error") );
-    host_send( webview->host, &w );
+    if (hr != S_FALSE)   /* a method that goes on is answered once it ends */
+    {
+        msg_start( &w, WV2_HOST_OBJECT_RESULT, msg->view, msg->req );
+        msg_add_int( &w, SUCCEEDED(hr) );
+        msg_add_str( &w, SUCCEEDED(hr) ? result : (error ? error : "error") );
+        host_send( webview->host, &w );
+    }
     free( name );
     free( member );
     free( args );
@@ -2134,6 +2242,9 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
     case WV2_HOST_OBJECT_CALL:
         host_object_called( webview, msg );
         break;
+    case WV2_LOADER_METHOD_ENDED:
+        methods_ended( webview );
+        break;
     case WV2_PROCESS_FAILED:
         ERR( "the browser engine process is gone\n" );
         webview->closed = TRUE;
@@ -2354,6 +2465,7 @@ void webview_close( struct webview *webview )
 {
     webview->closed = TRUE;
     webview_drop_helpers( webview );   /* one may hold the WebView */
+    webview_drop_methods( webview );
     webview_clear_events( webview );
     save_as_destroy( webview->save_as );
     webview->save_as = NULL;
@@ -2425,6 +2537,111 @@ static const struct webview_partial_vtbl partial_vtbl =
     partial_Release,
     partial_AddHostObjectHelper,
 };
+
+static struct running_method *impl_from_continuation( struct method_continuation *iface )
+{
+    return CONTAINING_RECORD( iface, struct running_method, iface );
+}
+
+static HRESULT STDMETHODCALLTYPE continuation_QueryInterface( struct method_continuation *iface, REFIID iid, void **out )
+{
+    struct running_method *method = impl_from_continuation( iface );
+
+    *out = NULL;
+    if (IsEqualIID( iid, &IID_IMarshal ))   /* it may be called on any thread */
+        return method->marshaler ? IUnknown_QueryInterface( method->marshaler, iid, out ) : E_NOINTERFACE;
+    if (!IsEqualIID( iid, &IID_IUnknown ) && !IsEqualIID( iid, &IID_IAgileObject ) &&
+        !IsEqualIID( iid, &IID_ICoreWebView2PrivateHostObjectAsyncMethodContinuation )) return E_NOINTERFACE;
+    *out = iface;
+    iface->lpVtbl->AddRef( iface );
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE continuation_AddRef( struct method_continuation *iface )
+{
+    return InterlockedIncrement( &impl_from_continuation( iface )->ref );
+}
+
+static ULONG STDMETHODCALLTYPE continuation_Release( struct method_continuation *iface )
+{
+    struct running_method *method = impl_from_continuation( iface );
+    ULONG ref = InterlockedDecrement( &method->ref );
+
+    if (ref) return ref;
+    VariantClear( &method->result );
+    if (method->marshaler) IUnknown_Release( method->marshaler );
+    free( method );
+    return 0;
+}
+
+static HRESULT STDMETHODCALLTYPE continuation_Invoke( struct method_continuation *iface, HRESULT error, VARIANT *result )
+{
+    struct running_method *method = impl_from_continuation( iface );
+    struct msg *msg;
+
+    if (InterlockedExchange( &method->called, TRUE )) return S_OK;
+    method->hr = error;
+    if (result && FAILED(VariantCopyInd( &method->result, result ))) method->hr = E_FAIL;
+    InterlockedExchange( &method->ended, TRUE );
+    if (!(msg = calloc( 1, sizeof(*msg) ))) return E_OUTOFMEMORY;
+    msg->type = WV2_LOADER_METHOD_ENDED;
+    msg->view = method->view;
+    if (!PostMessageW( method->window, WM_WV2_MESSAGE, 0, (LPARAM)msg )) free( msg );   /* it is closed */
+    return S_OK;
+}
+
+static const struct method_continuation_vtbl continuation_vtbl =
+{
+    continuation_QueryInterface,
+    continuation_AddRef,
+    continuation_Release,
+    continuation_Invoke,
+};
+
+BOOL webview_await_method( struct webview *webview, IDispatch *object, const WCHAR *member, UINT count,
+                           VARIANT *result, UINT req )
+{
+    struct host_object_helper2 *helper = NULL;
+    struct running_method *method;
+    BOOL is_async = FALSE;
+    HRESULT hr;
+    VARIANT var;
+    UINT i;
+
+    if (!webview || webview->closed || !webview->controller) return FALSE;
+    V_VT( &var ) = VT_DISPATCH;
+    V_DISPATCH( &var ) = object;
+    IDispatch_AddRef( object );
+    for (i = 0; i < ARRAY_SIZE(webview->helpers) && !is_async; i++)
+    {
+        if (helper) helper->lpVtbl->Release( helper );
+        helper = NULL;
+        if (!webview->helpers[i] || FAILED(webview->helpers[i]->lpVtbl->QueryInterface( webview->helpers[i],
+                &IID_ICoreWebView2PrivateHostObjectHelper2, (void **)&helper ))) continue;
+        if (FAILED(helper->lpVtbl->IsAsyncMethod( helper, &var, member, count, &is_async ))) is_async = FALSE;
+    }
+    if (!is_async || webview->closed || !webview->controller || !(method = calloc( 1, sizeof(*method) )))
+    {
+        if (helper) helper->lpVtbl->Release( helper );
+        VariantClear( &var );
+        return FALSE;
+    }
+    method->iface.lpVtbl = &continuation_vtbl;
+    method->ref = 2;   /* one is the list's */
+    method->window = controller_message_window( webview->controller );
+    method->view = webview->view;
+    method->req = req;
+    CoCreateFreeThreadedMarshaler( (IUnknown *)&method->iface, &method->marshaler );
+    list_add_tail( &webview->running_methods, &method->entry );
+    /* it may end in here already */
+    hr = helper->lpVtbl->SetAsyncMethodContinuation( helper, &var, member, count, result, &method->iface );
+    TRACE( "%s goes on, request %u, %#lx\n", debugstr_w( member ), req, hr );
+    if (FAILED(hr)) method->iface.lpVtbl->Invoke( &method->iface, hr, NULL );
+    method->iface.lpVtbl->Release( &method->iface );
+    helper->lpVtbl->Release( helper );
+    VariantClear( &var );
+    return TRUE;
+}
 
 BOOL webview_is_method( struct webview *webview, IDispatch *object, const WCHAR *member )
 {
@@ -2552,6 +2769,7 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     LIST_FOR_EACH_ENTRY_SAFE( object, next_object, &webview->host_objects, struct host_object, entry )
         host_object_free( object );
     webview_drop_helpers( webview );
+    webview_drop_methods( webview );
     LIST_FOR_EACH_ENTRY_SAFE( filter, next_filter, &webview->resource_filters, struct resource_filter, entry )
     {
         free( filter->uri );
@@ -3845,6 +4063,7 @@ struct webview *webview_create( struct controller *controller, ICoreWebView2Envi
     list_init( &webview->favicon_requests );
     list_init( &webview->devtools_receivers );
     list_init( &webview->host_objects );
+    list_init( &webview->running_methods );
     list_init( &webview->resource_filters );
     event_list_init( &webview->navigation_starting );
     event_list_init( &webview->content_loading );

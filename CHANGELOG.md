@@ -4,6 +4,8 @@
 
 - A script the application runs with `ExecuteScript` has the rights of a click, as in Edge: a window it opens
   has `IsUserInitiated`, and it may show the page on the full screen. Scripts in iframes do not have them.
+- A page that calls a method of a .NET host object that returns a `Task` gets the result of the task, or its
+  error. Before, it got `null` at once.
 
 ## v0.5
 

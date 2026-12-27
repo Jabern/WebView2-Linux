@@ -394,7 +394,7 @@ static void sync_reply(int fd, const Msg& reply);
 
 static void sync_call_send(int fd, uint32_t view, uint32_t frame_id, const std::string& url, const std::string& object,
                            const std::string& member, const std::string& args) {
-  request_async(make_msg(WV2_HOST_OBJECT_CALL, view, 0, {object, member, args, std::to_string(frame_id), url}),
+  request_async(make_msg(WV2_HOST_OBJECT_CALL, view, 0, {object, member, args, std::to_string(frame_id), url, "1"}),
                 [fd](const Msg& reply) { sync_reply(fd, reply); });
 }
 
@@ -15786,7 +15786,7 @@ class Client : public CefClient,
     std::string args = CefWriteJSON(d->GetValue("a"), JSON_WRITER_DEFAULT).ToString();
     request_async(make_msg(WV2_HOST_OBJECT_CALL, view_, 0,
                            {d->GetString("o").ToString(), d->GetString("m").ToString(), args,
-                            std::to_string(frame_id), source}),
+                            std::to_string(frame_id), source, "0"}),
                   [view_id, id, context_id](const Msg& reply) {
                     std::string js = "window.__wv2 && window.__wv2.resolve(" + std::to_string(id) + "," +
                                      (reply.num(0) ? "true," + (reply.str(1).empty() ? std::string("null") : reply.str(1))

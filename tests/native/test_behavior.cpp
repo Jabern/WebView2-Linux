@@ -1002,6 +1002,132 @@ static void test_method_members(View& v)
     if (partial) partial->Release();
 }
 
+// A method with a Task goes on after it has returned: the .NET library tells so, and calls back with the result
+
+static const GUID IID_HostObjectHelper2 = {0xa791a659, 0x3ad9, 0x41c3, {0x9c, 0x7e, 0x76, 0x8f, 0xcc, 0x23, 0x36, 0x66}};
+static const GUID IID_MethodContinuation = {0xff1bbf9a, 0x37e0, 0x45f8, {0x88, 0xc5, 0x9d, 0xf6, 0xb5, 0xdd, 0x5f, 0x4c}};
+struct MethodContinuation : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(HRESULT error, VARIANT* result) = 0;
+};
+struct TaskHelper : HostObjectHelper {
+    struct Second : IUnknown {
+        TaskHelper* owner;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override { return owner->QueryInterface(iid, out); }
+        ULONG STDMETHODCALLTYPE AddRef() override { return owner->AddRef(); }
+        ULONG STDMETHODCALLTYPE Release() override { return owner->Release(); }
+        virtual HRESULT STDMETHODCALLTYPE IsAsyncMethod(VARIANT* var, LPCWSTR name, INT, BOOL* async) {
+            *async = V_DISPATCH(var) == owner->object && !wcscmp(name, L"Answer");
+            return S_OK;
+        }
+        virtual HRESULT STDMETHODCALLTYPE SetAsyncMethodContinuation(VARIANT*, LPCWSTR, INT count, VARIANT* result,
+                                                                     MethodContinuation* c) {
+            owner->started++; owner->count = count;
+            owner->token = V_VT(result) == VT_I4 ? V_I4(result) : 0;
+            c->AddRef();
+            if (owner->at_once) { VARIANT v; V_VT(&v) = VT_I4; V_I4(&v) = 5; c->Invoke(S_OK, &v); c->Release(); }
+            else owner->running.push_back(c);
+            return S_OK;
+        }
+    } second;
+    std::vector<MethodContinuation*> running;
+    int started = 0, count = 0, token = 0;
+    bool at_once = false;
+    TaskHelper() { second.owner = this; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!IsEqualIID(iid, IID_HostObjectHelper2)) return HostObjectHelper::QueryInterface(iid, out);
+        *out = &second; AddRef(); return S_OK;
+    }
+};
+
+static void test_running_methods(View& v)
+{
+    wprintf(L"== running methods ==\n");
+    HostObject* object = new HostObject();
+    static TaskHelper helper;
+    helper.object = object;
+    View w;
+    if (!create_view(w, L"running methods")) { check(false, L"running methods: a WebView"); return; }
+    WebViewPartial* partial = nullptr;
+    w.webview->QueryInterface(IID_WebViewPartial, (void**)&partial);
+    if (!partial) { check(false, L"running methods: the WebView takes a helper"); close_view(w); return; }
+    partial->AddHostObjectHelper(&helper);
+    partial->Release();
+    VARIANT var; VariantInit(&var); V_VT(&var) = VT_DISPATCH; V_DISPATCH(&var) = object;
+    w.webview->AddHostObjectToScript(L"task", &var);
+    navigate_to_string(w, L"<script>window.got = [];"
+        L"function start(name, ...a) { chrome.webview.hostObjects.task.Answer(...a).then((x) => got.push(name + ' ' + x), (e) => got.push(name + ' threw ' + e.message)); }</script>");
+    auto got = [&] { return exec(w, L"got.splice(0).join()"); };
+    auto start = [&](const wchar_t* js) { size_t n = helper.running.size(); exec(w, js); wait_until([&]{ return helper.running.size() > n; }, 5000); pump_ms(200); };
+    auto end = [&](HRESULT hr, VARIANT* value) {
+        MethodContinuation* c = helper.running.front(); helper.running.erase(helper.running.begin());
+        c->Invoke(hr, value); c->Release(); pump_ms(300);
+    };
+    VARIANT text; V_VT(&text) = VT_BSTR; V_BSTR(&text) = SysAllocString(L"late");
+
+    start(L"start('one', 1, 2); 1");
+    std::wstring r = got();
+    check(helper.started == 1 && helper.count == 2 && helper.token == 42 && r == L"\"\"",
+          L"running methods: the page waits for the end", r);
+    end(S_OK, &text); r = got();
+    check(r == L"\"one late\"", L"running methods: and gets the result", r);
+
+    start(L"start('a'); 1"); start(L"start('b'); 1");
+    std::swap(helper.running[0], helper.running[1]);
+    end(S_OK, &text); end(S_OK, nullptr); r = got();
+    check(r == L"\"b late,a null\"" || r == L"\"b late,a \"", L"running methods: two, the second ends first", r);
+
+    start(L"start('bad'); 1"); end(E_ACCESSDENIED, nullptr); r = got();
+    check(r.rfind(L"\"bad threw ", 0) == 0, L"running methods: one that fails", r);
+
+    start(L"start('thread'); 1");
+    MethodContinuation* c = helper.running.front(); helper.running.clear();
+    IUnknown* marshal = nullptr;
+    check(c->QueryInterface(IID_IAgileObject, (void**)&marshal) == S_OK, L"running methods: may end on any thread");
+    if (marshal) marshal->Release();
+    struct Job { MethodContinuation* c; VARIANT* value; } job = {c, &text};
+    HANDLE thread = CreateThread(nullptr, 0, [](void* arg) -> DWORD {
+        Job* j = (Job*)arg;
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        j->c->Invoke(S_OK, j->value); j->c->Invoke(E_FAIL, nullptr); j->c->Release();
+        CoUninitialize();
+        return 0; }, &job, 0, nullptr);
+    WaitForSingleObject(thread, 5000);
+    CloseHandle(thread);
+    pump_ms(300); r = got();
+    check(r == L"\"thread late\"", L"running methods: one that ends on another thread", r);
+
+    ChildObject* child = new ChildObject();
+    VARIANT returned; V_VT(&returned) = VT_DISPATCH; V_DISPATCH(&returned) = child;
+    start(L"chrome.webview.hostObjects.task.Answer().then(async (o) => got.push('object ' + await o.Answer())); 1");
+    end(S_OK, &returned); pump_ms(300); r = got();
+    child->Release();
+    check(r == L"\"object 42\"", L"running methods: with an object as the result", r);
+
+    helper.at_once = true;
+    exec(w, L"start('done'); 1"); pump_ms(500); r = got();
+    check(r == L"\"done 5\"", L"running methods: one that has ended already", r);
+    helper.at_once = false;
+
+    int before = helper.started;
+    r = exec(w, L"String(chrome.webview.hostObjects.sync.task.Answer())");
+    check(r == L"\"42\"" && helper.started == before, L"running methods: a synchronous proxy does not wait", r);
+
+    start(L"start('page'); 1");
+    navigate_to_string(w, L"<script>window.got = []</script>");
+    end(S_OK, &text); r = got();
+    check(r == L"\"\"", L"running methods: the page is gone", r);
+
+    start(L"chrome.webview.hostObjects.task.Answer(); 1");
+    close_view(w);
+    c = helper.running.empty() ? nullptr : helper.running.front(); helper.running.clear();
+    check(c && c->Invoke(S_OK, &text) == S_OK && c->Release() == 0, L"running methods: the WebView is gone");
+    VariantClear(&text);
+    pump_ms(200);
+    check(helper.ref == 1, L"running methods: the helper is let go", std::to_wstring(helper.ref));
+    object->Release();
+    check(exec(v, L"1") == L"1", L"running methods: another WebView works on");
+}
+
 // As in Edge, a script the application runs in the page counts as a click of the user, one in an iframe not
 
 static void test_script_gesture(View& v)
@@ -6232,6 +6358,7 @@ int wmain(int argc, wchar_t** argv)
         {L"json", test_json},
         {L"json_limits", test_json_limits},
         {L"method_members", test_method_members},
+        {L"running_methods", test_running_methods},
         {L"script_gesture", test_script_gesture},
         {L"returned_objects", test_returned_objects},
         {L"script_dialogs", test_script_dialogs},

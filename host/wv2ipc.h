@@ -23,7 +23,7 @@
 /* The commands of context menu items an application makes are above this one, and above Chromium's */
 #define APP_MENU_COMMAND_FIRST 60000
 
-#define WV2_PROTOCOL_VERSION 9
+#define WV2_PROTOCOL_VERSION 10
 
 enum wv2_msg
 {
@@ -100,7 +100,8 @@ enum wv2_msg
     WV2_HISTORY_CHANGED,    /* can go back, can go forward, there was a navigation */
     WV2_TITLE_CHANGED,      /* title */
     WV2_SCRIPT_RESULT,      /* req; ok, JSON result or error message */
-    WV2_HOST_OBJECT_CALL,   /* req; object, member, JSON array of arguments, frame id, frame origin
+    WV2_HOST_OBJECT_CALL,   /* req; object, member, JSON array of arguments, frame id, frame origin,
+                               1 if the page is blocked until the answer
                                -> WV2_HOST_OBJECT_RESULT */
     WV2_RESOURCE_REQUEST,   /* req; url, method, headers, resource context, has a body, body -> WV2_REPLY: 1, status, reason,
                                headers, body or 0[, url, method, headers, the application set a body, body] */

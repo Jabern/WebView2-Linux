@@ -364,6 +364,11 @@ BOOL controller_accelerator_key( struct controller *controller, const struct msg
 
 static void controller_message_dispatch( struct controller *controller, struct msg *msg );
 
+HWND controller_message_window( struct controller *controller )
+{
+    return controller->message_window;
+}
+
 /* A message for the controller or its WebView. The application may release its last
  * reference in an event handler: the controller (and the WebView it holds) stays until the
  * message is handled, with the reference the message window took. */

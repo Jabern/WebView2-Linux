@@ -121,6 +121,8 @@ BOOL json_valid( const char *utf8 );
 void host_reply_default( struct host *host, const struct msg *msg );
 /* posted by the loader to a controller's message window once it is closed */
 #define WV2_LOADER_CLOSED 0x7ffe
+/* the same, once a method of the application that went on has ended */
+#define WV2_LOADER_METHOD_ENDED 0x7ffd
 
 /* A posted message carrying a struct msg for a window of ours. */
 #define WM_WV2_MESSAGE (WM_APP + 0x7a2)
@@ -428,7 +430,14 @@ void web_resource_response_write( ICoreWebView2WebResourceResponse *response, st
 
 /* host objects, hostobj.c */
 HRESULT host_object_call( IDispatch *object, const char *member, const char *args_json, struct webview *webview,
-                          UINT32 frame_id, UINT *functions, char **result_json, char **error );
+                          UINT32 frame_id, UINT req, UINT *functions, char **result_json, char **error );
+HWND controller_message_window( struct controller *controller );
+/* What a page gets for a value, as JSON; and for an error */
+char *host_object_value( VARIANT *value, struct webview *webview );
+char *host_object_error( HRESULT hr, BSTR description );
+/* Whether a method that was called goes on, and the answer to the page's request comes once it ends */
+BOOL webview_await_method( struct webview *webview, IDispatch *object, const WCHAR *member, UINT count,
+                           VARIANT *result, UINT req );
 void release_page_functions( struct webview *webview, UINT32 frame_id, const char *args_json, UINT skip );
 /* the host connection and view of a WebView, with a reference on the host */
 void webview_connection( struct webview *webview, struct host **host, UINT *view );
