@@ -2268,6 +2268,13 @@ static DWORD WINAPI frame_connection_thread(void* param)
     else if (is("/external")) frame_server_answer(c, "302 Found", "Location: wv2probe:redirected\r\n", "");
     else if (is("/to-worker")) frame_server_answer(c, "302 Found",
         "Location: " + server->to_worker + "\r\n", "");
+    else if (is("/blocked")) frame_server_answer(c, "200 OK", html,   // ready once /slow.js is there, and loads on then
+        "<title>blocked</title><script src='/slow.js'></script><script>new Image().src = '/slow.png'</script>");
+    else if (is("/later-nothing")) { Sleep(1500); frame_server_answer(c, "204 No Content", "", ""); }
+    else if (is("/later-download")) {
+        Sleep(1500);
+        frame_server_answer(c, "200 OK", "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=wv2-test.bin\r\n", "x");
+    }
     else if (is("/nothing")) frame_server_answer(c, "204 No Content", "", "");
     else if (is("/late")) {
         frame_server_answer(c, "200 OK", html, "<title>late</title><p>x");
@@ -2900,6 +2907,97 @@ static void test_frame_replaced_late(View& v)
             check(host_log_lines("frame_nav_came ") - met >= 1, (what + L"pages came after they were replaced").c_str());
         check(odd.empty(), (what + L"events come once, in their order").c_str(), odd);
     }
+    frame->Release();
+    closesocket(server.listener);
+}
+
+// An iframe's page is loading, and the iframe goes to something that comes to nothing. The page stays, and has
+// all its events, also if it gets ready while the other navigation is on its way.
+static void test_frame_replaced_by_nothing(View& v)
+{
+    static FrameServer server;
+    if (!frame_server_start(server)) { check(false, L"iframe replaced by nothing: local server starts"); return; }
+    const std::wstring port = L":" + std::to_wstring(server.port);
+    ICoreWebView2_4* wv4 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_4, (void**)&wv4);
+    if (!wv4) { check(false, L"iframe replaced by nothing: ICoreWebView2_4"); return; }
+    static std::vector<UINT64> ids;
+    static std::wstring record;
+    static ICoreWebView2Frame2* frame;
+    frame = nullptr;
+    static auto number = [](UINT64 id) {
+        for (size_t i = 0; i < ids.size(); i++) if (ids[i] == id) return std::to_wstring(i + 1);
+        ids.push_back(id);
+        return std::to_wstring(ids.size());
+    };
+    EventRegistrationToken created, download, t;
+    wv4->add_DownloadStarting(Handler<ICoreWebView2DownloadStartingEventHandler>(   // nothing is to be saved
+        [](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) {
+            args->put_Cancel(TRUE); args->put_Handled(TRUE); return S_OK;
+        }), &download);
+    wv4->add_FrameCreated(Handler<ICoreWebView2FrameCreatedEventHandler>(
+        [](ICoreWebView2*, ICoreWebView2FrameCreatedEventArgs* args) {
+            ICoreWebView2Frame* f = nullptr;
+            args->get_Frame(&f);
+            if (f && !frame) f->QueryInterface(IID_ICoreWebView2Frame2, (void**)&frame);
+            if (f) f->Release();
+            return S_OK;
+        }), &created);
+    server.page = "<iframe id=f src='/a'></iframe>";
+    navigate(v, L"http://127.0.0.1" + port + L"/page", 30000);
+    wait_until([] { return frame != nullptr; }, 5000);
+    pump_ms(500);
+    if (!frame) { check(false, L"iframe replaced by nothing: the iframe"); wv4->Release(); closesocket(server.listener); return; }
+    frame->add_NavigationStarting(Handler<ICoreWebView2FrameNavigationStartingEventHandler>(
+        [](ICoreWebView2Frame*, ICoreWebView2NavigationStartingEventArgs* args) {
+            LPWSTR text = nullptr; UINT64 id = 0;
+            args->get_Uri(&text); args->get_NavigationId(&id);
+            if (take_str(text).find(L"/cancel") != std::wstring::npos) args->put_Cancel(TRUE);
+            record += L"S" + number(id) + L" "; return S_OK;
+        }), &t);
+    frame->add_ContentLoading(Handler<ICoreWebView2FrameContentLoadingEventHandler>(
+        [](ICoreWebView2Frame*, ICoreWebView2ContentLoadingEventArgs* args) {
+            UINT64 id = 0; args->get_NavigationId(&id); record += L"L" + number(id) + L" "; return S_OK;
+        }), &t);
+    frame->add_DOMContentLoaded(Handler<ICoreWebView2FrameDOMContentLoadedEventHandler>(
+        [](ICoreWebView2Frame*, ICoreWebView2DOMContentLoadedEventArgs* args) {
+            UINT64 id = 0; args->get_NavigationId(&id); record += L"D" + number(id) + L" "; return S_OK;
+        }), &t);
+    frame->add_NavigationCompleted(Handler<ICoreWebView2FrameNavigationCompletedEventHandler>(
+        [](ICoreWebView2Frame*, ICoreWebView2NavigationCompletedEventArgs* args) {
+            UINT64 id = 0; BOOL ok = FALSE;
+            args->get_NavigationId(&id); args->get_IsSuccess(&ok);
+            record += L"C" + number(id) + (ok ? L"+ " : L"- "); return S_OK;
+        }), &t);
+    auto go = [&](const std::wstring& url) { exec(v, L"document.getElementById('f').src = '" + url + L"'; 1"); };
+    for (const wchar_t* page : {L"127.0.0.1", L"localhost"}) for (const wchar_t* next : {L"127.0.0.1", L"localhost"})
+    for (const wchar_t* what : {L"/later-nothing", L"/later-download", L"/cancel"}) {
+        const std::wstring name = std::wstring(L"iframe replaced by nothing: ") + page + L", then " + next + what;
+        go(std::wstring(L"http://") + page + port + L"/a"); pump_ms(500);
+        ids.clear(); record.clear();
+        go(std::wstring(L"http://") + page + port + L"/blocked");
+        wait_until([] { return record.find(L"L1") != std::wstring::npos; }, 5000); pump_ms(300);
+        check(record == L"S1 L1 ", (name + L": the page has begun").c_str(), record);
+        go(std::wstring(L"http://") + next + port + what);
+        wait_until([] { return record.find(L"S2") != std::wstring::npos; }, 3000); pump_ms(500);
+        const bool under_way = record.find(L"C2") == std::wstring::npos;
+        server.release();   // the page gets ready now
+        wait_until([] { return record.find(L"D1") != std::wstring::npos; }, 700);
+        const std::wstring ready = record;
+        // In the process of the page around it, Chromium ends the loading page before it goes on, as in Edge
+        // (which does not raise DOMContentLoaded then).
+        const bool ended = std::wstring(page) == L"127.0.0.1";
+        if (!ended) check(ready.find(L"D1") != std::wstring::npos && ready.find(L"C1") == std::wstring::npos,
+              (name + L": DOMContentLoaded at once").c_str(), ready + (under_way ? L"(the other was under way)" : L""));
+        wait_until([] { return record.find(L"C2") != std::wstring::npos; }, 4000); pump_ms(300);
+        server.release();   // its picture
+        wait_until([] { return record.find(L"C1") != std::wstring::npos; }, 3000); pump_ms(500);
+        const bool cancel = std::wstring(what) == L"/cancel";
+        check(record == (ended ? L"S1 L1 D1 C1+ S2 C2- " : cancel ? L"S1 L1 S2 C2- D1 C1+ " : L"S1 L1 S2 D1 C2- C1+ "), (name + L": all events, once").c_str(), record);
+    }
+    wv4->remove_FrameCreated(created);
+    wv4->remove_DownloadStarting(download);
+    wv4->Release();
     frame->Release();
     closesocket(server.listener);
 }
@@ -6739,6 +6837,7 @@ int wmain(int argc, wchar_t** argv)
         {L"frame_navigation_events", test_frame_navigation_events},
         {L"frame_navigation_pairs", test_frame_navigation_pairs},
         {L"frame_replaced_late", test_frame_replaced_late},
+        {L"frame_replaced_by_nothing", test_frame_replaced_by_nothing},
         {L"frame_cancel_page_loads", test_frame_cancel_page_loads},
         {L"cancel_worker_page", test_cancel_worker_page},
         {L"navigation_waits", test_navigation_waits},
