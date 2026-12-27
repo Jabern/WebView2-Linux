@@ -7559,6 +7559,7 @@ static void extension_navigate_view_later(uint32_t view_id, std::string url) {
     it->second->hidden_initial_url = url;
     it->second->hidden_navigate_pending = false;
   }
+  it->second->history_steps = 0;
   CefRefPtr<CefFrame> frame = it->second->browser->GetMainFrame();
   if (frame) frame->LoadURL(map_file_url(url));
 }
@@ -14300,7 +14301,8 @@ class Client : public CefClient,
   void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool loading, bool, bool) override {
     View* v = view();
     if (!v) return;
-    if (!loading && history_place(v).second > 1) history_begin(v);   // an error page: nothing else tells of it
+    if (loading) return;   // the place would be the one GoBack goes to, which is not shown yet
+    if (history_place(v).second > 1) history_begin(v);   // an error page: nothing else tells of it
     history_report(v);
   }
   void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
@@ -14359,6 +14361,7 @@ class Client : public CefClient,
       hlog("load_start view=%u id=%llu", view_, (unsigned long long)v->nav_current);
       history_begin(v);
       send_msg(make_msg(WV2_CONTENT_LOADING, view_, 0, {"0", std::to_string(v->nav_current)}));
+      history_report(v);
       if (v->browser) zoom_new_page(v);
     }
   }

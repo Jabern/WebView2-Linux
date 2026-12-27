@@ -737,6 +737,28 @@ static void test_history_and_close(View&)
     check(wait_until([&]{ return !can(false) && can(true); }, 2000), L"history: only forward from there");
     exec(app, L"location.hash = '#x'; 1", 4000);
     check(wait_until([&]{ return can(false) && !can(true); }, 2000), L"history: back is possible after a fragment");
+    // what the application hears of it, in order
+    static std::wstring heard;
+    static bool refuse;
+    heard.clear(); refuse = false;
+    EventRegistrationToken t1, t2;
+    app.webview->add_NavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) {
+            heard += L"S"; if (refuse) args->put_Cancel(TRUE); return S_OK;
+        }), &t1);
+    app.webview->add_HistoryChanged(Handler<ICoreWebView2HistoryChangedEventHandler>(
+        [&](ICoreWebView2*, IUnknown*) { heard += L"H"; return S_OK; }), &t2);
+    navigate(app, L"https://nav.test/other");
+    navigate(app, L"https://nav.test/last");
+    heard.clear();
+    app.webview->GoBack();
+    wait_until([&]{ return at() == L"https://nav.test/other"; }, 3000);
+    pump_ms(700);
+    check(heard == L"SH", L"history: HistoryChanged after NavigationStarting of GoBack", heard);
+    heard.clear(); refuse = true;
+    app.webview->GoBack();
+    pump_ms(1500);
+    check(heard == L"S" && at() == L"https://nav.test/other", L"history: none for a GoBack that is cancelled", heard);
     close_view(app);
 
     View e;
