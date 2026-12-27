@@ -10,7 +10,8 @@
   `TargetCompatibleBrowserVersion`. With an older one it still
   gets `null` at once, see [known issues](docs/known-issues.md).
 - A page that arrived just after the application had gone to another one got the `NavigationId` of that other
-  one, which then had the wrong events. Each page has the events of its own navigation now.
+  one, which then had the wrong events. Each page has the events of its own navigation now. With an iframe,
+  such a page was reported as cancelled, and then as another navigation.
 - The title of a page without one is its address, as in Edge, and `DocumentTitleChanged` tells of it before
   `NavigationCompleted`; with `NavigateToString` it is `about:blank`. For a page shown again by `GoBack` it
   comes before `DOMContentLoaded`.

@@ -2797,6 +2797,88 @@ static void test_frame_navigation_pairs(View& v)
     closesocket(server.listener);
 }
 
+// The same as test_replaced_late for an iframe: a page that comes just after the iframe went on to
+// another one has the events of its own navigation.
+static void test_frame_replaced_late(View& v)
+{
+    static FrameServer server;
+    if (!frame_server_start(server)) { check(false, L"iframe replaced late: local server starts"); return; }
+    const std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port);
+    ICoreWebView2_4* wv4 = nullptr;
+    v.webview->QueryInterface(IID_ICoreWebView2_4, (void**)&wv4);
+    if (!wv4) { check(false, L"iframe replaced late: ICoreWebView2_4"); return; }
+    std::map<UINT64, std::wstring> events, uris;
+    UINT64 shown = 0;
+    ICoreWebView2Frame2* frame = nullptr;
+    EventRegistrationToken token, t;
+    wv4->add_FrameCreated(Handler<ICoreWebView2FrameCreatedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2FrameCreatedEventArgs* args) {
+            ICoreWebView2Frame* f = nullptr;
+            args->get_Frame(&f);
+            if (f && !frame) f->QueryInterface(IID_ICoreWebView2Frame2, (void**)&frame);
+            if (f) f->Release();
+            return S_OK;
+        }), &token);
+    server.page = "<iframe id=f src='/a'></iframe>";
+    navigate(v, base + L"/page", 5000);
+    wait_until([&] { return frame != nullptr; }, 3000);
+    pump_ms(500);
+    wv4->remove_FrameCreated(token);
+    wv4->Release();
+    if (!frame) { check(false, L"iframe replaced late: the iframe"); closesocket(server.listener); return; }
+    frame->add_NavigationStarting(Handler<ICoreWebView2FrameNavigationStartingEventHandler>(
+        [&](ICoreWebView2Frame*, ICoreWebView2NavigationStartingEventArgs* args) {
+            LPWSTR text = nullptr; UINT64 id = 0;
+            args->get_Uri(&text); args->get_NavigationId(&id);
+            uris[id] = take_str(text); events[id] += L"S"; return S_OK;
+        }), &t);
+    frame->add_ContentLoading(Handler<ICoreWebView2FrameContentLoadingEventHandler>(
+        [&](ICoreWebView2Frame*, ICoreWebView2ContentLoadingEventArgs* args) {
+            UINT64 id = 0; args->get_NavigationId(&id); events[id] += L"L"; shown = id; return S_OK;
+        }), &t);
+    frame->add_DOMContentLoaded(Handler<ICoreWebView2FrameDOMContentLoadedEventHandler>(
+        [&](ICoreWebView2Frame*, ICoreWebView2DOMContentLoadedEventArgs* args) {
+            UINT64 id = 0; args->get_NavigationId(&id); events[id] += id == shown ? L"D" : L"d"; return S_OK;
+        }), &t);
+    frame->add_NavigationCompleted(Handler<ICoreWebView2FrameNavigationCompletedEventHandler>(
+        [&](ICoreWebView2Frame*, ICoreWebView2NavigationCompletedEventArgs* args) {
+            UINT64 id = 0; args->get_NavigationId(&id); events[id] += L"C"; return S_OK;
+        }), &t);
+    // The page changes the iframe itself, at any moment from before the answer until the page is there; the
+    // second time to another site, whose pages are in a process of their own. (Of those Chromium takes only
+    // some 200 in a short time, and it can drop one while it starts that process.)
+    for (const wchar_t* host : {L"127.0.0.1", L"localhost"}) {
+        const std::wstring what = std::wstring(L"iframe replaced late, ") + host + L": ";
+        const std::wstring late = std::wstring(L"http://") + host + L":" + std::to_wstring(server.port) + L"/late?iframe";
+        events.clear(); uris.clear();
+        exec(v, L"(async () => { const f = document.getElementById('f'); for (let i = 0; i < 180; i++) {"
+                L" f.src = '" + late + L"' + i; const end = performance.now() + (i * 7 % 40) / 2;"
+                L" while (performance.now() < end) await new Promise(r => { const c = new MessageChannel;"
+                L" c.port1.onmessage = r; c.port2.postMessage(0); }); } })(); 1");
+        wait_until([&] { return !uris.empty() && uris.rbegin()->second == late + L"179" && events.rbegin()->second.back() == L'C'; }, 30000);
+        pump_ms(500);
+        std::map<std::wstring, int> kinds;
+        std::set<std::wstring> pages;
+        for (const auto& u : uris) pages.insert(u.second);
+        for (const auto& e : events) {
+            kinds[e.second]++;
+            if (e.second != L"SLDC" && e.second != L"SLC" && e.second != L"SC")
+                wprintf(L"  %ls: id %llu %ls\n", e.second.c_str(), e.first, uris[e.first].c_str());
+        }
+        std::wstring odd, all;
+        for (const auto& k : kinds) {
+            all += k.first + L" " + std::to_wstring(k.second) + L"  ";
+            if (k.first != L"SLDC" && k.first != L"SLC" && k.first != L"SC") odd += k.first + L" ";
+        }
+        wprintf(L"  %ls\n", all.c_str());
+        check(pages.size() >= 175 && uris.size() == pages.size(), (what + L"each starts once").c_str(),
+              std::to_wstring(uris.size()) + L" for " + std::to_wstring(pages.size()) + L" pages");
+        check(odd.empty(), (what + L"events come once, in their order").c_str(), odd);
+    }
+    frame->Release();
+    closesocket(server.listener);
+}
+
 // ---------------------------------------------------------------------------
 // A NavigationStarting handler that pumps messages for a while (a dialog of the application):
 // nothing completes on its thread meanwhile, and the browser goes on for the others
@@ -6631,6 +6713,7 @@ int wmain(int argc, wchar_t** argv)
         {L"release_in_handler", test_release_in_handler},
         {L"frame_navigation_events", test_frame_navigation_events},
         {L"frame_navigation_pairs", test_frame_navigation_pairs},
+        {L"frame_replaced_late", test_frame_replaced_late},
         {L"frame_cancel_page_loads", test_frame_cancel_page_loads},
         {L"cancel_worker_page", test_cancel_worker_page},
         {L"navigation_waits", test_navigation_waits},

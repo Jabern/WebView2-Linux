@@ -815,7 +815,8 @@ struct View {
   // not begun to load, and the one whose page loads now
   struct FrameNav {
     uint64_t pending = 0, current = 0;
-    std::string pending_url, current_url;
+    uint64_t coming = 0;            // as View::nav_coming
+    std::string pending_url, current_url, coming_url;
   };
   std::map<uint32_t, FrameNav> frame_navs;
   struct ExtensionState {
@@ -14392,14 +14393,23 @@ class Client : public CefClient,
     error_page_shown(v);
     history_report(v);
     // Nothing is on its way any more. A navigation that is still open got no end from Chromium.
-    if (!v->nav_coming && !v->nav_pending) return;
+    std::map<uint32_t, uint64_t> frames;
+    for (const auto& f : v->frame_navs) if (f.second.coming) frames[f.first] = f.second.coming;
+    if (!v->nav_coming && !v->nav_pending && frames.empty()) return;
     CefRefPtr<Client> self(this);
-    CefPostDelayedTask(TID_UI, base::BindOnce([](CefRefPtr<Client> self, uint64_t coming, uint64_t pending) {
+    CefPostDelayedTask(TID_UI, base::BindOnce([](CefRefPtr<Client> self, uint64_t coming, uint64_t pending,
+                                                    std::map<uint32_t, uint64_t> frames) {
       View* v = self->view();
       if (!v || !v->browser || v->browser->IsLoading()) return;
       if (coming && v->nav_coming == coming) { hlog("nav_lost id=%llu", (unsigned long long)coming); self->coming_gone(v); }
       if (pending && v->nav_pending == pending) { hlog("nav_lost id=%llu", (unsigned long long)pending); self->navigation_aborted(v); }
-    }, self, v->nav_coming, v->nav_pending), 1000);
+      for (const auto& f : frames) {
+        auto it = v->frame_navs.find(f.first);
+        if (it == v->frame_navs.end() || it->second.coming != f.second) continue;
+        hlog("frame_nav_lost frame=%u id=%llu", f.first, (unsigned long long)f.second);
+        self->frame_coming_gone(f.first, it->second);
+      }
+    }, self, v->nav_coming, v->nav_pending, frames), 1000);
   }
   void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
     View* v = view();
@@ -14433,7 +14443,11 @@ class Client : public CefClient,
           if (nav.current) frame_nav_complete(it->second, nav.current, false, ERR_CONNECTION_ABORTED);
           // CEF does not announce some navigations, those to about: addresses: tell the
           // application now, too late for it to cancel. One announced before stays pending.
-          if (!nav.pending || (url.rfind("about:", 0) == 0 && url != nav.pending_url)) {
+          const bool about = url.rfind("about:", 0) == 0;
+          if (nav.coming && !(about && url != nav.coming_url) && same_page(url, nav.coming_url)) {
+            nav.current = nav.coming;
+            nav.coming = 0;
+          } else if (!nav.pending || (about && url != nav.pending_url)) {
             nav.current = ++v->nav_next;
             hlog("frame_nav_late view=%u frame=%u id=%llu url=%s", view_, it->second,
                  (unsigned long long)nav.current, url.c_str());
@@ -14441,6 +14455,7 @@ class Client : public CefClient,
                               {std::to_string(it->second), unmap_file_url(url), "0", "0",
                                std::to_string(nav.current)}));
           } else {
+            frame_coming_gone(it->second, nav);
             nav.current = nav.pending;
             nav.pending = 0;
           }
@@ -14502,16 +14517,25 @@ class Client : public CefClient,
     send_msg(make_msg(WV2_FRAME_NAVIGATION_COMPLETED, view_, 0,
                       {std::to_string(frame), ok ? "1" : "0", std::to_string(status), std::to_string(id)}));
   }
+  // The page of coming does not come after all
+  void frame_coming_gone(uint32_t frame, View::FrameNav& nav) {
+    uint64_t id = nav.coming;
+    nav.coming = 0;
+    if (id) frame_nav_complete(frame, id, false, ERR_CONNECTION_ABORTED);
+  }
   // The navigations of a frame that is gone
   void frame_navs_end(View* v, uint32_t frame) {
     auto it = v->frame_navs.find(frame);
     if (it == v->frame_navs.end()) return;
     if (it->second.current) frame_nav_complete(frame, it->second.current, false, ERR_CONNECTION_ABORTED);
+    frame_coming_gone(frame, it->second);
     if (it->second.pending) frame_nav_complete(frame, it->second.pending, false, ERR_CONNECTION_ABORTED);
     v->frame_navs.erase(it);
   }
   void frame_dom_loaded(View* v, uint32_t frame) {
     auto it = v->frame_navs.find(frame);
+    // of a page whose navigation has ended, by another one: that one must not get the event
+    if (it != v->frame_navs.end() && !it->second.current) return;
     send_msg(make_msg(WV2_FRAME_DOM_CONTENT_LOADED, view_, 0,
                       {std::to_string(frame), std::to_string(it != v->frame_navs.end() ? it->second.current : 0)}));
   }
@@ -14642,6 +14666,7 @@ class Client : public CefClient,
         if (nit == v->frame_navs.end()) return;
         View::FrameNav& nav = nit->second;
         uint64_t* id = nav.pending && url == nav.pending_url ? &nav.pending
+                     : nav.coming && url == nav.coming_url ? &nav.coming
                      : nav.current && url == nav.current_url ? &nav.current : nullptr;
         if (!id) return;  // one the application cancelled: completed already
         // the end of the request can be here before navigation_answered is
@@ -14684,6 +14709,15 @@ class Client : public CefClient,
       if (it == v->frame_ids.end()) return;
       v->frame_load_failed.insert(it->second);
       View::FrameNav& nav = v->frame_navs[it->second];
+      if (nav.coming && failed_url.ToString() == nav.coming_url && failed_url.ToString() != nav.pending_url) {
+        // the error page is of this one, and the navigation after it goes on
+        if (nav.current) frame_nav_complete(it->second, nav.current, false, ERR_CONNECTION_ABORTED);
+        uint64_t failed = nav.coming;
+        nav.coming = nav.current = 0;
+        frame_nav_complete(it->second, failed, false, error);
+        return;
+      }
+      frame_coming_gone(it->second, nav);
       uint64_t id = nav.pending ? nav.pending : nav.current;
       if (nav.pending && nav.current)  // the page that was still loading is replaced by an error page
         frame_nav_complete(it->second, nav.current, false, ERR_CONNECTION_ABORTED);
@@ -14825,7 +14859,12 @@ class Client : public CefClient,
       View::FrameNav& nav = v->frame_navs[fid];
       uint64_t id = nav.pending;
       if (!is_redirect || !id) {
-        if (id) frame_nav_complete(fid, id, false, ERR_CONNECTION_ABORTED);  // replaced before it began
+        if (id) {   // replaced, and Chromium did not give it up: its page comes, as for the main frame
+          frame_coming_gone(fid, nav);
+          nav.coming = id;
+          nav.coming_url = nav.pending_url;
+          hlog("frame_nav_coming view=%u frame=%u id=%llu", view_, fid, (unsigned long long)id);
+        }
         id = ++v->nav_next;
       }
       nav.pending = id;
