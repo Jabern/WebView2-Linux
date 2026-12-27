@@ -2622,7 +2622,11 @@ static std::string bootstrap_script(const View* view) {
   const memberOf = (value, k) => (value === null || value === undefined) ? undefined : value[k];
   // a member as it is read: the application's object tells that it is a method, which gives a function
   const isMethod = (v) => !!v && typeof v === 'object' && v.__wv2_method__ === true;
-  const read = (o, m) => call(o, GET + m, []).then((v) => isMethod(v) ? ((...a) => call(o, m, toArgs(a))).bind() : v);
+  // names the proxy p in a function of its object, which the page may have no other proxy of: while there is
+  // one, the application's object stays (see returned)
+  const holding = (p, r) => r;
+  const read = (o, m, p) => call(o, GET + m, []).then((v) =>
+    isMethod(v) ? ((...a) => holding(p, call(o, m, toArgs(a)))).bind() : v);
   // a member reached through a promise of its owner
   const chained = (owner, k) => new Proxy(function() {}, {
     get: (t, m) => {
@@ -2636,25 +2640,25 @@ static std::string bootstrap_script(const View* view) {
       return f(...a);
     }),
   });
-  const memberProxy = (o, m) => new Proxy(function() {}, {
+  const memberProxy = (o, m, p) => new Proxy(function() {}, {
     get: (t, k) => {
-      if (k === 'then') { const p = read(o, m); return p.then.bind(p); }
+      if (k === 'then') { const r = read(o, m, p); return r.then.bind(r); }
       if (typeof k !== 'string' || isLocal(k)) return Reflect.get(t, k);
-      return chained(read(o, m), k);
+      return chained(read(o, m, p), k);
     },
     set: (t, k, v) => {
       if (typeof k !== 'string' || isLocal(k)) return Reflect.set(t, k, v);
       call(o, GET + m, []).then((owner) => { if (owner) owner[k] = v; }).catch(() => {});
       return true;
     },
-    apply: (t, self, a) => call(o, m, toArgs(a)),
+    apply: (t, self, a) => holding(p, call(o, m, toArgs(a))),
   });
   const proxyFor = (o) => remember(o, new Proxy(function() {}, {
-    get: (t, m) => {
+    get: (t, m, p) => {
       if (m === 'then' || typeof m !== 'string') return undefined;
       if (isLocal(m)) return Reflect.get(t, m);
-      if (options.defaultSyncProxy && syncCall) return syncMember(o, m);
-      return memberProxy(o, m);
+      if (options.defaultSyncProxy && syncCall) return syncMember(o, m, p);
+      return memberProxy(o, m, p);
     },
     set: (t, m, v) => {
       if (typeof m !== 'string') return false;
@@ -2671,10 +2675,10 @@ static std::string bootstrap_script(const View* view) {
     if (!r.ok) throw new Error(r.v);
     return revive(r.v, true);
   };
-  const syncMember = (o, m) => {
+  const syncMember = (o, m, p) => {
     const r = JSON.parse(syncCall(viewId, o, GET + m, '[]'));
     if (!r.ok) throw new Error(r.v);
-    return isMethod(r.v) ? ((...a) => syncInvoke(o, m, a)).bind() : revive(r.v, true);
+    return isMethod(r.v) ? ((...a) => holding(p, syncInvoke(o, m, a))).bind() : revive(r.v, true);
   };
   const remember = (o, p) => { proxyNames.set(p, o); return p; };
   // an object the application returned ("@" name) stays alive in the application while the
@@ -2697,8 +2701,8 @@ static std::string bootstrap_script(const View* view) {
     return p;
   };
   const syncProxyFor = (o) => remember(o, new Proxy(function() {}, {
-    get: (t, m) => (m === 'then' || typeof m !== 'string') ? undefined
-                 : isLocal(m) ? Reflect.get(t, m) : syncMember(o, m),
+    get: (t, m, p) => (m === 'then' || typeof m !== 'string') ? undefined
+                 : isLocal(m) ? Reflect.get(t, m) : syncMember(o, m, p),
     set: (t, m, v) => { if (typeof m !== 'string') return false; syncInvoke(o, SET + m, [v]); return true; },
   }));
   const revive = (v, sync) => {

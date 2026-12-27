@@ -121,6 +121,12 @@ class ChildObject : public HostObject {
 public:
     ChildObject() { InterlockedIncrement(&g_children_alive); }
     ~ChildObject() { InterlockedDecrement(&g_children_alive); }
+    // Answer is a method: it cannot be read
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID iid, LCID lcid, WORD flags, DISPPARAMS* params,
+                                    VARIANT* result, EXCEPINFO* excep, UINT* err) override {
+        if (flags == DISPATCH_PROPERTYGET) return DISP_E_MEMBERNOTFOUND;
+        return HostObject::Invoke(id, iid, lcid, flags, params, result, excep, err);
+    }
 };
 class FactoryObject : public HostObject {
 public:
@@ -132,9 +138,9 @@ public:
         if (!wcscmp(names[0], L"Kept")) { ids[0] = 3; return S_OK; }
         return DISP_E_UNKNOWNNAME;
     }
-    HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD, DISPPARAMS*,
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS*,
                                     VARIANT* result, EXCEPINFO*, UINT*) override {
-        if (id != 2 && id != 3) return DISP_E_MEMBERNOTFOUND;
+        if ((id != 2 && id != 3) || flags == DISPATCH_PROPERTYGET) return DISP_E_MEMBERNOTFOUND;
         if (!result) return S_OK;
         VariantInit(result);
         V_VT(result) = VT_DISPATCH;
@@ -971,6 +977,17 @@ static void test_returned_objects(View& v)
                       L" const k = await chrome.webview.hostObjects.factory.Kept();"
                       L" window.__r = 'ok ' + (await window.k4.Answer()) + ' ' + (await k.Answer()); })()");
     check(r == L"\"ok 42 42\"", L"returned objects: an object returned again while let go still works", r);
+    // a function read from an object keeps it, though the page has no proxy of it any more
+    r = exec_async(v, L"(async () => { const h = chrome.webview.hostObjects; window.f = await (await h.factory.Make()).Answer;"
+                      L" window.g = h.sync.factory.Make().Answer; window.m = (await h.factory.Make()).Answer; window.__r = typeof f + typeof g; })()");
+    check(r == L"\"functionfunction\"", L"returned objects: the page reads their method", r);
+    for (int i = 0; i < 10; i++) {
+        exec(v, L"(() => { let a = []; for (let i = 0; i < 200000; i++) a.push({i}); return a.length; })()");
+        pump_ms(200);
+    }
+    r = exec_async(v, L"(async () => { const t = async (f) => { try { return await f(); } catch (e) { return e.message; } };"
+                      L" window.__r = await t(f) + ' ' + await t(g) + ' ' + await t(m); })()");
+    check(r == L"\"42 42 42\"", L"returned objects: a function keeps its object", r);
     // a new document holds none of them
     check(navigate_to_string(v, L"<html><body>next document</body></html>"), L"returned objects: next page loads");
     check(wait_until([&]{ return g_children_alive == before + 1; }, 5000),
@@ -1465,6 +1482,11 @@ static void test_error_records(View& v)
     check(got == L"\"function 42\"", L"error records: reading a method gives a function", got);
     got = exec(v, L"(() => { const f = chrome.webview.hostObjects.sync.failing.Answer; return typeof f + ' ' + f(1); })()");
     check(got == L"\"function 42\"", L"error records: so does a synchronous proxy", got);
+    for (HRESULT refusal : {DISP_E_MEMBERNOTFOUND, DISP_E_BADPARAMCOUNT}) {
+        object->refusal = refusal;
+        got = exec(v, L"typeof chrome.webview.hostObjects.sync.failing.Answer");
+        check(got == L"\"function\"", L"error records: also with another refusal", got);
+    }
     object->refusal = DISP_E_TYPEMISMATCH;
     got = exec_async(v, L"(async () => { try { return typeof await chrome.webview.hostObjects.failing.Answer; } catch (e) { return 'threw'; } })().then((x) => window.__r = x);");
     check(got == L"\"threw\"", L"error records: a property that fails throws", got);
@@ -1507,7 +1529,7 @@ static void test_error_records(View& v)
         left = take_error_record();
         check(called && left.empty(), L"error records: none left by a handler inside a call", left);
         wv14->Release();
-    }
+    } else check(false, L"error records: ICoreWebView2_14 is there");
     v.webview->remove_WebMessageReceived(token);
     v.webview->RemoveHostObjectFromScript(L"failing");
     object->Release();

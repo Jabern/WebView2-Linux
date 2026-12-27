@@ -907,8 +907,9 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
      * .NET says E_INVALIDARG for one that takes arguments: the call lacks them */
     if (kind == 'g' && (hr == DISP_E_MEMBERNOTFOUND || hr == DISP_E_BADPARAMCOUNT || hr == E_INVALIDARG))
     {
+        VariantClear( &result );
         *result_json = strdup( "{\"__wv2_method__\":true}" );
-        return S_OK;
+        return *result_json ? S_OK : E_OUTOFMEMORY;
     }
     if (FAILED(hr))
     {
