@@ -43,11 +43,24 @@ kill $np 2>/dev/null
 exit $rc
 INNER_EOF
 chmod +x "$INNER"
+# Links that a test opens stay here: Wine gives them to xdg-open, which would open them in the
+# browser on the user's own desktop. A stand-in, first in PATH, writes down the address instead.
+OPENER=$(mktemp -d)
+for name in xdg-open xdg-email; do
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/opened-links.txt"\n' "$OPENER" > "$OPENER/$name"
+    chmod +x "$OPENER/$name"
+done
+PATH="$OPENER:$PATH"; export PATH
 set +e
 env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY WV2_HERE="$HERE" WV2_HEADLESS=1 \
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--password-store=basic --use-fake-device-for-media-stream" \
     dbus-run-session --config-file="$BUS" -- mutter --wayland --headless --virtual-monitor "${WV2_SCREEN:-1920x1080}" \
     --wayland-display "wv2-test-$$" -- "$INNER" "$@"
 rc=$?
-rm -f "$INNER" "$BUS"
+if [ -s "$OPENER/opened-links.txt" ]; then
+    echo "NOTE links the tests opened, kept from the desktop:"
+    sort -u "$OPENER/opened-links.txt"
+fi
+rm -f "$INNER" "$BUS" "$OPENER/xdg-open" "$OPENER/xdg-email" "$OPENER/opened-links.txt"
+rmdir "$OPENER"
 exit $rc
