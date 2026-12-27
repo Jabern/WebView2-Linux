@@ -2337,9 +2337,23 @@ void webview_detach_controller( struct webview *webview )
     if (webview) webview->controller = NULL;
 }
 
+static void webview_drop_helpers( struct webview *webview )
+{
+    struct host_object_helper *helper;
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(webview->helpers); i++)
+    {
+        helper = webview->helpers[i];
+        webview->helpers[i] = NULL;
+        if (helper) helper->lpVtbl->Release( helper );
+    }
+}
+
 void webview_close( struct webview *webview )
 {
     webview->closed = TRUE;
+    webview_drop_helpers( webview );   /* one may hold the WebView */
     webview_clear_events( webview );
     save_as_destroy( webview->save_as );
     webview->save_as = NULL;
@@ -2386,19 +2400,21 @@ static ULONG STDMETHODCALLTYPE partial_Release( struct webview_partial *iface )
 static HRESULT STDMETHODCALLTYPE partial_AddHostObjectHelper( struct webview_partial *iface, IUnknown *unknown )
 {
     struct webview *webview = impl_from_partial( iface );
-    struct host_object_helper *helper;
+    struct host_object_helper *helper, *oldest;
     HRESULT hr;
     UINT i;
 
+    if (webview->thread != GetCurrentThreadId()) return RPC_E_WRONG_THREAD;
     if (!unknown) return E_POINTER;
+    if (webview->closed) return S_OK;
     if (FAILED(hr = IUnknown_QueryInterface( unknown, &IID_ICoreWebView2PrivateHostObjectHelper, (void **)&helper )))
         return hr;
     /* .NET gives another one each time it wraps the WebView; the last ones do */
-    if (webview->helpers[ARRAY_SIZE(webview->helpers) - 1])
-        webview->helpers[ARRAY_SIZE(webview->helpers) - 1]->lpVtbl->Release(
-                webview->helpers[ARRAY_SIZE(webview->helpers) - 1] );
+    oldest = webview->helpers[ARRAY_SIZE(webview->helpers) - 1];
     for (i = ARRAY_SIZE(webview->helpers) - 1; i; i--) webview->helpers[i] = webview->helpers[i - 1];
     webview->helpers[0] = helper;
+    TRACE( "%p helper %p\n", webview, helper );
+    if (oldest) oldest->lpVtbl->Release( oldest );
     return S_OK;
 }
 
@@ -2421,11 +2437,14 @@ BOOL webview_is_method( struct webview *webview, IDispatch *object, const WCHAR 
     /* a helper may add another */
     for (i = 0; i < ARRAY_SIZE(helpers); i++)
         if ((helpers[i] = webview->helpers[i])) helpers[i]->lpVtbl->AddRef( helpers[i] );
+    /* a reference of its own: the helper may put another object in it */
     V_VT( &var ) = VT_DISPATCH;
     V_DISPATCH( &var ) = object;
+    IDispatch_AddRef( object );
     for (i = 0; i < ARRAY_SIZE(helpers) && !is_method; i++)
         if (helpers[i] && FAILED(helpers[i]->lpVtbl->IsMethodMember( helpers[i], &var, member, &is_method )))
             is_method = FALSE;
+    VariantClear( &var );
     for (i = 0; i < ARRAY_SIZE(helpers); i++) if (helpers[i]) helpers[i]->lpVtbl->Release( helpers[i] );
     return is_method;
 }
@@ -2484,7 +2503,6 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     struct print_request *print_req, *next_print;
     struct favicon_request *fav, *next_fav;
     struct devtools_receiver *receiver, *next_receiver;
-    UINT i;
     struct host_object *object, *next_object;
     struct resource_filter *filter, *next_filter;
 
@@ -2533,8 +2551,7 @@ static ULONG STDMETHODCALLTYPE webview_Release( ICoreWebView2_29 *iface )
     }
     LIST_FOR_EACH_ENTRY_SAFE( object, next_object, &webview->host_objects, struct host_object, entry )
         host_object_free( object );
-    for (i = 0; i < ARRAY_SIZE(webview->helpers); i++)
-        if (webview->helpers[i]) webview->helpers[i]->lpVtbl->Release( webview->helpers[i] );
+    webview_drop_helpers( webview );
     LIST_FOR_EACH_ENTRY_SAFE( filter, next_filter, &webview->resource_filters, struct resource_filter, entry )
     {
         free( filter->uri );

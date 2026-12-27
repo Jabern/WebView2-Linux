@@ -914,6 +914,9 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
     if (kind == 'g' && (hr == DISP_E_MEMBERNOTFOUND || hr == DISP_E_BADPARAMCOUNT))
     {
         VariantClear( &result );
+        SysFreeString( excep.bstrSource );
+        SysFreeString( excep.bstrDescription );
+        SysFreeString( excep.bstrHelpFile );
         *result_json = strdup( "{\"__wv2_method__\":true}" );
         return *result_json ? S_OK : E_OUTOFMEMORY;
     }

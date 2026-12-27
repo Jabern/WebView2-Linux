@@ -1037,16 +1037,26 @@ static void test_returned_objects(View& v)
                       L" window.__r = 'ok ' + (await window.k4.Answer()) + ' ' + (await k.Answer()); })()");
     check(r == L"\"ok 42 42\"", L"returned objects: an object returned again while let go still works", r);
     // a function read from an object keeps it, though the page has no proxy of it any more
-    r = exec_async(v, L"(async () => { const h = chrome.webview.hostObjects; window.f = await (await h.factory.Make()).Answer;"
+    LONG start = g_children_alive;
+    r = exec_async(v, L"(async () => { const h = chrome.webview.hostObjects; await h.factory.Make(); window.f = await (await h.factory.Make()).Answer;"
                       L" window.g = h.sync.factory.Make().Answer; window.m = (await h.factory.Make()).Answer; window.__r = typeof f + typeof g; })()");
     check(r == L"\"functionfunction\"", L"returned objects: the page reads their method", r);
-    for (int i = 0; i < 10; i++) {
-        exec(v, L"(() => { let a = []; for (let i = 0; i < 200000; i++) a.push({i}); return a.length; })()");
-        pump_ms(200);
-    }
+    auto collect = [&](LONG alive) {
+        for (int i = 0; i < 40 && g_children_alive != alive; i++) {
+            exec(v, L"(() => { let a = []; for (let i = 0; i < 200000; i++) a.push({i}); return a.length; })()");
+            pump_ms(250);
+        }
+        return g_children_alive == alive;
+    };
+    // one more that the page let go of shows that there was a garbage collection
+    check(collect(start + 3), L"returned objects: only the ones with a function stay",
+          L"alive " + std::to_wstring(g_children_alive - start));
     r = exec_async(v, L"(async () => { const t = async (f) => { try { return await f(); } catch (e) { return e.message; } };"
                       L" window.__r = await t(f) + ' ' + await t(g) + ' ' + await t(m); })()");
     check(r == L"\"42 42 42\"", L"returned objects: a function keeps its object", r);
+    exec(v, L"window.f = window.g = window.m = null; 1");
+    check(collect(start), L"returned objects: and lets go of it with the function",
+          L"alive " + std::to_wstring(g_children_alive - start));
     // a new document holds none of them
     check(navigate_to_string(v, L"<html><body>next document</body></html>"), L"returned objects: next page loads");
     check(wait_until([&]{ return g_children_alive == before + 1; }, 5000),
