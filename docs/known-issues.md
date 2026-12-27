@@ -141,6 +141,8 @@ documentation. Fixes are welcome; each item says what an application would notic
 - At other scales than 100 %, and after a change from one, a page can be a unit wider and higher than its
   WebView, or two at a scale such as 125 %, and that much of its right and lower edge is cut off.
 - Not tried at other scales than 100 %: input methods, and a real touchscreen.
+- A page that calls a method of a .NET host object that returns a `Task` gets `null` at once, not the result of
+  the task, and does not hear of an error in it.
 - Some setting defaults differ from the documented ones.
 
 ## Not supported
