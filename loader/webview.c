@@ -702,6 +702,7 @@ static void script_result( struct webview *webview, const struct msg *msg )
     {
         if (request->req != msg->req) continue;
         list_remove( &request->entry );
+        message_delivered();
         if (request->execute && request->with_result)
         {
             BOOL ok = !!msg_int( msg, 0 );
@@ -762,6 +763,7 @@ static void cdp_result( struct webview *webview, const struct msg *msg )
         list_remove( &request->entry );
         if (request->handler)
         {
+            message_delivered();
             ICoreWebView2CallDevToolsProtocolMethodCompletedHandler_Invoke(
                     (ICoreWebView2CallDevToolsProtocolMethodCompletedHandler *)request->handler,
                     ok ? S_OK : E_INVALIDARG, ok ? text : NULL );
@@ -830,6 +832,7 @@ static void response_content_result( struct webview *webview, const struct msg *
 
         if (request->req != msg->req) continue;
         list_remove( &request->entry );
+        message_delivered();
         if (msg_int( msg, 0 ) == 1 && msg->count > 1)
             hr = stream_from_bytes( msg->fields[1], msg->lengths[1], &stream );
         ICoreWebView2WebResourceResponseViewGetContentCompletedHandler_Invoke(
@@ -850,6 +853,7 @@ static void capture_result( struct webview *webview, const struct msg *msg )
     {
         if (request->req != msg->req) continue;
         list_remove( &request->entry );
+        message_delivered();
         if (ok && msg->count > 1)
         {
             ULONG written = 0;
@@ -873,6 +877,7 @@ static void print_result( struct webview *webview, const struct msg *msg )
     {
         if (request->req != msg->req) continue;
         list_remove( &request->entry );
+        message_delivered();
         if (request->kind == 0)
         {
             ICoreWebView2PrintToPdfCompletedHandler_Invoke(
@@ -909,6 +914,7 @@ static void favicon_result( struct webview *webview, const struct msg *msg )
     {
         if (request->req != msg->req) continue;
         list_remove( &request->entry );
+        message_delivered();
         if (ok && msg->count > 1)
         {
             IStream *stream = NULL;

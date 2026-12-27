@@ -222,7 +222,7 @@ struct delivery
     struct list entry;
     DWORD tid;
     UINT type, view;
-    BOOL called;       /* the application was */
+    UINT called;       /* handlers of the application that run */
 };
 
 static struct list deliveries = LIST_INIT( deliveries );   /* the innermost first, under message_cs */
@@ -231,18 +231,18 @@ static const char *message_name( UINT type )
 {
     static const struct { UINT type; const char *name; } names[] =
     {
-        { WV2_READY, "environment created" }, { WV2_CREATED, "controller created" },
+        { WV2_CREATED, "controller created" },
         { WV2_NAVIGATION_STARTING, "NavigationStarting" }, { WV2_SOURCE_CHANGED, "SourceChanged" },
         { WV2_CONTENT_LOADING, "ContentLoading" }, { WV2_DOM_CONTENT_LOADED, "DOMContentLoaded" },
         { WV2_NAVIGATION_COMPLETED, "NavigationCompleted" }, { WV2_HISTORY_CHANGED, "HistoryChanged" },
         { WV2_TITLE_CHANGED, "DocumentTitleChanged" }, { WV2_SCRIPT_RESULT, "ExecuteScript completed" },
         { WV2_HOST_OBJECT_CALL, "host object call" }, { WV2_RESOURCE_REQUEST, "WebResourceRequested" },
         { WV2_NEW_WINDOW, "NewWindowRequested" }, { WV2_ACCELERATOR_KEY, "AcceleratorKeyPressed" },
-        { WV2_GOT_FOCUS, "GotFocus" }, { WV2_WEB_MESSAGE, "WebMessageReceived" },
+        { WV2_WEB_MESSAGE, "WebMessageReceived" },
         { WV2_PROCESS_FAILED, "ProcessFailed" }, { WV2_CDP_RESULT, "CallDevToolsProtocolMethod completed" },
         { WV2_CDP_EVENT, "DevToolsProtocolEventReceived" }, { WV2_CAPTURE_RESULT, "CapturePreview completed" },
         { WV2_PRINT_RESULT, "print completed" }, { WV2_FAVICON_URI, "FaviconChanged" },
-        { WV2_FAVICON_RESULT, "GetFavicon completed" }, { WV2_CURSOR_CHANGED, "CursorChanged" },
+        { WV2_FAVICON_RESULT, "GetFavicon completed" },
         { WV2_SCRIPT_DIALOG, "ScriptDialogOpening" }, { WV2_PERMISSION_REQUEST, "PermissionRequested" },
         { WV2_DOWNLOAD_STARTING, "DownloadStarting" }, { WV2_DOWNLOAD_UPDATED, "download changed" },
         { WV2_CONTEXT_MENU_REQUEST, "ContextMenuRequested" }, { WV2_COOKIES_RESULT, "GetCookies completed" },
@@ -275,9 +275,8 @@ void message_delivered( void )
         if (!current) current = delivery;
         else if (delivery->called) { outer = delivery; break; }
     }
-    if (current && !current->called)
+    if (current && !current->called++)
     {
-        current->called = TRUE;
         if (outer)
         {
             for (i = 0; i < count; i++)
@@ -300,6 +299,21 @@ void message_delivered( void )
     }
 }
 
+/* The handlers of an event have returned; the loader may go on with the message, or show a dialog */
+void message_returned( void )
+{
+    struct delivery *delivery;
+
+    message_lock();
+    LIST_FOR_EACH_ENTRY( delivery, &deliveries, struct delivery, entry )
+        if (delivery->tid == GetCurrentThreadId())
+        {
+            if (delivery->called) delivery->called--;
+            break;
+        }
+    message_unlock();
+}
+
 static void message_dispatch( HWND hwnd, struct msg *m )
 {
     struct message_target *target = (struct message_target *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
@@ -315,22 +329,6 @@ static void message_dispatch( HWND hwnd, struct msg *m )
         message_lock();
         list_add_head( &deliveries, &delivery->entry );
         message_unlock();
-    }
-    switch (m->type)
-    {
-    /* these call a completed handler, or a host object; event_invoke tells of the others */
-    case WV2_READY:
-    case WV2_CREATED:
-    case WV2_SCRIPT_RESULT:
-    case WV2_HOST_OBJECT_CALL:
-    case WV2_CDP_RESULT:
-    case WV2_CAPTURE_RESULT:
-    case WV2_PRINT_RESULT:
-    case WV2_FAVICON_RESULT:
-    case WV2_COOKIES_RESULT:
-    case WV2_RESPONSE_CONTENT_RESULT:
-    case WV2_CLEAR_DATA_DONE:
-        if (context) message_delivered();
     }
     /* the callback releases the reference */
     if (context) target->callback( context, m );

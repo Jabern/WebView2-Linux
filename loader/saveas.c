@@ -292,6 +292,7 @@ static void op_finish( struct save_as_op *op, HRESULT hr, COREWEBVIEW2_SAVE_AS_U
     list_init( &op->entry );
     if (op->handler)
     {
+        message_delivered();
         ICoreWebView2ShowSaveAsUICompletedHandler_Invoke( op->handler, hr, result );
         ICoreWebView2ShowSaveAsUICompletedHandler_Release( op->handler );
     }

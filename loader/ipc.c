@@ -652,5 +652,6 @@ void event_invoke( struct event_list *list, IUnknown *sender, IUnknown *args )
         if (FAILED(hr)) WARN( "handler %p failed, hr %#lx\n", handlers[i], hr );
         IUnknown_Release( handlers[i] );
     }
+    message_returned();
     free( handlers );
 }

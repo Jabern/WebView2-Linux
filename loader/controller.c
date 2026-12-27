@@ -404,6 +404,7 @@ static void controller_message_dispatch( struct controller *controller, struct m
                     controller->composition_created_handler;
             if (!comp_handler) return;
             controller->composition_created_handler = NULL;
+            message_delivered();
             TRACE( "composition controller %p created\n", controller );
             controller->webview = webview_create( controller, controller->env, controller->host, controller->view );
             if (!controller->webview)
@@ -417,6 +418,7 @@ static void controller_message_dispatch( struct controller *controller, struct m
         }
         if (!(handler = controller->created_handler)) return;
         controller->created_handler = NULL;
+        message_delivered();
         TRACE( "controller %p created\n", controller );
         controller->webview = webview_create( controller, controller->env, controller->host, controller->view );
         if (!controller->webview)
@@ -437,6 +439,7 @@ static void controller_message_dispatch( struct controller *controller, struct m
             ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler *comp_handler =
                     controller->composition_created_handler;
             controller->composition_created_handler = NULL;
+            message_delivered();
             ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler_Invoke( comp_handler, E_FAIL, NULL );
             ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler_Release( comp_handler );
             ICoreWebView2Controller4_Release( &controller->ICoreWebView2Controller4_iface );
@@ -445,6 +448,7 @@ static void controller_message_dispatch( struct controller *controller, struct m
         if ((handler = controller->created_handler))
         {
             controller->created_handler = NULL;
+            message_delivered();
             ICoreWebView2CreateCoreWebView2ControllerCompletedHandler_Invoke( handler, E_FAIL, NULL );
             ICoreWebView2CreateCoreWebView2ControllerCompletedHandler_Release( handler );
             ICoreWebView2Controller4_Release( &controller->ICoreWebView2Controller4_iface );

@@ -895,6 +895,7 @@ HRESULT host_object_call( IDispatch *object, const char *member, const char *arg
     else if (kind == 'g') flags = DISPATCH_PROPERTYGET;
     else flags = DISPATCH_METHOD | (count ? 0 : DISPATCH_PROPERTYGET);
 
+    message_delivered();
     VariantInit( &result );
     hr = IDispatch_Invoke( object, id, &IID_NULL, LOCALE_USER_DEFAULT, flags, &params,
                            kind == 's' ? NULL : &result, &excep, &arg_err );

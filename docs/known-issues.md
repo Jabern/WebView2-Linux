@@ -122,8 +122,9 @@ documentation. Fixes are welcome; each item says what an application would notic
   gets events and results. In Edge (version 116) nothing comes until the handler has returned, but for a new
   environment: no event of any WebView, no result of `ExecuteScript`, and no new controller. A dialog that a
   handler opens with a WebView in it works here and stays blank there. Open such dialogs after the handler
-  has returned, for example with `PostMessage`. The loader writes a line that starts with `webview2:` to the
-  standard error output, once for each kind of event and handler, when this happens.
+  has returned, for example with `PostMessage`. (While a `NavigationStarting` handler runs, nothing comes here
+  either.) The loader writes a line that starts with `webview2:` to the standard error output when this happens:
+  once for each event, handler and WebView, and at most 64 lines. It does not tell of the focus and scale events.
 - DevTools Protocol calls from the application share the host's own session.
 - When Wine's scale changes while an application runs, `screen.width` and `outerWidth` in its pages, and the
   size of the browser's own menus, scroll bars and dialogs, count with the scale it started with. A page
