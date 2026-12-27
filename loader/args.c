@@ -264,6 +264,7 @@ struct nav_completed
     LONG ref;
     BOOL success;
     int status;     /* HTTP status, or a net error when failed */
+    int http_status;
     UINT64 id;
 };
 
@@ -327,15 +328,14 @@ static HRESULT STDMETHODCALLTYPE nav_completed_get_NavigationId( ICoreWebView2Na
 static HRESULT STDMETHODCALLTYPE nav_completed_get_HttpStatusCode( ICoreWebView2NavigationCompletedEventArgs2 *iface,
         int *value )
 {
-    struct nav_completed *args = impl_from_ICoreWebView2NavigationCompletedEventArgs2( iface );
     if (!value) return E_POINTER;
-    *value = args->status > 0 ? args->status : 0;
+    *value = impl_from_ICoreWebView2NavigationCompletedEventArgs2( iface )->http_status;
     return S_OK;
 }
 
 #include "args_nav_completed_vtbl.h"
 
-ICoreWebView2NavigationCompletedEventArgs *navigation_completed_args_create( BOOL success, int status, UINT64 id )
+ICoreWebView2NavigationCompletedEventArgs *navigation_completed_args_create( BOOL success, int status, int http_status, UINT64 id )
 {
     struct nav_completed *args;
 
@@ -344,6 +344,7 @@ ICoreWebView2NavigationCompletedEventArgs *navigation_completed_args_create( BOO
     args->ref = 1;
     args->success = success;
     args->status = status;
+    args->http_status = http_status;
     args->id = id;
     return (ICoreWebView2NavigationCompletedEventArgs *)&args->ICoreWebView2NavigationCompletedEventArgs2_iface;
 }

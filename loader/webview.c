@@ -2054,7 +2054,7 @@ void webview_handle_message( struct webview *webview, const struct msg *msg )
         }
         break;
     case WV2_NAVIGATION_COMPLETED:
-        if ((args = (IUnknown *)navigation_completed_args_create( msg_int( msg, 0 ), msg_int( msg, 1 ),
+        if ((args = (IUnknown *)navigation_completed_args_create( msg_int( msg, 0 ), msg_int( msg, 1 ), msg_int( msg, 3 ),
                                                                    msg_navigation_id( webview, msg, 2 ) )))
         {
             event_invoke( &webview->navigation_completed, webview_sender( webview ), args );

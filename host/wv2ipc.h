@@ -96,7 +96,7 @@ enum wv2_msg
     WV2_SOURCE_CHANGED,     /* url, new document */
     WV2_CONTENT_LOADING,    /* error page, navigation id */
     WV2_DOM_CONTENT_LOADED, /* navigation id */
-    WV2_NAVIGATION_COMPLETED, /* success, HTTP status or net error, navigation id */
+    WV2_NAVIGATION_COMPLETED, /* success, HTTP status or net error, navigation id, HTTP status or 0 */
     WV2_HISTORY_CHANGED,    /* can go back, can go forward, there was a navigation */
     WV2_TITLE_CHANGED,      /* title */
     WV2_SCRIPT_RESULT,      /* req; ok, JSON result or error message */

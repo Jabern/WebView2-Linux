@@ -81,7 +81,6 @@ documentation. Fixes are welcome; each item says what an application would notic
   application gives the focus then can still take the keyboard from another application.
 - `FrameNavigationCompleted` reports HTTP 4xx and 5xx responses as successful, and some network
   errors map to other `WebErrorStatus` values.
-- `DocumentTitleChanged` for a page without a title comes after `NavigationCompleted`, not before.
 - What a page posts while it loads can arrive after `NavigationCompleted`, and not in order with the
   results of scripts.
 - `Source` is the address of a page at a `data:` address; in Edge it is empty.

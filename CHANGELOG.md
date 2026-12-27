@@ -9,6 +9,15 @@
   error, if the application comes with the .NET library of SDK 1.0.4402 or later, and does not set an older
   `TargetCompatibleBrowserVersion`. With an older one it still
   gets `null` at once, see [known issues](docs/known-issues.md).
+- A page that arrived just after the application had gone to another one got the `NavigationId` of that other
+  one, which then had the wrong events. Each page has the events of its own navigation now.
+- The title of a page without one is its address, as in Edge, and `DocumentTitleChanged` tells of it before
+  `NavigationCompleted`; with `NavigateToString` it is `about:blank`. For a page shown again by `GoBack` it
+  comes before `DOMContentLoaded`.
+- `HttpStatusCode` of a page that was stopped, replaced or cut off after it had begun is the status it came
+  with; it was 0.
+- A page whose connection ends in the middle stays as far as it came, and its navigation fails at once. Before,
+  an error page took its place.
 
 ## v0.5
 
@@ -38,6 +47,9 @@ Fixed:
 - `HistoryChanged` is raised for each navigation; `SourceChanged` and `DocumentTitleChanged` only if there is
   a new address or title. `SourceChanged` tells whether there is a new document.
 - `NavigationStarting` is raised for `about:blank`; it is too late to cancel it then.
+- `SourceChanged` is not raised if the new page has the address of the one before.
+- `Uri` of `NavigationStarting` for `NavigateToString` is the whole `data:` address, with the page in it.
+- Whether a page that is replaced while it loads has `IsSuccess` depends on the moment, as in Edge.
 
 Added:
 

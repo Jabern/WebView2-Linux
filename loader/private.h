@@ -203,7 +203,7 @@ ICoreWebView2NavigationStartingEventArgs *navigation_starting_args_create( const
         UINT64 id, COREWEBVIEW2_NAVIGATION_KIND kind );
 BOOL navigation_starting_args_cancel( ICoreWebView2NavigationStartingEventArgs *iface );
 ICoreWebView2ContentLoadingEventArgs *content_loading_args_create( UINT64 id, BOOL is_error );
-ICoreWebView2NavigationCompletedEventArgs *navigation_completed_args_create( BOOL success, int status, UINT64 id );
+ICoreWebView2NavigationCompletedEventArgs *navigation_completed_args_create( BOOL success, int status, int http_status, UINT64 id );
 ICoreWebView2DOMContentLoadedEventArgs *dom_content_loaded_args_create( UINT64 id );
 ICoreWebView2SourceChangedEventArgs *source_changed_args_create( BOOL new_document );
 ICoreWebView2WebMessageReceivedEventArgs *web_message_args_create( const WCHAR *source, const WCHAR *json );

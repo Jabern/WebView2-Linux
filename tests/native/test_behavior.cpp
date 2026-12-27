@@ -2195,6 +2195,7 @@ struct FrameServer {
     int asked(const std::string& path);
 };
 
+static LONG late_answers;   // of /late
 static void frame_server_answer(SOCKET c, const std::string& status, const std::string& headers, const std::string& body)
 {
     std::string resp = "HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: " + std::to_string(body.size()) +
@@ -2268,6 +2269,20 @@ static DWORD WINAPI frame_connection_thread(void* param)
     else if (is("/to-worker")) frame_server_answer(c, "302 Found",
         "Location: " + server->to_worker + "\r\n", "");
     else if (is("/nothing")) frame_server_answer(c, "204 No Content", "", "");
+    else if (is("/late")) {
+        frame_server_answer(c, "200 OK", html, "<title>late</title><p>x");
+        InterlockedIncrement(&late_answers);
+    }
+    else if (is("/untitled")) frame_server_answer(c, "200 OK", html, "<p>x");
+    else if (is("/cut")) {   // the connection ends before the page does
+        const std::string text = "HTTP/1.1 200 OK\r\n" + html + "Content-Length: 20000\r\nConnection: close\r\n\r\n" +
+                                 "<title>cut</title><p>" + std::string(4096, ' ');
+        send(c, text.data(), (int)text.size(), 0);
+        Sleep(200);
+        shutdown(c, SD_SEND);
+        closesocket(c);
+        return 0;
+    }
     else if (is("/away")) frame_server_answer(c, "302 Found",
         "Location: http://localhost:" + std::to_string(server->port) + "/ok?away\r\n", "");
     else if (is("/home")) frame_server_answer(c, "302 Found",
@@ -2316,6 +2331,92 @@ static bool frame_server_start(FrameServer& server)
 // S NavigationStarting, A SourceChanged (a: the same document), L ContentLoading, H HistoryChanged,
 // T DocumentTitleChanged, D DOMContentLoaded, C NavigationCompleted (+, or its WebErrorStatus)
 
+// Navigations that are replaced at the moment their page comes: it may come still. Each page has to have
+// the events of its own navigation.
+static void test_replaced_late(View&)
+{
+    wprintf(L"== navigations replaced when their page comes ==\n");
+    static FrameServer server;
+    if (!frame_server_start(server)) { check(false, L"replaced late: local server starts"); return; }
+    const std::wstring base = L"http://127.0.0.1:" + std::to_wstring(server.port) + L"/late?";
+    View w;
+    if (!create_view(w, L"replaced late")) { check(false, L"replaced late: a WebView"); return; }
+    ICoreWebView2_2* w2 = nullptr;
+    w.webview->QueryInterface(IID_ICoreWebView2_2, (void**)&w2);
+    if (!w2) { check(false, L"replaced late: ICoreWebView2_2"); close_view(w); return; }
+    std::map<UINT64, std::wstring> uris, events;
+    std::wstring wrong, status;
+    UINT64 shown = 0;
+    EventRegistrationToken t;
+    w.webview->add_NavigationStarting(Handler<ICoreWebView2NavigationStartingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) {
+            LPWSTR text = nullptr; UINT64 id = 0;
+            args->get_Uri(&text); args->get_NavigationId(&id);
+            uris[id] = take_str(text); events[id] += L"S"; return S_OK;
+        }), &t);
+    w.webview->add_ContentLoading(Handler<ICoreWebView2ContentLoadingEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs* args) {
+            LPWSTR text = nullptr; UINT64 id = 0;
+            w.webview->get_Source(&text); args->get_NavigationId(&id);
+            std::wstring source = take_str(text);
+            auto end = [&](const std::wstring& u) { return u.rfind(base, 0) == 0 ? u.substr(base.size()) : u; };
+            if (source != uris[id]) wrong += end(source) + L" as " + end(uris[id]) + L" ";
+            events[id] += L"L"; shown = id; return S_OK;
+        }), &t);
+    w2->add_DOMContentLoaded(Handler<ICoreWebView2DOMContentLoadedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2DOMContentLoadedEventArgs* args) {
+            UINT64 id = 0; args->get_NavigationId(&id); events[id] += id == shown ? L"D" : L"d"; return S_OK;
+        }), &t);
+    w2->Release();
+    w.webview->add_NavigationCompleted(Handler<ICoreWebView2NavigationCompletedEventHandler>(
+        [&](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) {
+            UINT64 id = 0; int http = -1; args->get_NavigationId(&id); events[id] += L"C";
+            ICoreWebView2NavigationCompletedEventArgs2* args2 = nullptr;
+            args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2, (void**)&args2);
+            if (args2) { args2->get_HttpStatusCode(&http); args2->Release(); }
+            const int expected = events[id].find(L'L') != std::wstring::npos ? 200 : 0;
+            if (http != expected) status += std::to_wstring(id) + L" " + events[id] + L" " + std::to_wstring(http) + L"  ";
+            return S_OK;
+        }), &t);
+    for (int i = 0; i < 300; i++) {
+        const std::wstring url = base + std::to_wstring(i);
+        const LONG before = late_answers;
+        w.webview->Navigate(url.c_str());
+        const DWORD since = GetTickCount();
+        while (late_answers == before && GetTickCount() - since < 2000) {
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+            Sleep(0);
+        }
+        const DWORD pause = GetTickCount();
+        while (GetTickCount() - pause < (DWORD)(i % 8)) pump_ms(1);
+    }
+    wait_until([&] { return !uris.empty() && uris.rbegin()->second == base + L"299" && events.rbegin()->second.back() == L'C'; }, 5000);
+    pump_ms(300);
+    std::map<std::wstring, int> kinds;
+    for (const auto& e : events) kinds[e.second]++;
+    std::wstring odd, all;
+    for (const auto& k : kinds) {
+        all += k.first + L" " + std::to_wstring(k.second) + L"  ";
+        if (k.first != L"SLDC" && k.first != L"SLC" && k.first != L"SC") odd += k.first + L" ";
+    }
+    wprintf(L"  %ls\n", all.c_str());
+    check(uris.size() == 300, L"replaced late: each has a NavigationId", std::to_wstring(uris.size()));
+    check(wrong.empty(), L"replaced late: each page has the number of its own navigation", wrong.substr(0, 200));
+    check(status.empty(), L"replaced late: HttpStatusCode is 200 for each page that came", status.substr(0, 200));
+    if (const wchar_t* log = _wgetenv(L"WV2HOST_LOG")) {   // the host saw what this test is about
+        int met = 0;
+        if (FILE* f = _wfopen((std::wstring(L"Z:") + log).c_str(), L"r")) {
+            char line[4096];
+            while (fgets(line, sizeof(line), f)) if (strncmp(line, "nav_coming ", 11) == 0) met++;
+            fclose(f);
+        }
+        check(met >= 3, L"replaced late: pages came after they were replaced", std::to_wstring(met));
+    }
+    check(odd.empty(), L"replaced late: and its events come once, in their order", odd);
+    close_view(w);
+}
+
 static void test_event_order(View&)
 {
     wprintf(L"== event order ==\n");
@@ -2326,6 +2427,7 @@ static void test_event_order(View&)
     if (!create_view(w, L"event order")) { check(false, L"order: a WebView"); return; }
     std::wstring heard, uri;
     int http = -1;
+    std::vector<int> statuses;   // the HttpStatusCode of each completion
     std::map<UINT64, int> ids;   // events by NavigationId
     std::map<UINT64, std::wstring> uris, ends;   // what each navigation goes to, and all its completions
     bool refuse = false;
@@ -2369,6 +2471,7 @@ static void test_event_order(View&)
             ICoreWebView2NavigationCompletedEventArgs2* args2 = nullptr;
             args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2, (void**)&args2);
             if (args2) { args2->get_HttpStatusCode(&http); args2->Release(); }
+            statuses.push_back(http);
             std::wstring end = ok ? L"C+" : L"C" + std::to_wstring((int)status);
             heard += end; ends[id] += end;
             return S_OK;
@@ -2398,8 +2501,42 @@ static void test_event_order(View&)
     w.webview->Stop(); is(L"Stop before an answer", L"C9");
     w.webview->Navigate((base + L"/part?1").c_str()); is(L"a page that goes on loading", L"SALHT");
     w.webview->Stop(); is(L"Stop while it loads", L"C9");
+    check(http == 200, L"order: HttpStatusCode of a page stopped while it loads", std::to_wstring(http));
+    w.webview->Navigate((base + L"/short?p").c_str()); is(L"a page after the stop", L"SALHTDC+");
+    w.webview->Navigate((base + L"/part?3").c_str()); is(L"another that goes on loading", L"SALHT");
+    statuses.clear();
+    w.webview->Navigate((base + L"/short?q").c_str()); is(L"replaced while it loads", L"SC+ALHTDC+");
+    check(statuses == std::vector<int>({200, 200}), L"order: HttpStatusCode of both", std::to_wstring(statuses.empty() ? -1 : statuses[0]));
+    w.webview->Navigate((base + L"/part?4").c_str()); is(L"a third that goes on loading", L"SALHT");
+    statuses.clear();
+    w.webview->NavigateToString(L"<title>text</title>"); is(L"replaced by a text", L"SALHC9TDC+");
+    check(statuses == std::vector<int>({200, 0}), L"order: HttpStatusCode of these", std::to_wstring(statuses.empty() ? -1 : statuses[0]));
+    DWORD begun = GetTickCount();
+    w.webview->Navigate((base + L"/cut").c_str());
+    wait_until([&]{ return heard.find(L'C') != std::wstring::npos; }, 5000);
+    DWORD took = GetTickCount() - begun;
+    is(L"a page that is cut off", L"SALHTC0");
+    check(http == 200 && took < 900, L"order: its HttpStatusCode, and that it is told at once",
+          std::to_wstring(http) + L" after " + std::to_wstring(took) + L" ms");
+    // a page without a title has its address for one, told of once the page is there
+    auto title = [&] { LPWSTR x = nullptr; w.webview->get_DocumentTitle(&x); return take_str(x); };
+    const std::wstring host = base.substr(7);
+    w.webview->Navigate((base + L"/untitled").c_str()); is(L"a page without a title", L"SALHDTC+");
+    check(title() == host + L"/untitled", L"order: its title is its address", title());
+    w.webview->Reload(); is(L"Reload of it", L"SLHDC+");
+    w.webview->NavigateToString(L"<p>x"); is(L"a text without a title", L"SALHDTC+");
+    check(title() == L"about:blank", L"order: the title of a text", title().substr(0, 60));
+    w.webview->NavigateToString(L"<p>y"); is(L"another without a title", L"SLHDC+");
+    w.webview->Navigate((base + L"/short?c").c_str()); is(L"a page with a title", L"SALHTDC+");
+    w.webview->Navigate((base + L"/untitled?2").c_str()); is(L"one without again", L"SALHDTC+");
+    w.webview->GoBack(); is(L"GoBack to the title", L"SALHTDC+");
+    exec(w, L"document.title = ''; 1"); is(L"a title that is emptied", L"T");
+    check(title() == host + L"/short?c", L"order: is the address then", title());
+    w.webview->Navigate((base + L"/short?d").c_str()); is(L"a title again", L"SALHTDC+");
+    w.webview->Navigate(L"about:blank"); w.webview->Navigate((base + L"/short?e").c_str());
+    is(L"about:blank, and a page at once", L"SSALHDTC+ALHTDC+");
     w.webview->Navigate((base + L"/slow?2").c_str()); is(L"no answer again", L"S");
-    w.webview->Navigate((base + L"/short?r").c_str()); is(L"replaced by another", L"C9SALHTDC+");
+    w.webview->Navigate((base + L"/short?r").c_str()); is(L"replaced by another", L"C9SALHDC+");
     w.webview->NavigateToString(L"<title>one</title>"); is(L"NavigateToString", L"SALHTDC+");
     check(http == 0, L"order: which has no HttpStatusCode", std::to_wstring(http));
     check(uri.rfind(L"data:text/html", 0) == 0, L"order: its Uri is the data address", uri.substr(0, 40));
@@ -2455,6 +2592,19 @@ static void test_event_order(View&)
     server.release();
     wait_until([&]{ return !ended(base + L"/slow?renamed").empty(); }, 5000); pump_ms(500);
     check(ended(base + L"/slow?renamed") == L"C+", L"order: and completes once", ended(base + L"/slow?renamed"));
+    heard.clear();
+    // one that is cut off while another waits for its answer: that one goes on
+    heard.clear();
+    w.webview->Navigate((base + L"/cut?late").c_str());
+    wait_until([&]{ return heard.find(L'L') != std::wstring::npos; }, 5000);
+    w.webview->Navigate((base + L"/slow?cut").c_str());
+    wait_until([&]{ return !ended(base + L"/cut?late").empty(); }, 5000); pump_ms(500);
+    check(!ended(base + L"/cut?late").empty() && ended(base + L"/slow?cut").empty(),
+          L"order: cut off while another waits: only it has ended", heard);
+    server.release();
+    wait_until([&]{ return !ended(base + L"/slow?cut").empty(); }, 5000); pump_ms(500);
+    check(ended(base + L"/slow?cut") == L"C+" && ended(base + L"/cut?late").size() <= 3,
+          L"order: and the other completes once, with its page", heard);
     heard.clear();
     go(L"/part?6"); wait_until([&]{ return heard.find(L'H') != std::wstring::npos; }, 5000); pump_ms(300);
     w.webview->Stop(); go(L"/short?after-stop");
@@ -6112,9 +6262,19 @@ static void test_download_paths(View& v)
     if (op) op->Cancel();
     COREWEBVIEW2_DOWNLOAD_STATE ended = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
     wait_until([&] { if (op) op->get_State(&ended); return ended != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS; }, 8000);
-    pump_ms(500);
+    // Cancelled at the start, Chromium may be moving the file to its place still: it can come then, and goes
+    // again. So it has to be away for a while.
     std::wstring big;
-    for (const std::wstring& name : files_in(folder)) if (name.rfind(L"big", 0) == 0) big += name + L" ";
+    const DWORD since = GetTickCount();
+    DWORD seen = since;
+    wait_until([&] {
+        std::wstring now;
+        for (const std::wstring& name : files_in(folder)) if (name.rfind(L"big", 0) == 0) now += name + L" ";
+        if (!now.empty()) { seen = GetTickCount(); big = now; }
+        return GetTickCount() - seen > 1500;
+    }, 12000);
+    if (seen != since) wprintf(L"  %ls was there until %lu ms after the end\n", big.c_str(), seen - since);
+    if (GetTickCount() - seen > 1500) big.clear();
     check(ended == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && big.empty(), L"downloads: nothing is left of a cancelled one",
           std::to_wstring(ended) + L" " + big);
     wv4->remove_DownloadStarting(token);
@@ -6449,6 +6609,7 @@ int wmain(int argc, wchar_t** argv)
         {L"new_window", test_new_window},
         {L"history", test_history_and_close},
         {L"event_order", test_event_order},
+        {L"replaced_late", test_replaced_late},
         {L"resource_filters", test_resource_filters},
         {L"resource_network", test_resource_network},
         {L"message_source", test_message_source},
@@ -6498,8 +6659,13 @@ int wmain(int argc, wchar_t** argv)
         {L"early_environment", test_early_environment},
         {L"host_crash", test_host_crash},
     };
+    // "2/3": the second of three shares of the tests
+    int share = 0, shares = 0, number = 0;
+    if (swscanf(only.c_str(), L"%d/%d", &share, &shares) == 2 && shares > 0) only.clear();
+    else shares = 0;
     for (auto& t : tests) {
         if (!only.empty() && only != t.name) continue;
+        if (shares && number++ % shares != share - 1) continue;
         View v;
         bool ok = create_view(v, t.name);
         check(ok, (std::wstring(L"controller for ") + t.name).c_str());

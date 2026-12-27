@@ -648,7 +648,7 @@ void frame_obj_navigation_completed( struct list *frames, UINT32 id, BOOL succes
         if (frame->id != id) continue;
         if (frame->destroyed) return;
         if (!navigation_id) navigation_id = frame->navigation_id;
-        if (!(args = navigation_completed_args_create( success, status, navigation_id ))) return;
+        if (!(args = navigation_completed_args_create( success, status, max( status, 0 ), navigation_id ))) return;
         ICoreWebView2Frame8_AddRef( &frame->iface );  /* a handler may release the last reference */
         event_invoke( webview_event, sender, (IUnknown *)args );
         if (!frame->destroyed)
