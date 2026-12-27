@@ -62,9 +62,10 @@ screen=$!
 clean_up() {
     kill -TERM -- "-$screen" 2>/dev/null
     wait "$screen"
-    # A test with a time limit is in a group of its own, and run_all.sh ends it. mutter may not end when it is
-    # told to, and uses a processor then.
-    i=0; while pgrep -s "$screen" >/dev/null && [ $i -lt 6 ]; do sleep 1; i=$((i + 1)); done
+    # run_all.sh ends the test that runs, which is in a group of its own, and sets the prefix back
+    i=0; while pgrep -x -s "$screen" sh >/dev/null && [ $i -lt 40 ]; do sleep 1; i=$((i + 1)); done
+    # mutter may not end when it is told to, and uses a processor then
+    i=0; while pgrep -s "$screen" >/dev/null && [ $i -lt 3 ]; do sleep 1; i=$((i + 1)); done
     pkill -KILL -s "$screen" 2>/dev/null
     rm -f "$INNER" "$BUS" "$OPENER/xdg-open" "$OPENER/xdg-email" "$OPENER/opened-links.txt"
     rmdir "$OPENER" 2>/dev/null

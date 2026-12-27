@@ -816,7 +816,7 @@ struct View {
   struct FrameNav {
     uint64_t pending = 0, current = 0;
     uint64_t coming = 0;            // as View::nav_coming
-    std::string pending_url, current_url, coming_url, last_url;   // last: of the page before
+    std::string pending_url, current_url, coming_url;
   };
   std::map<uint32_t, FrameNav> frame_navs;
   struct ExtensionState {
@@ -2919,7 +2919,7 @@ static std::string bootstrap_script(const View* view) {
     names: (list) => { names.clear(); list.forEach((n) => names.add(n)); },
     settings: (messages) => { webMessagesEnabled = messages; },
     dispatch: (data) => listeners.forEach((f) => f({data, source: webview})),
-    domReady: (fid) => binding(JSON.stringify({t: 'frameDom', fid, url: location.href})),
+    domReady: (fid) => binding(JSON.stringify({t: 'frameDom', fid})),
     evalFrame: (token, code) => {
       let ok = true, value = null, error = '';
       try {
@@ -14406,15 +14406,15 @@ class Client : public CefClient,
       for (const auto& f : frames) {
         auto it = v->frame_navs.find(f.first);
         if (it == v->frame_navs.end()) continue;
-        const auto [coming, pending] = f.second;
-        if (coming && it->second.coming == coming) {
-          hlog("frame_nav_lost frame=%u id=%llu", f.first, (unsigned long long)coming);
+        const auto [frame_coming, frame_pending] = f.second;
+        if (frame_coming && it->second.coming == frame_coming) {
+          hlog("frame_nav_lost frame=%u id=%llu", f.first, (unsigned long long)frame_coming);
           self->frame_coming_gone(f.first, it->second);
         }
-        if (pending && it->second.pending == pending) {
-          hlog("frame_nav_lost frame=%u id=%llu", f.first, (unsigned long long)pending);
+        if (frame_pending && it->second.pending == frame_pending) {
+          hlog("frame_nav_lost frame=%u id=%llu", f.first, (unsigned long long)frame_pending);
           it->second.pending = 0;
-          self->frame_nav_complete(f.first, pending, false, ERR_CONNECTION_ABORTED);
+          self->frame_nav_complete(f.first, frame_pending, false, ERR_CONNECTION_ABORTED);
         }
       }
     }, self, v->nav_coming, v->nav_pending, frames), 1000);
@@ -14455,6 +14455,7 @@ class Client : public CefClient,
           if (nav.coming && !(about && url != nav.coming_url) && same_page(url, nav.coming_url)) {
             nav.current = nav.coming;
             nav.coming = 0;
+            hlog("frame_nav_came view=%u frame=%u id=%llu", view_, it->second, (unsigned long long)nav.current);
           } else if (!nav.pending || (about && url != nav.pending_url)) {
             nav.current = ++v->nav_next;
             hlog("frame_nav_late view=%u frame=%u id=%llu url=%s", view_, it->second,
@@ -14467,7 +14468,6 @@ class Client : public CefClient,
             nav.current = nav.pending;
             nav.pending = 0;
           }
-          nav.last_url = nav.current_url;
           nav.current_url = url;
           send_msg(make_msg(WV2_FRAME_CONTENT_LOADING, view_, 0,
                             {std::to_string(it->second), std::to_string(nav.current)}));
@@ -14491,6 +14491,7 @@ class Client : public CefClient,
         v->nav_current = v->nav_coming;
         v->nav_current_url = v->nav_coming_url;
         v->nav_coming = 0;
+        hlog("nav_came view=%u id=%llu", view_, (unsigned long long)v->nav_current);
       } else if (v->nav_pending && !unannounced) {
         coming_gone(v);
         replaced = v->nav_current;
@@ -14673,7 +14674,9 @@ class Client : public CefClient,
         auto nit = it == v->frame_ids.end() ? v->frame_navs.end() : v->frame_navs.find(it->second);
         if (nit == v->frame_navs.end()) return;
         View::FrameNav& nav = nit->second;
-        uint64_t* id = nav.pending && same_page(url, nav.pending_url) ? &nav.pending
+        uint64_t* id = nav.pending && url == nav.pending_url ? &nav.pending
+                     : nav.coming && url == nav.coming_url ? &nav.coming
+                     : nav.pending && same_page(url, nav.pending_url) ? &nav.pending
                      : nav.coming && same_page(url, nav.coming_url) ? &nav.coming
                      : nav.current && url == nav.current_url ? &nav.current : nullptr;
         if (!id) return;  // one the application cancelled: completed already
@@ -15911,15 +15914,15 @@ class Client : public CefClient,
       return;
     }
     if (t == "frameDom") {
-      auto nav = v ? v->frame_navs.find(frame_id) : std::map<uint32_t, View::FrameNav>::iterator();
-      const std::string url = unmap_file_url(d->GetString("url").ToString());
-      if (v && nav != v->frame_navs.end() && !url.empty() && same_page(url, unmap_file_url(nav->second.last_url)) &&
-          !same_page(url, unmap_file_url(nav->second.current_url))) {
-        // told of late by the page before: the one there now tells of itself
+      // Told of late by the page before: the one there now tells of itself, and if not, OnLoadEnd does
+      auto context = v->contexts.find(context_id);
+      auto shown = v->frame_identifiers.find(frame_id);
+      if (context != v->contexts.end() && !context->second.frame_key.empty() && shown != v->frame_identifiers.end() &&
+          context->second.frame_key != shown->second) {
         hlog("frame_dom_late view=%u frame=%u", view_, frame_id);
         return;
       }
-      if (frame_id && v && v->frame_dom_sent.insert(frame_id).second)
+      if (frame_id && v->frame_dom_sent.insert(frame_id).second)
         frame_dom_loaded(v, frame_id);
       return;
     }
