@@ -104,6 +104,8 @@ void messages_hold( void );
 void messages_unhold( void );
 void message_delivered( void );
 void message_returned( void );
+IErrorInfo *error_record_take( void );
+void error_record_put_back( IErrorInfo *info );
 BOOL object_try_ref( LONG *ref );
 void message_window_detach( HWND hwnd, struct host *host );
 void message_window_destroy( HWND hwnd, struct host *host );
