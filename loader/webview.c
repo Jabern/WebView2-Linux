@@ -780,6 +780,7 @@ static void webview_drop_methods( struct webview *webview )
         method = LIST_ENTRY( list_head( &webview->running_methods ), struct running_method, entry );
         list_remove( &method->entry );
         running_method_answer( webview, method, FALSE, strdup( "the WebView is closed" ) );
+        InterlockedExchange( &method->called, TRUE );
         method->iface.lpVtbl->Release( &method->iface );
     }
 }

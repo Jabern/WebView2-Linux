@@ -142,11 +142,14 @@ documentation. Fixes are welcome; each item says what an application would notic
   WebView, or two at a scale such as 125 %, and that much of its right and lower edge is cut off.
 - Not tried at other scales than 100 %: input methods, and a real touchscreen.
 - A page that calls a method of a .NET host object that returns a `Task` gets `null` at once if the application
-  comes with the .NET library of an SDK before 1.0.4402, or an unknown one. The loader then writes a line with
-  the name of the method to the standard error output. Older libraries, 1.0.1938 and 1.0.2478 for example, throw a
+  comes with the .NET library of an SDK before 1.0.4402, or an unknown one. The loader goes by the
+  `TargetCompatibleBrowserVersion` of the environment, which is the library's own unless the application sets
+  another, and in .NET, not in .NET Framework, by the version of the library file too. It then writes a line with
+  the name of the method, once for each, to the standard error output. Older libraries, 1.0.1938 and 1.0.2478 for example, throw a
   `NullReferenceException` on the application's thread when such a `Task` fails or has no result. That can end
   the application, as it does with Edge (seen with 116). With the environment variable
-  `WINE_WEBVIEW2_AWAIT_TASKS=1` the page gets the results as in Edge, and the application takes that risk.
+  `WINE_WEBVIEW2_AWAIT_TASKS=1` the page gets the results as in Edge, and the application takes that risk. The
+  error of a task the library has failed at comes only when .NET next collects its garbage.
 - With `hostObjects.sync`, a method of a .NET host object that returns a `Task` gives `null` at once. The page does
   not wait for the task.
 - A page that opens two windows at one click, or in one script of the application, gets `IsUserInitiated` for

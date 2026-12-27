@@ -4,8 +4,11 @@
 // What a page gets from .NET methods that return a Task, with Microsoft's .NET library. Not part of the
 // suite, which has no .NET: compile it with csc against the Microsoft.Web.WebView2.Core.dll of an SDK and Windows
 // Forms, and run it in a prefix with .NET Framework 4.8 or the .NET desktop runtime. WV2_TEST_DATA is the
-// user data folder. With SDK 1.0.4402.50 each method gives its result or its error, and Never waits. With older
-// ones all of them but Plain give null; with WINE_WEBVIEW2_AWAIT_TASKS=1 as well, the program ends at LateBad.
+// user data folder, WV2_TEST_TARGET a TargetCompatibleBrowserVersion.
+// - SDK 1.0.4402.50: each method gives its result or its error; Never waits until .NET collects its garbage.
+// - older ones: all of them but Plain give null.
+// - older ones with WINE_WEBVIEW2_AWAIT_TASKS=1: results as with the new one, but RunVoid throws an exception on
+//   the thread of the window, and the program ends at LateBad.
 using System; using System.Drawing; using System.Threading; using System.Threading.Tasks; using System.Runtime.InteropServices; using System.Windows.Forms; using Microsoft.Web.WebView2.Core;
 [ComVisible(true), ClassInterface(ClassInterfaceType.AutoDual)]
 public class HostObject {
@@ -23,7 +26,8 @@ public static class DotnetTasks {
   static void Say(string s) { Console.WriteLine(s); Console.Out.Flush(); }
   static async void Go(Form f) {
     try {
-      var env = await CoreWebView2Environment.CreateAsync(null, Environment.GetEnvironmentVariable("WV2_TEST_DATA"));
+      var o = new CoreWebView2EnvironmentOptions(); var target = Environment.GetEnvironmentVariable("WV2_TEST_TARGET"); if (!string.IsNullOrEmpty(target)) o.TargetCompatibleBrowserVersion = target;
+      var env = await CoreWebView2Environment.CreateAsync(null, Environment.GetEnvironmentVariable("WV2_TEST_DATA"), o);
       var c = await env.CreateCoreWebView2ControllerAsync(f.Handle); c.Bounds = new Rectangle(0, 0, 300, 200); var w = c.CoreWebView2;
       w.AddHostObjectToScript("h", new HostObject());
       var done = new TaskCompletionSource<bool>(); w.NavigationCompleted += (s, e) => done.TrySetResult(true);

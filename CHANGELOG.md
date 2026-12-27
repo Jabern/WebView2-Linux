@@ -6,7 +6,8 @@
   has `IsUserInitiated`, it may show the page on the full screen, and a page with a `beforeunload` handler then
   asks whether to leave it. `ExecuteScript` of an iframe does not give them.
 - A page that calls a method of a .NET host object that returns a `Task` gets the result of the task, or its
-  error, if the application comes with the .NET library of SDK 1.0.4402 or later. With an older one it still
+  error, if the application comes with the .NET library of SDK 1.0.4402 or later, and does not set an older
+  `TargetCompatibleBrowserVersion`. With an older one it still
   gets `null` at once, see [known issues](docs/known-issues.md).
 
 ## v0.5

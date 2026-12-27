@@ -887,20 +887,46 @@ static WCHAR *default_user_data_folder(void)
     return wcsdup( path );
 }
 
-/* The library tells its version as the browser version it is made for, 159.0.4402.50 for example. That one is
- * the oldest that is known to be right; without a version it counts as old. */
+/* The build number of the .NET library, 4402 in 1.0.4402.50, if it is a module of the process: it is one in
+ * .NET, not in .NET Framework */
+static BOOL dotnet_library_build( UINT *build )
+{
+    static const WCHAR signature[] = L"VS_VERSION_INFO";
+    HMODULE module = GetModuleHandleW( L"Microsoft.Web.WebView2.Core.dll" );
+    const VS_FIXEDFILEINFO *info;
+    HRSRC resource;
+    const BYTE *data;
+
+    if (!module || !(resource = FindResourceW( module, MAKEINTRESOURCEW(1), (const WCHAR *)RT_VERSION ))) return FALSE;
+    if (SizeofResource( module, resource ) < 40 + sizeof(*info) ||
+        !(data = LockResource( LoadResource( module, resource ) )) ||
+        memcmp( data + 3 * sizeof(WORD), signature, sizeof(signature) )) return FALSE;
+    info = (const VS_FIXEDFILEINFO *)(data + 40);
+    if (info->dwSignature != VS_FFI_SIGNATURE) return FALSE;
+    *build = HIWORD( info->dwFileVersionLS );
+    return TRUE;
+}
+
+/* The library also tells its version as the browser version it is made for, 159.0.4402.50 for example, unless
+ * the application sets another. That one is the oldest that is known to be right, and both have to say so;
+ * without a version it counts as old. */
 static BOOL options_await_tasks( ICoreWebView2EnvironmentOptions *options )
 {
     WCHAR *version = NULL, value[8];
-    UINT major, minor, build = 0;
+    UINT major, minor, build = 0, library;
     DWORD len = GetEnvironmentVariableW( L"WINE_WEBVIEW2_AWAIT_TASKS", value, ARRAY_SIZE(value) );
 
-    if (len && len < ARRAY_SIZE(value)) return wcscmp( value, L"0" ) != 0;
+    if (len == 1 && (value[0] == '0' || value[0] == '1')) return value[0] == '1';
     if (!options || FAILED(ICoreWebView2EnvironmentOptions_get_TargetCompatibleBrowserVersion( options, &version )) ||
         !version) return FALSE;
     if (swscanf( version, L"%u.%u.%u", &major, &minor, &build ) != 3) build = 0;
     TRACE( "made for %s\n", debugstr_w( version ) );
     CoTaskMemFree( version );
+    if (dotnet_library_build( &library ))
+    {
+        TRACE( "library build %u\n", library );
+        if (library < build) build = library;
+    }
     return build >= 4402;
 }
 
